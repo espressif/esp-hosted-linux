@@ -124,6 +124,23 @@ class SpiParserExtractionTests(unittest.TestCase):
         self.assertNotIn(".mode = SPI_MODE_2", fw_source)
         self.assertIn("CONFIG_ESP_SPI_MODE < SPI_MODE_0 || CONFIG_ESP_SPI_MODE > SPI_MODE_3", fw_source)
 
+        # CPHA=1 MISO pull-down option must remain gated to Mode 1/3 and apply after spi_slave_initialize()
+        self.assertIn("config ESP_SPI_MISO_PULLDOWN", spi_menu)
+        miso_pd_block = spi_menu.split("config ESP_SPI_MISO_PULLDOWN", 1)[1].split("config ", 1)[0]
+        self.assertIn("depends on ESP_SPI_MODE = 1 || ESP_SPI_MODE = 3", miso_pd_block)
+        self.assertIn("default y", miso_pd_block)
+
+        spi_init = extract_typed_function(
+            fw_source, "esp_spi_init", "interface_handle_t *"
+        )
+        self.assertIn("CONFIG_ESP_SPI_MISO_PULLDOWN", spi_init)
+        self.assertIn("CONFIG_ESP_SPI_MODE == SPI_MODE_1 || CONFIG_ESP_SPI_MODE == SPI_MODE_3", spi_init)
+        self.assertIn("gpio_set_pull_mode(GPIO_MISO, GPIO_PULLDOWN_ONLY)", spi_init)
+        self.assertLess(
+            spi_init.index("spi_slave_initialize("),
+            spi_init.index("gpio_set_pull_mode(GPIO_MISO, GPIO_PULLDOWN_ONLY)"),
+        )
+
     def test_fd_spi_handshake_credit_is_per_binding(self):
         source = (ROOT / "host/spi/esp_spi.c").read_text()
         work = extract_typed_function(source, "esp_spi_transact", "void")

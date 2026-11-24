@@ -1140,6 +1140,15 @@ static interface_handle_t * esp_spi_init(void)
     ret = spi_slave_initialize(ESP_SPI_CONTROLLER, &buscfg, &slvcfg, DMA_CHAN);
     assert(ret == ESP_OK);
 
+#if defined(CONFIG_ESP_SPI_MISO_PULLDOWN) && \
+    (CONFIG_ESP_SPI_MODE == SPI_MODE_1 || CONFIG_ESP_SPI_MODE == SPI_MODE_3)
+    /* In CPHA=1 modes (Mode 1 and Mode 3), the ESP SPI slave keeps MISO
+     * tri-stated from CS assertion until the first driving SCLK edge. Apply
+     * the internal pull-down after spi_slave_initialize() so MISO does not
+     * float or latch high before bit 7 is driven. */
+    ESP_ERROR_CHECK(gpio_set_pull_mode(GPIO_MISO, GPIO_PULLDOWN_ONLY));
+#endif
+
     memset(&if_handle_g, 0, sizeof(if_handle_g));
     if_handle_g.state = INIT;
 
