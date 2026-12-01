@@ -6,7 +6,9 @@ menu "Example Configuration"
         default ESP_SDIO_HOST_INTERFACE if SOC_SDIO_SLAVE_SUPPORTED
         default ESP_SPI_HOST_INTERFACE
         help
-            Bus interface to be used for communication with the host
+            Bus interface used to communicate with Linux. Use the hardware setup
+            guide for EN/reset and additional GPIOs; those
+            are board connections, not firmware-selectable GPIOs.
 
         config ESP_SDIO_HOST_INTERFACE
             bool "SDIO interface"
@@ -30,19 +32,22 @@ menu "Example Configuration"
             bool "USB interface"
             depends on IDF_TARGET_ESP32S31
             help
-                Enable ESP32-S31 high-speed USB vendor bulk transport
+                Enable ESP32-S31 high-speed USB vendor bulk transport.
+                Route native USB OTG D+/D-, EN and GPIO60/61 as described
+                in Hardware setup.
     endchoice
 
     menu "SPI Configuration"
         depends on ESP_SPI_HOST_INTERFACE
 
     config ESP_SPI_CONTROLLER
-        int "SPI controller to use"
+        int "SPI controller to use" if ESP_HOSTED_SPI_PIN_PROFILE_CUSTOM
         depends on IDF_TARGET_ESP32 && ESP_SPI_HOST_INTERFACE
         default 2
-	range 2 3
+        range 2 3
         help
-            SPI controller to be used. HSPI->2, VSPI->3
+            SPI2 (HSPI) is the default. Changing the controller requires a custom
+            pin assignment.
 
     config ESP_SPI_MODE
         int "SPI mode"
@@ -56,23 +61,114 @@ menu "Example Configuration"
               - Mode 2: CPOL=1, CPHA=0 (spi-cpol, default)
               - Mode 3: CPOL=1, CPHA=1 (spi-cpol and spi-cpha)
 
-    config ESP_SPI_GPIO_HANDSHAKE
-        int "GPIO pin for handshake"
-        default 3 if IDF_TARGET_ESP32C2
-        default 3 if IDF_TARGET_ESP32C3
-        default 3 if IDF_TARGET_ESP32C6
-        default 3 if IDF_TARGET_ESP32C61
-        default 3 if IDF_TARGET_ESP32C5
-        default 3 if IDF_TARGET_ESP32S31
-        default 2
+    choice ESP_HOSTED_SPI_PIN_PROFILE
+        prompt "SPI pin assignment"
+        default ESP_HOSTED_SPI_PIN_PROFILE_BOOT_COMPAT
         help
-            GPIO pin to use for handshake with other spi controller
+            Use the documented default GPIOs for new hardware.
+            EN, additional GPIOs, reset-time bias and pull-ups
+            are board requirements; see docs/getting-started/hardware-setup.md
+            before routing a PCB.
+
+        config ESP_HOSTED_SPI_PIN_PROFILE_BOOT_COMPAT
+            bool "Default (recommended pinout)"
+
+        config ESP_HOSTED_SPI_PIN_PROFILE_CUSTOM
+            bool "Custom GPIOs"
+            help
+                Only select this for a board that cannot use the default pins.
+                Match the board wiring and respect reset-time strap levels.
+                Shared pins require safe electrical ownership at reset.
+    endchoice
+
+    comment "Default: CS=13 CLK=14 MOSI=15 MISO=2 Handshake=21 Data Ready=22"
+        depends on IDF_TARGET_ESP32
+
+    comment "Default: CS=10 CLK=6 MOSI=7 MISO=2 Handshake=3 Data Ready=1"
+        depends on IDF_TARGET_ESP32C2
+
+    comment "Default: CS=10 CLK=6 MOSI=7 MISO=2 Handshake=8 Data Ready=3"
+        depends on IDF_TARGET_ESP32C3
+
+    comment "Default: CS=13 CLK=9 MOSI=10 MISO=8 Handshake=23 Data Ready=24"
+        depends on IDF_TARGET_ESP32C5
+
+    comment "Default: CS=23 CLK=19 MOSI=18 MISO=20 Handshake=7 Data Ready=6"
+        depends on IDF_TARGET_ESP32C6
+
+    comment "Default: CS=23 CLK=26 MOSI=25 MISO=27 Handshake=6 Data Ready=5"
+        depends on IDF_TARGET_ESP32C61
+
+    comment "Default: CS=10 CLK=12 MOSI=11 MISO=13 Handshake=2 Data Ready=4"
+        depends on IDF_TARGET_ESP32S2 || IDF_TARGET_ESP32S3
+
+    comment "Default: CS=23 CLK=20 MOSI=21 MISO=22 Handshake=3 Data Ready=18"
+        depends on IDF_TARGET_ESP32S31
+
+    config ESP_HOSTED_SPI_GPIO_CS
+        int "CS GPIO" if ESP_HOSTED_SPI_PIN_PROFILE_CUSTOM
+        range 0 61
+        default 13 if IDF_TARGET_ESP32 || IDF_TARGET_ESP32C5
+        default 10 if IDF_TARGET_ESP32C2 || IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32S2 || IDF_TARGET_ESP32S3
+        default 23 if IDF_TARGET_ESP32C6 || IDF_TARGET_ESP32C61 || IDF_TARGET_ESP32S31
+
+    config ESP_HOSTED_SPI_GPIO_SCLK
+        int "CLK GPIO" if ESP_HOSTED_SPI_PIN_PROFILE_CUSTOM
+        range 0 61
+        default 14 if IDF_TARGET_ESP32
+        default 6 if IDF_TARGET_ESP32C2 || IDF_TARGET_ESP32C3
+        default 9 if IDF_TARGET_ESP32C5
+        default 19 if IDF_TARGET_ESP32C6
+        default 26 if IDF_TARGET_ESP32C61
+        default 12 if IDF_TARGET_ESP32S2 || IDF_TARGET_ESP32S3
+        default 20 if IDF_TARGET_ESP32S31
+
+    config ESP_HOSTED_SPI_GPIO_MOSI
+        int "MOSI GPIO" if ESP_HOSTED_SPI_PIN_PROFILE_CUSTOM
+        range 0 61
+        default 15 if IDF_TARGET_ESP32
+        default 7 if IDF_TARGET_ESP32C2 || IDF_TARGET_ESP32C3
+        default 10 if IDF_TARGET_ESP32C5
+        default 18 if IDF_TARGET_ESP32C6
+        default 25 if IDF_TARGET_ESP32C61
+        default 11 if IDF_TARGET_ESP32S2 || IDF_TARGET_ESP32S3
+        default 21 if IDF_TARGET_ESP32S31
+
+    config ESP_HOSTED_SPI_GPIO_MISO
+        int "MISO GPIO" if ESP_HOSTED_SPI_PIN_PROFILE_CUSTOM
+        range 0 61
+        default 2 if IDF_TARGET_ESP32 || IDF_TARGET_ESP32C2 || IDF_TARGET_ESP32C3
+        default 8 if IDF_TARGET_ESP32C5
+        default 20 if IDF_TARGET_ESP32C6
+        default 27 if IDF_TARGET_ESP32C61
+        default 13 if IDF_TARGET_ESP32S2 || IDF_TARGET_ESP32S3
+        default 22 if IDF_TARGET_ESP32S31
+
+    config ESP_SPI_GPIO_HANDSHAKE
+        int "Handshake GPIO" if ESP_HOSTED_SPI_PIN_PROFILE_CUSTOM
+        range 0 61
+        default 21 if IDF_TARGET_ESP32
+        default 3 if IDF_TARGET_ESP32C2 || IDF_TARGET_ESP32S31
+        default 8 if IDF_TARGET_ESP32C3
+        default 23 if IDF_TARGET_ESP32C5
+        default 7 if IDF_TARGET_ESP32C6
+        default 6 if IDF_TARGET_ESP32C61
+        default 2 if IDF_TARGET_ESP32S2 || IDF_TARGET_ESP32S3
 
     config ESP_SPI_GPIO_DATA_READY
-        int "GPIO pin for data ready interrupt"
-        default 4
-        help
-            GPIO pin for indicating host that SPI slave has data to be read by host
+        int "Data Ready GPIO" if ESP_HOSTED_SPI_PIN_PROFILE_CUSTOM
+        range 0 61
+        default 22 if IDF_TARGET_ESP32
+        default 1 if IDF_TARGET_ESP32C2
+        default 3 if IDF_TARGET_ESP32C3
+        default 4 if IDF_TARGET_ESP32S2 || IDF_TARGET_ESP32S3
+        default 18 if IDF_TARGET_ESP32S31
+        default 24 if IDF_TARGET_ESP32C5
+        default 6 if IDF_TARGET_ESP32C6
+        default 5 if IDF_TARGET_ESP32C61
+
+    comment "C3: release GPIO8 boot control before Handshake becomes an output"
+        depends on IDF_TARGET_ESP32C3
 
     config ESP_SPI_TX_Q_SIZE
         int "ESP to Host SPI queue size"
@@ -113,71 +209,113 @@ menu "Example Configuration"
         help
             CPOL/CPHA mode. Host and ESP must use the same mode.
 
+    choice ESP_HOSTED_SPI_HD_PIN_PROFILE
+        prompt "SPI-HD/QSPI pin assignment"
+        default ESP_HOSTED_SPI_HD_PIN_PROFILE_BOOT_COMPAT
+        help
+            Use the documented default GPIOs for new hardware.
+            EN, additional GPIOs, reset-time bias and pull-ups
+            are board requirements; see docs/getting-started/hardware-setup.md
+            before routing a PCB.
+
+        config ESP_HOSTED_SPI_HD_PIN_PROFILE_BOOT_COMPAT
+            bool "Default (recommended pinout)"
+
+        config ESP_HOSTED_SPI_HD_PIN_PROFILE_CUSTOM
+            bool "Custom GPIOs"
+            help
+                Only select this for a board that cannot use the default pins.
+                Match the board wiring and respect reset-time strap levels.
+                Shared pins require safe electrical ownership at reset.
+    endchoice
+
+    comment "Default: CS=10 CLK=6 D0=7 D1=2 D2=5 D3=4 Data Ready=1"
+        depends on IDF_TARGET_ESP32C2
+
+    comment "Default: CS=10 CLK=6 D0=7 D1=2 D2=5 D3=4 Data Ready=3"
+        depends on IDF_TARGET_ESP32C3
+
+    comment "Default: CS=13 CLK=9 D0=10 D1=8 D2=7 D3=14 Data Ready=24"
+        depends on IDF_TARGET_ESP32C5
+
+    comment "Default: CS=23 CLK=19 D0=18 D1=20 D2=21 D3=22 Data Ready=6"
+        depends on IDF_TARGET_ESP32C6
+
+    comment "Default: CS=23 CLK=26 D0=25 D1=27 D2=28 D3=22 Data Ready=5"
+        depends on IDF_TARGET_ESP32C61
+
+    comment "Default: CS=10 CLK=12 D0=11 D1=13 D2=14 D3=9 Data Ready=4"
+        depends on IDF_TARGET_ESP32S2 || IDF_TARGET_ESP32S3
+
+    comment "Default: CS=23 CLK=20 D0=21 D1=22 D2=25 D3=24 Data Ready=18"
+        depends on IDF_TARGET_ESP32S31
+
     config ESP_SPI_HD_GPIO_CS
-        int "CS GPIO"
-        default 10 if IDF_TARGET_ESP32S2 || IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32C2 || IDF_TARGET_ESP32C3
+        int "CS GPIO" if ESP_HOSTED_SPI_HD_PIN_PROFILE_CUSTOM
+        range 0 61
+        default 10 if IDF_TARGET_ESP32C2 || IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32S2 || IDF_TARGET_ESP32S3
         default 13 if IDF_TARGET_ESP32C5
         default 23 if IDF_TARGET_ESP32C6 || IDF_TARGET_ESP32C61 || IDF_TARGET_ESP32S31
 
     config ESP_SPI_HD_GPIO_CLK
-        int "CLK GPIO"
-        default 12 if IDF_TARGET_ESP32S2 || IDF_TARGET_ESP32S3
+        int "CLK GPIO" if ESP_HOSTED_SPI_HD_PIN_PROFILE_CUSTOM
+        range 0 61
         default 6 if IDF_TARGET_ESP32C2 || IDF_TARGET_ESP32C3
         default 9 if IDF_TARGET_ESP32C5
         default 19 if IDF_TARGET_ESP32C6
         default 26 if IDF_TARGET_ESP32C61
+        default 12 if IDF_TARGET_ESP32S2 || IDF_TARGET_ESP32S3
         default 20 if IDF_TARGET_ESP32S31
 
     config ESP_SPI_HD_GPIO_D0
-        int "D0 GPIO"
-        default 11 if IDF_TARGET_ESP32S2 || IDF_TARGET_ESP32S3
+        int "D0 GPIO" if ESP_HOSTED_SPI_HD_PIN_PROFILE_CUSTOM
+        range 0 61
         default 7 if IDF_TARGET_ESP32C2 || IDF_TARGET_ESP32C3
         default 10 if IDF_TARGET_ESP32C5
         default 18 if IDF_TARGET_ESP32C6
         default 25 if IDF_TARGET_ESP32C61
+        default 11 if IDF_TARGET_ESP32S2 || IDF_TARGET_ESP32S3
         default 21 if IDF_TARGET_ESP32S31
 
     config ESP_SPI_HD_GPIO_D1
-        int "D1 GPIO"
-        default 13 if IDF_TARGET_ESP32S2 || IDF_TARGET_ESP32S3
+        int "D1 GPIO" if ESP_HOSTED_SPI_HD_PIN_PROFILE_CUSTOM
+        range 0 61
         default 2 if IDF_TARGET_ESP32C2 || IDF_TARGET_ESP32C3
         default 8 if IDF_TARGET_ESP32C5
         default 20 if IDF_TARGET_ESP32C6
         default 27 if IDF_TARGET_ESP32C61
+        default 13 if IDF_TARGET_ESP32S2 || IDF_TARGET_ESP32S3
         default 22 if IDF_TARGET_ESP32S31
 
     config ESP_SPI_HD_GPIO_D2
-        int "D2 GPIO"
-        default 14 if IDF_TARGET_ESP32S2 || IDF_TARGET_ESP32S3
+        int "D2 GPIO" if ESP_HOSTED_SPI_HD_PIN_PROFILE_CUSTOM
+        range 0 61
         default 5 if IDF_TARGET_ESP32C2 || IDF_TARGET_ESP32C3
         default 7 if IDF_TARGET_ESP32C5
         default 21 if IDF_TARGET_ESP32C6
         default 28 if IDF_TARGET_ESP32C61
+        default 14 if IDF_TARGET_ESP32S2 || IDF_TARGET_ESP32S3
         default 25 if IDF_TARGET_ESP32S31
 
     config ESP_SPI_HD_GPIO_D3
-        int "D3 GPIO"
-        default 9 if IDF_TARGET_ESP32S2 || IDF_TARGET_ESP32S3
+        int "D3 GPIO" if ESP_HOSTED_SPI_HD_PIN_PROFILE_CUSTOM
+        range 0 61
         default 4 if IDF_TARGET_ESP32C2 || IDF_TARGET_ESP32C3
         default 14 if IDF_TARGET_ESP32C5
         default 22 if IDF_TARGET_ESP32C6 || IDF_TARGET_ESP32C61
+        default 9 if IDF_TARGET_ESP32S2 || IDF_TARGET_ESP32S3
         default 24 if IDF_TARGET_ESP32S31
 
     config ESP_SPI_HD_GPIO_DATA_READY
-        int "Data Ready GPIO"
-        default 4 if IDF_TARGET_ESP32S2 || IDF_TARGET_ESP32S3
+        int "Data Ready GPIO" if ESP_HOSTED_SPI_HD_PIN_PROFILE_CUSTOM
+        range 0 61
         default 1 if IDF_TARGET_ESP32C2
         default 3 if IDF_TARGET_ESP32C3
         default 24 if IDF_TARGET_ESP32C5
         default 6 if IDF_TARGET_ESP32C6
         default 5 if IDF_TARGET_ESP32C61
+        default 4 if IDF_TARGET_ESP32S2 || IDF_TARGET_ESP32S3
         default 18 if IDF_TARGET_ESP32S31
-        help
-            ESP-to-host interrupt GPIO, distinct from the six bus pins.
-            Defaults reuse the ROM download bus for runtime SPI-HD. On C3,
-            GPIO3 must be held low during SPI-download selection before
-            firmware takes ownership. Board overrides must respect boot straps,
-            console routing and flash/PSRAM pin reservations.
 
     config ESP_SPI_HD_RX_SEGMENT_SIZE
         int "Host-to-ESP segment buffer size"
@@ -257,41 +395,63 @@ menu "Example Configuration"
     menu "SDIO Configuration"
         depends on ESP_SDIO_HOST_INTERFACE
 
+    comment "SDIO bus GPIOs are fixed by the ESP-IDF slave peripheral"
+
+    comment "Board: connect EN, additional GPIOs and pull-ups; see Hardware setup"
+
+    comment "Fixed SDIO: DAT3=13 CLK=14 CMD=15 DAT0=2 DAT1=4 DAT2=12"
+        depends on IDF_TARGET_ESP32
+
+    comment "Fixed SDIO: DAT3=13 CLK=9 CMD=10 DAT0=8 DAT1=7 DAT2=14"
+        depends on IDF_TARGET_ESP32C5
+
+    comment "Fixed SDIO: DAT3=23 CLK=19 CMD=18 DAT0=20 DAT1=21 DAT2=22"
+        depends on IDF_TARGET_ESP32C6
+
+    comment "Fixed SDIO: DAT3=23 CLK=26 CMD=25 DAT0=27 DAT1=28 DAT2=22"
+        depends on IDF_TARGET_ESP32C61
+
     config ESP_SDIO_CHECKSUM
         bool "SDIO checksum ENABLE/DISABLE"
         default n
         help
             ENABLE/DISABLE software SDIO checksum
 
-    endmenu
-
     config HOST_WAKEUP_GPIO
-        int "GPIO to wakeup GPIO"
+        int "Host wakeup GPIO (optional SDIO sideband)"
         depends on ESP_SDIO_HOST_INTERFACE
+        range 0 31
         default 22 if IDF_TARGET_ESP32
-        default 4 if IDF_TARGET_ESP32C6
-        default 5 if IDF_TARGET_ESP32C5
+        default 6 if IDF_TARGET_ESP32C5 || IDF_TARGET_ESP32C6
         default 5 if IDF_TARGET_ESP32C61
         help
-            GPIO pin used to wake-up host
+            ESP-to-host active-high wake signal. Use the default GPIO unless the
+            board needs a different pin. Do not use an active SDIO bus pin.
+            A ROM-only pin may be reused after reset if ownership is safe.
+            Connect only when host wakeup is required.
 
     config SDIO_CARD_DETECTION_PIN_SUPPORT
-        bool "SDIO CD Pin support"
+        bool "SDIO firmware-ready GPIO (optional card detect)"
+        depends on ESP_SDIO_HOST_INTERFACE
         default n
         help
-            Some hosts' implementations may require an additional signal by firmware
-            to indicate that it's ready for communication. This config option enables
-            support for that extra signal. GPIO pin number can be configured using SDIO_CD_PIN_GPIO.
+            Assert a separate active-high GPIO when the firmware is ready.
+            The Hosted Linux SDIO driver does not require this signal.
+            Enable only for boards whose host integration needs it.
 
     config SDIO_CD_PIN_GPIO
-        int "CD Pin GPIO"
+        int "Firmware-ready GPIO"
+        range 0 61
         depends on ESP_SDIO_HOST_INTERFACE
         depends on SDIO_CARD_DETECTION_PIN_SUPPORT
+        default 21 if IDF_TARGET_ESP32
+        default 4 if IDF_TARGET_ESP32C5
+        default 7 if IDF_TARGET_ESP32C6
         default 6
         help
-            Some hosts' implementations may require an additional signal by firmware
-            to indicate that it's ready for communication. This GPIO pin used to indicate
-            host that card is ready for communication.
+            ESP-to-host active-high firmware-ready signal. Use the default GPIO
+            unless a different pin is necessary. Keep it distinct from the bus
+            and host wakeup. A ROM-only pin may be reused after reset.
 
     choice SDIO_SLAVE_SPEED
         prompt "SDIO slave speed"
@@ -308,6 +468,8 @@ menu "Example Configuration"
             bool "High Speed"
     endchoice
 
+    endmenu
+
     config ESP_OTA_WORKAROUND
         bool "OTA workaround - Add sleeps while OTA write"
         default y
@@ -321,7 +483,7 @@ menu "Example Configuration"
         default n
         help
             Add a stack-agnostic Spinel/HDLC byte-stream channel over the
-            selected ESP-Hosted SDIO/SPI/USB transport. This is the preferred
+            selected ESP-Hosted transport. This is the preferred
             ESP32-S31 product transport whenever ESP-Hosted is used: it reuses
             the existing framed, flow-controlled host bus and avoids a separate
             UART integration. Dedicated Thread UART RCP remains available as an
@@ -335,7 +497,7 @@ menu "Example Configuration"
         help
             Echo Host-to-ESP RCP bytes back to the host instead of passing
             them to a radio backend. Test-only; validates the Hosted byte
-            stream over SDIO/SPI/USB without an ESP-IDF custom RCP transport.
+            stream over the selected Hosted transport without an ESP-IDF custom RCP transport.
 
     config ESP_HOSTED_RCP_LOOPBACK_DELAY_MS
         int "RCP loopback response delay (test only)"
@@ -374,7 +536,7 @@ menu "Example Configuration"
         default n
         help
             Start the native IEEE 802.15.4 OpenThread RCP on a UART that is
-            independent of ESP-Hosted. Prefer ESP_HOSTED_RCP when SDIO/SPI/USB
+            independent of ESP-Hosted. Prefer ESP_HOSTED_RCP when a Hosted transport
             is available. Enable this only when the customer intentionally
             requires a physically separate Thread interface (or does not use
             an ESP-Hosted RCP path). Select OPENTHREAD_RCP_UART instead of
@@ -398,20 +560,18 @@ menu "Example Configuration"
     config ESP_THREAD_RCP_UART_TX_PIN
         int "Dedicated Thread RCP UART TX GPIO"
         depends on ESP_THREAD_RCP_UART
-        range -1 61
-        default -1
+        range 0 61
+        default 16
         help
-            GPIO routed to Thread RCP UART TX. -1 keeps the UART's existing
-            pin routing.
+            Select a free output GPIO. GPIO16 is the S31 default.
 
     config ESP_THREAD_RCP_UART_RX_PIN
         int "Dedicated Thread RCP UART RX GPIO"
         depends on ESP_THREAD_RCP_UART
-        range -1 61
-        default -1
+        range 0 61
+        default 17
         help
-            GPIO routed to Thread RCP UART RX. -1 keeps the UART's existing
-            pin routing.
+            Select a free input GPIO. GPIO17 is the S31 default.
 
     config ESP_SERIAL_DEBUG
         bool "Debug Serial driver data path"
@@ -431,12 +591,254 @@ menu "Example Configuration"
         help
             Enable/disable debug prints in Bluetooth driver data path
 
-    config EXAMPLE_HCI_UART_BAUDRATE
-        int "UART Baudrate for HCI"
+    # Disable USB Serial/JTAG when the default transport or HCI uses its pins.
+    config USJ_ENABLE_USB_SERIAL_JTAG # ignore: multiple-definition
+        bool
+        depends on SOC_USB_SERIAL_JTAG_SUPPORTED
+        default n if IDF_TARGET_ESP32C5 && ESP_SDIO_HOST_INTERFACE
+        default n if IDF_TARGET_ESP32C5 && ESP_SPI_HOST_INTERFACE && ESP_HOSTED_SPI_PIN_PROFILE_BOOT_COMPAT
+        default n if IDF_TARGET_ESP32C5 && ESP_SPI_HD_HOST_INTERFACE && ESP_HOSTED_SPI_HD_PIN_PROFILE_BOOT_COMPAT
+        default n if IDF_TARGET_ESP32C3 && BT_CTRL_HCI_MODE_UART_H4 && ESP_HOSTED_BT_HCI_UART_FLOWCTRL
+
+    if BT_ENABLED
+
+    choice BTDM_CTRL_HCI_MODE_CHOICE # ignore: multiple-definition
+        prompt "Bluetooth HCI interface"
+        depends on IDF_TARGET_ESP32
+        default BTDM_CTRL_HCI_MODE_VHCI
+
+        config BTDM_CTRL_HCI_MODE_VHCI # ignore: multiple-definition
+            bool "ESP-Hosted transport"
+
+        config BTDM_CTRL_HCI_MODE_UART_H4 # ignore: multiple-definition
+            bool "Dedicated UART (H4)"
+    endchoice
+
+    choice BT_CTRL_HCI_MODE_CHOICE # ignore: multiple-definition
+        prompt "Bluetooth HCI interface"
+        depends on IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32S3
+        default BT_CTRL_HCI_MODE_VHCI
+
+        config BT_CTRL_HCI_MODE_VHCI # ignore: multiple-definition
+            bool "ESP-Hosted transport"
+
+        config BT_CTRL_HCI_MODE_UART_H4 # ignore: multiple-definition
+            bool "Dedicated UART (H4)"
+    endchoice
+
+    choice BT_LE_HCI_INTERFACE # ignore: multiple-definition
+        prompt "Bluetooth HCI interface"
+        depends on IDF_TARGET_ESP32C2 || IDF_TARGET_ESP32C5 || IDF_TARGET_ESP32C6 || IDF_TARGET_ESP32C61
+        default BT_LE_HCI_INTERFACE_USE_RAM
+
+        config BT_LE_HCI_INTERFACE_USE_RAM # ignore: multiple-definition
+            bool "ESP-Hosted transport"
+
+        config BT_LE_HCI_INTERFACE_USE_UART # ignore: multiple-definition
+            bool "Dedicated UART (H4)"
+    endchoice
+
+    choice BT_CTRL_HCI_INTERFACE # ignore: multiple-definition
+        prompt "Bluetooth HCI interface"
+        depends on IDF_TARGET_ESP32S31
+        default BT_CTRL_HCI_INTERFACE_USE_RAM
+
+        config BT_CTRL_HCI_INTERFACE_USE_RAM # ignore: multiple-definition
+            bool "ESP-Hosted transport"
+
+        config BT_CTRL_HCI_INTERFACE_USE_UART # ignore: multiple-definition
+            bool "Dedicated UART (H4)"
+    endchoice
+
+    menu "Bluetooth dedicated UART"
+        depends on (IDF_TARGET_ESP32 && BTDM_CTRL_HCI_MODE_UART_H4) || \
+                   ((IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32S3) && BT_CTRL_HCI_MODE_UART_H4) || \
+                   ((IDF_TARGET_ESP32C2 || IDF_TARGET_ESP32C5 || IDF_TARGET_ESP32C6 || IDF_TARGET_ESP32C61) && BT_LE_HCI_INTERFACE_USE_UART) || \
+                   (IDF_TARGET_ESP32S31 && BT_CTRL_HCI_INTERFACE_USE_UART)
+
+    config BTDM_CTRL_HCI_UART_NO # ignore: multiple-definition
+        int "UART port"
+        depends on IDF_TARGET_ESP32 && BTDM_CTRL_HCI_MODE_UART_H4
+        range 1 2
+        default 1
+
+    config BTDM_CTRL_HCI_UART_BAUDRATE # ignore: multiple-definition
+        int "Baud rate"
+        depends on IDF_TARGET_ESP32 && BTDM_CTRL_HCI_MODE_UART_H4
         range 115200 921600
-        depends on IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32C2 || IDF_TARGET_ESP32C5 || IDF_TARGET_ESP32C6 || IDF_TARGET_ESP32C61
         default 921600
+
+    config BTDM_CTRL_HCI_UART_FLOW_CTRL_EN # ignore: multiple-definition
+        bool "Hardware flow control (RTS/CTS)"
+        depends on IDF_TARGET_ESP32 && BTDM_CTRL_HCI_MODE_UART_H4
+        default y
+
+    config ESP_HOSTED_BT_HCI_UART_BAUD
+        int "Baud rate"
+        depends on (IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32S3) && BT_CTRL_HCI_MODE_UART_H4
+        range 115200 921600
+        default 921600
+
+    config ESP_HOSTED_BT_HCI_UART_FLOWCTRL
+        bool "Hardware flow control (RTS/CTS)"
+        depends on (IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32S3) && BT_CTRL_HCI_MODE_UART_H4
+        default y
+
+    config ESP_HOSTED_BT_HCI_UART_TX_PIN
+        int "TX GPIO"
+        depends on (IDF_TARGET_ESP32 && BTDM_CTRL_HCI_MODE_UART_H4) || \
+                   ((IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32S3) && BT_CTRL_HCI_MODE_UART_H4)
+        range 0 39 if IDF_TARGET_ESP32
+        range 0 21 if IDF_TARGET_ESP32C3
+        range 0 48 if IDF_TARGET_ESP32S3
+        default 18 if IDF_TARGET_ESP32
+        default 0 if IDF_TARGET_ESP32C3
+        default 17 if IDF_TARGET_ESP32S3
+
+    config ESP_HOSTED_BT_HCI_UART_RX_PIN
+        int "RX GPIO"
+        depends on (IDF_TARGET_ESP32 && BTDM_CTRL_HCI_MODE_UART_H4) || \
+                   ((IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32S3) && BT_CTRL_HCI_MODE_UART_H4)
+        range 0 39 if IDF_TARGET_ESP32
+        range 0 21 if IDF_TARGET_ESP32C3
+        range 0 48 if IDF_TARGET_ESP32S3
+        default 19 if IDF_TARGET_ESP32
+        default 1 if IDF_TARGET_ESP32C3
+        default 21 if IDF_TARGET_ESP32S3
+
+    config ESP_HOSTED_BT_HCI_UART_RTS_PIN
+        int "RTS GPIO"
+        depends on (IDF_TARGET_ESP32 && BTDM_CTRL_HCI_MODE_UART_H4 && BTDM_CTRL_HCI_UART_FLOW_CTRL_EN) || \
+                   ((IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32S3) && BT_CTRL_HCI_MODE_UART_H4 && ESP_HOSTED_BT_HCI_UART_FLOWCTRL)
+        range 0 39 if IDF_TARGET_ESP32
+        range 0 21 if IDF_TARGET_ESP32C3
+        range 0 48 if IDF_TARGET_ESP32S3
+        default 23 if IDF_TARGET_ESP32
+        default 18 if IDF_TARGET_ESP32C3
+        default 18 if IDF_TARGET_ESP32S3
+
+    config ESP_HOSTED_BT_HCI_UART_CTS_PIN
+        int "CTS GPIO"
+        depends on (IDF_TARGET_ESP32 && BTDM_CTRL_HCI_MODE_UART_H4 && BTDM_CTRL_HCI_UART_FLOW_CTRL_EN) || \
+                   ((IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32S3) && BT_CTRL_HCI_MODE_UART_H4 && ESP_HOSTED_BT_HCI_UART_FLOWCTRL)
+        range 0 39 if IDF_TARGET_ESP32
+        range 0 21 if IDF_TARGET_ESP32C3
+        range 0 48 if IDF_TARGET_ESP32S3
+        default 25 if IDF_TARGET_ESP32
+        default 19 if IDF_TARGET_ESP32C3
+        default 38 if IDF_TARGET_ESP32S3
+
+    config BT_LE_HCI_UART_PORT # ignore: multiple-definition
+        int "UART port"
+        depends on (IDF_TARGET_ESP32C2 || IDF_TARGET_ESP32C5 || IDF_TARGET_ESP32C6 || IDF_TARGET_ESP32C61) && BT_LE_HCI_INTERFACE_USE_UART
+        range 1 1 if IDF_TARGET_ESP32C2 || IDF_TARGET_ESP32C5 || IDF_TARGET_ESP32C6
+        range 1 2 if IDF_TARGET_ESP32C61
+        default 1
         help
-            UART Baudrate for HCI. Please use standard baudrate.
+            Keep UART0 available for programming and firmware logging.
+
+    config BT_LE_HCI_UART_BAUD # ignore: multiple-definition
+        int "Baud rate"
+        depends on (IDF_TARGET_ESP32C2 || IDF_TARGET_ESP32C5 || IDF_TARGET_ESP32C6 || IDF_TARGET_ESP32C61) && BT_LE_HCI_INTERFACE_USE_UART
+        range 115200 1000000
+        default 921600
+
+    config BT_LE_HCI_UART_FLOWCTRL # ignore: multiple-definition
+        bool "Hardware flow control (RTS/CTS)"
+        depends on (IDF_TARGET_ESP32C2 || IDF_TARGET_ESP32C5 || IDF_TARGET_ESP32C6 || IDF_TARGET_ESP32C61) && BT_LE_HCI_INTERFACE_USE_UART
+        default n
+
+    config BT_LE_HCI_UART_TX_PIN # ignore: multiple-definition
+        int "TX GPIO"
+        depends on (IDF_TARGET_ESP32C2 || IDF_TARGET_ESP32C5 || IDF_TARGET_ESP32C6 || IDF_TARGET_ESP32C61) && BT_LE_HCI_INTERFACE_USE_UART
+        default -1 if IDF_TARGET_ESP32C2 && BT_LE_HCI_UART_FLOWCTRL
+        default 0
+        help
+            Select pins that do not overlap active runtime peripherals.
+            ROM-only pins may be reused with safe reset-time ownership.
+            C2 has no completely glitch-free board-independent radio-UART
+            set once the default SPI bus and UART0 are preserved. Keep
+            the host-driven ESP RX input on clean GPIO18. Two-wire mode uses
+            TX0/RX18.
+            Four-wire C2 deliberately has no product pin default. GPIO0,
+            GPIO1 and GPIO5 can actively pulse low during power-up, while the
+            SPI bus, sidebands and UART0 consume the remaining clean
+            board-independent candidates. Set all four HCI pins explicitly
+            for a board that qualifies four-wire HCI.
+
+    config BT_LE_HCI_UART_RX_PIN # ignore: multiple-definition
+        int "RX GPIO"
+        depends on (IDF_TARGET_ESP32C2 || IDF_TARGET_ESP32C5 || IDF_TARGET_ESP32C6 || IDF_TARGET_ESP32C61) && BT_LE_HCI_INTERFACE_USE_UART
+        default -1 if IDF_TARGET_ESP32C2 && BT_LE_HCI_UART_FLOWCTRL
+        default 18 if IDF_TARGET_ESP32C2
+        default 1
+
+    config BT_LE_HCI_UART_RTS_PIN # ignore: multiple-definition
+        int "RTS GPIO"
+        depends on (IDF_TARGET_ESP32C2 || IDF_TARGET_ESP32C5 || IDF_TARGET_ESP32C6 || IDF_TARGET_ESP32C61) && BT_LE_HCI_UART_FLOWCTRL
+        default -1 if IDF_TARGET_ESP32C2
+        default 23 if IDF_TARGET_ESP32C5 && ESP_SDIO_HOST_INTERFACE
+        default 4 if IDF_TARGET_ESP32C5
+        default 2 if IDF_TARGET_ESP32C6
+        default 24 if IDF_TARGET_ESP32C61
+        help
+            Four-wire defaults are transport-aware. C2 has no
+            board-independent four-wire assignment, for regular SPI or
+            SPI-HD, that preserves UART0, the default SPI bus, sidebands,
+            flash/SiP pins and reset-time electrical safety. Enabling flow
+            control intentionally fails pin validation until the board
+            supplies an explicit pin allocation.
+
+    config BT_LE_HCI_UART_CTS_PIN # ignore: multiple-definition
+        int "CTS GPIO"
+        depends on (IDF_TARGET_ESP32C2 || IDF_TARGET_ESP32C5 || IDF_TARGET_ESP32C6 || IDF_TARGET_ESP32C61) && BT_LE_HCI_UART_FLOWCTRL
+        default -1 if IDF_TARGET_ESP32C2
+        default 24 if IDF_TARGET_ESP32C5 && ESP_SDIO_HOST_INTERFACE
+        default 6 if IDF_TARGET_ESP32C5
+        default 3 if IDF_TARGET_ESP32C6
+        default 29 if IDF_TARGET_ESP32C61
+
+    config BT_CTRL_HCI_UART_PORT # ignore: multiple-definition
+        int "UART port"
+        depends on IDF_TARGET_ESP32S31 && BT_CTRL_HCI_INTERFACE_USE_UART
+        range 1 3
+        default 1
+        help
+            Keep UART0 available for programming and firmware logging.
+
+    config BT_CTRL_HCI_UART_BAUD # ignore: multiple-definition
+        int "Baud rate"
+        depends on IDF_TARGET_ESP32S31 && BT_CTRL_HCI_INTERFACE_USE_UART
+        range 115200 1000000
+        default 921600
+
+    config BT_CTRL_HCI_UART_FLOWCTRL # ignore: multiple-definition
+        bool "Hardware flow control (RTS/CTS)"
+        depends on IDF_TARGET_ESP32S31 && BT_CTRL_HCI_INTERFACE_USE_UART
+        default n
+
+    config BT_CTRL_HCI_UART_TX_PIN # ignore: multiple-definition
+        int "TX GPIO"
+        depends on IDF_TARGET_ESP32S31 && BT_CTRL_HCI_INTERFACE_USE_UART
+        default 13
+
+    config BT_CTRL_HCI_UART_RX_PIN # ignore: multiple-definition
+        int "RX GPIO"
+        depends on IDF_TARGET_ESP32S31 && BT_CTRL_HCI_INTERFACE_USE_UART
+        default 12
+
+    config BT_CTRL_HCI_UART_RTS_PIN # ignore: multiple-definition
+        int "RTS GPIO"
+        depends on IDF_TARGET_ESP32S31 && BT_CTRL_HCI_UART_FLOWCTRL
+        default 14
+
+    config BT_CTRL_HCI_UART_CTS_PIN # ignore: multiple-definition
+        int "CTS GPIO"
+        depends on IDF_TARGET_ESP32S31 && BT_CTRL_HCI_UART_FLOWCTRL
+        default 15
+
+    endmenu
+
+    endif
 
 endmenu

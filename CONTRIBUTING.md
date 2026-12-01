@@ -62,7 +62,7 @@ Open a GitHub issue and include enough information to reproduce the problem:
 
 - ESP target and board/module
 - Linux host and kernel
-- SDIO/SPI/USB/UART setup and SDIO/SPI clock, USB speed, or UART baud rate
+- SDIO/SPI/SPI-HD/USB/UART setup and SDIO/SPI clock, USB speed, or UART baud rate
 - ESP-IDF/firmware and host-driver revision
 - host `dmesg`
 - ESP serial log

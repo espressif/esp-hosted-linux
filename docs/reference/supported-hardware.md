@@ -4,19 +4,21 @@ Choose an ESP target and the transport that connects it to the Linux host. The h
 
 ## ESP targets
 
-| ESP target | Wi-Fi | Hosted transport | Bluetooth | IEEE 802.15.4 / Thread |
+| ESP target | Wi-Fi (SoC capability) | Hosted transport | Bluetooth | Hosted IEEE 802.15.4 / Thread |
 |---|---|---|---|---|
 | ESP32 | 2.4 GHz, 802.11b/g/n | SDIO, SPI | BR/EDR + BLE | — |
-| ESP32-S2 | 2.4 GHz, 802.11b/g/n | SPI | — | — |
-| ESP32-S3 | 2.4 GHz, 802.11b/g/n | SPI | BLE | — |
-| ESP32-S31 | 2.4 GHz, 802.11b/g/n | SPI, USB | BR/EDR + BLE | Hosted IEEE 802.15.4 Spinel RCP; included in S31 defaults |
-| ESP32-C2 | 2.4 GHz, 802.11b/g/n | SPI | BLE | — |
-| ESP32-C3 | 2.4 GHz, 802.11b/g/n | SPI | BLE | — |
-| ESP32-C5 | 2.4 / 5 GHz, 802.11a/b/g/n/ac/ax | SDIO, SPI | BLE | — |
-| ESP32-C6 | 2.4 GHz, 802.11b/g/n/ax | SDIO, SPI | BLE | Hosted IEEE 802.15.4 Spinel RCP; firmware opt-in |
-| ESP32-C61 | 2.4 GHz, 802.11b/g/n/ax | SDIO, SPI | BLE | — |
+| ESP32-S2 | 2.4 GHz, 802.11b/g/n | SPI, SPI-HD/QSPI | — | — |
+| ESP32-S3 | 2.4 GHz, 802.11b/g/n | SPI, SPI-HD/QSPI | BLE | — |
+| ESP32-S31 | 2.4 GHz, 802.11b/g/n/ax | SPI, SPI-HD/QSPI, USB | BR/EDR + BLE | Hosted IEEE 802.15.4 Spinel RCP; included in S31 defaults |
+| ESP32-C2 | 2.4 GHz, 802.11b/g/n | SPI, SPI-HD/QSPI | BLE | — |
+| ESP32-C3 | 2.4 GHz, 802.11b/g/n | SPI, SPI-HD/QSPI | BLE | — |
+| ESP32-C5 | 2.4 / 5 GHz, 802.11a/b/g/n/ac/ax | SDIO, SPI, SPI-HD/QSPI | BLE | SoC has 802.15.4; Hosted RCP not qualified |
+| ESP32-C6 | 2.4 GHz, 802.11b/g/n/ax | SDIO, SPI, SPI-HD/QSPI | BLE | Hosted IEEE 802.15.4 Spinel RCP; firmware opt-in |
+| ESP32-C61 | 2.4 GHz, 802.11b/g/n/ax | SDIO, SPI, SPI-HD/QSPI | BLE | — |
 
-The selected hosted transport always carries Wi-Fi data and control. When firmware advertises runtime secondary-radio control, hosted Bluetooth and IEEE 802.15.4 are selected with `radio_service`:
+The Wi-Fi column describes silicon capabilities, not qualification of every PHY mode or channel width by the host driver. See the [ESP32-S31 datasheet](https://documentation.espressif.com/esp32-s31_datasheet_en.pdf) and [ESP32-C5 datasheet](https://documentation.espressif.com/esp32-c5_datasheet_en.pdf) for radio capabilities.
+
+The selected Hosted transport carries Wi-Fi data and control. When firmware advertises runtime secondary-radio control, hosted Bluetooth and IEEE 802.15.4 are selected with `radio_service`:
 
 | Value | Secondary services |
 |---|---|
@@ -27,19 +29,18 @@ The selected hosted transport always carries Wi-Fi data and control. When firmwa
 
 Wi-Fi is not part of this mask.
 
-## Choose SDIO, SPI, or USB
+## Choose a transport
 
-| | SDIO | SPI | USB |
+| Transport | Bus signals | Runtime sidebands | Host requirements |
 |---|---|---|---|
-| **Typical use** | Dedicated MMC/SDIO connection when both host and ESP expose SDIO | Broad target/host coverage; requires Handshake and Data Ready GPIOs | ESP32-S31 USB 2.0 High-Speed connection with no sideband GPIOs |
-| **ESP targets** | ESP32, ESP32-C5, ESP32-C6, ESP32-C61 | ESP32, ESP32-S2, ESP32-S3, ESP32-S31, ESP32-C2, ESP32-C3, ESP32-C5, ESP32-C6, ESP32-C61 | ESP32-S31 |
-| **Bus signals** | CLK, CMD, DAT0-DAT3 | SCLK, MOSI, MISO, CS | USB D+, USB D- (High Speed) |
-| **Additional required GPIOs** | None for the runtime driver after enumeration; a platform MMC power sequence may be required by the board | ESP reset, Handshake, Data Ready | None |
-| **Host considerations** | SDIO controller, pull-ups, routing and signal integrity | SPI controller plus Device Tree node for reset, Handshake, and Data Ready | Standard USB host controller and USB connection |
+| SDIO | CLK, CMD, DAT0–DAT3 | None; optional wakeup and firmware-ready | MMC/SDIO controller and required pull-ups |
+| SPI | CS, CLK, MOSI, MISO | Handshake, Data Ready | SPI controller and GPIO interrupts |
+| SPI-HD/QSPI | CS, CLK, D0–D3 | Data Ready | SPI controller and driver supporting the required half-duplex and quad phases |
+| USB | D+, D− | None | USB host controller |
 
-> **SPI requires Handshake and Data Ready.** These GPIOs are part of normal transport operation. Configure them in ESP firmware and Linux Device Tree and connect both signals physically.
+Use [Hardware setup](../getting-started/hardware-setup.md) for ESP GPIO assignments, EN/reset, additional GPIOs and electrical requirements. Route the additional GPIOs on new hardware for future requirements.
 
-SPI also uses a host-controlled ESP reset/enable connection. SDIO recovery is in-band after the function has enumerated; a board may still need MMC power sequencing for initial enumeration. USB reset/recovery uses USB control requests and does not need sideband GPIOs.
+SPI-HD/QSPI is available on targets with SPI Slave-HD v2; controller and target qualification varies. The original ESP32 does not support this peripheral. USB runtime is currently available on ESP32-S31.
 
 ## Wi-Fi
 
@@ -51,7 +52,7 @@ See [Wi-Fi station](../guides/wifi-station.md) and [Wi-Fi access point](../guide
 
 ## Bluetooth
 
-On Bluetooth-capable targets, HCI can share the hosted SDIO/SPI/USB transport. Supported setups can instead use HCI over UART.
+On Bluetooth-capable targets, HCI can share the selected Hosted transport. Supported setups can instead use HCI over UART.
 
 ESP32 and ESP32-S31 expose BR/EDR + BLE dual-mode HCI. The other Bluetooth-capable targets in the table expose BLE HCI.
 
@@ -81,9 +82,10 @@ See [IEEE 802.15.4 RCP (Thread and Zigbee)](../guides/thread-rcp.md).
 
 A Linux host needs:
 
-- a working SDIO, SPI, or USB controller for the selected transport
+- a controller and Linux driver for the selected transport
 - for SPI, Device Tree support describing the `espressif,esp32-spi` node with reset, Handshake, and Data Ready GPIOs
-- for SDIO, an MMC/SDIO controller with appropriate pinctrl and optional `mmc-pwrseq` if pre-enumeration board reset is required
+- for SPI-HD/QSPI, a compatible controller and an `espressif,esp32-spi-hd` node with Data Ready and EN/reset GPIOs
+- for SDIO, an MMC/SDIO controller with appropriate pinctrl and `mmc-pwrseq` when using host-controlled EN reset
 - kernel headers or a prepared kernel tree matching the running kernel
 
 [Porting](../porting.md) covers integration with another Linux platform.

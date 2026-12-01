@@ -2,10 +2,10 @@
 
 ESP32-S31 uses its native USB 2.0 High-Speed peripheral for the ESP-Hosted USB transport. Linux binds the device to `esp32_usb.ko`.
 
-USB does not use the SPI Handshake/Data Ready lines or a host reset GPIO. Link setup and recovery use the USB data and control pipes.
+USB runtime does not use Handshake or Data Ready, and link setup and in-band recovery use the USB data and control pipes. Route EN and the target's additional GPIOs as shown below. See [Hardware setup](../getting-started/hardware-setup.md#usb).
 
 <p align="center">
-  <img src="../assets/usb-connection.svg" width="900" alt="ESP32-S31 USB connection and ESP-Hosted USB architecture">
+  <img src="../assets/usb-connection.svg" width="900" alt="USB OTG wiring including EN and additional GPIOs">
 </p>
 
 See [Hardware setup](../getting-started/hardware-setup.md#usb) for cabling and power notes.

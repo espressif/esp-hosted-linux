@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1120" height="560" viewBox="0 0 1120 560" role="img" aria-labelledby="title desc">
   <title id="title">ESP-Hosted-Linux system architecture</title>
-  <desc id="desc">Linux applications use standard networking, cfg80211 nl80211, Bluetooth HCI, and an OpenThread RCP character device. ESP-Hosted-Linux carries those paths over SDIO, SPI, or USB to ESP firmware and the Wi-Fi, Bluetooth, and IEEE 802.15.4 radios.</desc>
+  <desc id="desc">Linux applications use standard networking, cfg80211 nl80211, Bluetooth HCI, and an OpenThread RCP character device. ESP-Hosted-Linux carries those paths over SDIO, SPI, SPI-HD/QSPI or USB to ESP firmware and the Wi-Fi, Bluetooth, and IEEE 802.15.4 radios.</desc>
   <defs>
     <marker id="arrow" markerWidth="10" markerHeight="10" refX="9" refY="3" orient="auto-start-reverse" markerUnits="strokeWidth">
       <path d="M0,0 L0,6 L9,3 z" fill="#555"/>
@@ -38,7 +38,7 @@
   <text class="small" x="350" y="394">WLAN netdev · Wi-Fi control · hosted HCI · Thread RCP stream</text>
 
   <rect class="box" x="210" y="455" width="280" height="60"/>
-  <text class="label" x="350" y="493">Host SDIO / SPI / USB</text>
+  <text class="label" x="350" y="493">Host SDIO / SPI / QSPI / USB</text>
 
   <path class="bi" d="M350 165 V205"/>
   <path class="bi" d="M350 295 V335"/>
@@ -49,14 +49,15 @@
 
   <rect class="box" x="775" y="95" width="280" height="85"/>
   <text class="label" x="915" y="128">Wi-Fi / Bluetooth / 802.15.4</text>
-  <text class="small" x="915" y="154">ESP-IDF radio · controller · OpenThread RCP</text>
+  <text class="small" x="915" y="154">ESP-IDF radio and controller</text>
 
   <rect class="box hosted" x="770" y="235" width="290" height="90"/>
   <text class="label" x="915" y="270">ESP-Hosted firmware</text>
-  <text class="small" x="915" y="296">commands · events · WLAN / HCI / RCP forwarding</text>
+  <text class="small" x="915" y="292">commands and events</text>
+  <text class="small" x="915" y="310">WLAN / HCI / RCP forwarding</text>
 
   <rect class="box" x="775" y="455" width="280" height="60"/>
-  <text class="label" x="915" y="493">ESP SDIO / SPI / USB</text>
+  <text class="label" x="915" y="493">ESP SDIO / SPI / QSPI / USB</text>
 
   <path class="bi" d="M915 180 V235"/>
   <path class="bi" d="M915 325 V455"/>

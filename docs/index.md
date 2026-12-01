@@ -6,7 +6,7 @@ New to ESP-Hosted-Linux? Start with [Quick start](getting-started/quick-start.md
 
 - [Quick start](getting-started/quick-start.md) — build firmware, connect hardware, load the driver, and verify `wlanX`
 - [Supported hardware](reference/supported-hardware.md) — ESP targets, Wi-Fi capabilities, transport choices, Bluetooth, and 802.15.4 RCP support
-- [Hardware setup](getting-started/hardware-setup.md) — generic SDIO, SPI, USB, reset, pull-up, and optional Bluetooth UART requirements
+- [Hardware setup](getting-started/hardware-setup.md) — SDIO, SPI, SPI-HD/QSPI and USB wiring, reset, boot straps and optional UART connections
 - [Build, flash, and load](getting-started/build-and-flash.md) — ESP-IDF setup, firmware build, flashing, and Linux host-driver loading
 
 ## Wireless guides
@@ -24,6 +24,7 @@ New to ESP-Hosted-Linux? Start with [Quick start](getting-started/quick-start.md
 - [Overview](architecture/overview.md) — Linux control/data paths, Bluetooth HCI, ESP firmware, and the common transport header
 - [SDIO transport](architecture/sdio.md) — function IDs, registers, counters, CMD53 flow, and bring-up order
 - [SPI transport](architecture/spi.md) — required sideband GPIOs, transfer flow, initial clocking, and chip-select timing
+- [SPI-HD/QSPI transport](architecture/spi-hd.md) — half-duplex transfers, quad lanes and host controller requirements
 - [USB transport](architecture/usb.md) — USB 2.0 High-Speed bulk interface, framing, preallocated URBs, and in-band reset recovery
 
 ## Reference and platform work

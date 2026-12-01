@@ -25,6 +25,16 @@ else()
 endif()
 
 set(PROJECT_VER "${PROJECT_VER}")
+
+# Must run before project(), which regenerates sdkconfig and would discard
+# saved pins that are now hidden behind the pin assignment choice.
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/legacy_pin_config.cmake)
+if(DEFINED SDKCONFIG)
+    esp_hosted_check_legacy_pin_config("${SDKCONFIG}")
+else()
+    esp_hosted_check_legacy_pin_config("${CMAKE_CURRENT_LIST_DIR}/sdkconfig")
+endif()
+
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 set(EXCLUDE_COMPONENTS wpa_supplicant)
 project(network_adapter)

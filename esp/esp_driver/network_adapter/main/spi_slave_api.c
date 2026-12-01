@@ -58,21 +58,18 @@ static const char TAG[] = "FW_SPI";
 #define MAKE_SPI_DMA_ALIGNED(VAL)  (VAL += SPI_DMA_ALIGNMENT_BYTES - \
                 ((VAL)& SPI_DMA_ALIGNMENT_MASK))
 
+#define GPIO_MOSI CONFIG_ESP_HOSTED_SPI_GPIO_MOSI
+#define GPIO_MISO CONFIG_ESP_HOSTED_SPI_GPIO_MISO
+#define GPIO_SCLK CONFIG_ESP_HOSTED_SPI_GPIO_SCLK
+#define GPIO_CS   CONFIG_ESP_HOSTED_SPI_GPIO_CS
+
 /* Chipset specific configurations */
 #ifdef CONFIG_IDF_TARGET_ESP32
 
 #if (CONFIG_ESP_SPI_CONTROLLER == 3)
 #define ESP_SPI_CONTROLLER  2
-#define GPIO_MOSI       23
-#define GPIO_MISO       19
-#define GPIO_SCLK       18
-#define GPIO_CS         5
 #elif (CONFIG_ESP_SPI_CONTROLLER == 2)
 #define ESP_SPI_CONTROLLER  1
-#define GPIO_MISO       12
-#define GPIO_MOSI       13
-#define GPIO_SCLK       14
-#define GPIO_CS         15
 #else
 #error "Please choose correct SPI controller"
 #endif
@@ -84,10 +81,6 @@ static const char TAG[] = "FW_SPI";
 #elif defined CONFIG_IDF_TARGET_ESP32S2
 
 #define ESP_SPI_CONTROLLER      1
-#define GPIO_MOSI           11
-#define GPIO_MISO           13
-#define GPIO_SCLK           12
-#define GPIO_CS             10
 #define DMA_CHAN            ESP_SPI_CONTROLLER
 
 #define SPI_CLK_MHZ         30
@@ -95,10 +88,6 @@ static const char TAG[] = "FW_SPI";
 #elif defined CONFIG_IDF_TARGET_ESP32C3
 
 #define ESP_SPI_CONTROLLER      1
-#define GPIO_MOSI           7
-#define GPIO_MISO           2
-#define GPIO_SCLK           6
-#define GPIO_CS             10
 #define DMA_CHAN            SPI_DMA_CH_AUTO
 
 #define SPI_CLK_MHZ         30
@@ -106,10 +95,6 @@ static const char TAG[] = "FW_SPI";
 #elif defined CONFIG_IDF_TARGET_ESP32S3
 
 #define ESP_SPI_CONTROLLER      1
-#define GPIO_MOSI           11
-#define GPIO_MISO           13
-#define GPIO_SCLK           12
-#define GPIO_CS             10
 #define DMA_CHAN            SPI_DMA_CH_AUTO
 
 #define SPI_CLK_MHZ         30
@@ -117,10 +102,6 @@ static const char TAG[] = "FW_SPI";
 #elif defined CONFIG_IDF_TARGET_ESP32C2
 
 #define ESP_SPI_CONTROLLER      1
-#define GPIO_MOSI           7
-#define GPIO_MISO           2
-#define GPIO_SCLK           6
-#define GPIO_CS             10
 #define DMA_CHAN            SPI_DMA_CH_AUTO
 
 #define SPI_CLK_MHZ         30
@@ -128,10 +109,6 @@ static const char TAG[] = "FW_SPI";
 #elif defined CONFIG_IDF_TARGET_ESP32C5
 
 #define ESP_SPI_CONTROLLER     1
-#define GPIO_MOSI              7
-#define GPIO_MISO              2
-#define GPIO_SCLK              6
-#define GPIO_CS                10
 #define DMA_CHAN               SPI_DMA_CH_AUTO
 
 #define SPI_CLK_MHZ            30
@@ -139,10 +116,6 @@ static const char TAG[] = "FW_SPI";
 #elif defined CONFIG_IDF_TARGET_ESP32C6
 
 #define ESP_SPI_CONTROLLER      1
-#define GPIO_MOSI           7
-#define GPIO_MISO           2
-#define GPIO_SCLK           6
-#define GPIO_CS             10
 #define DMA_CHAN            SPI_DMA_CH_AUTO
 
 #define SPI_CLK_MHZ         26
@@ -150,22 +123,13 @@ static const char TAG[] = "FW_SPI";
 #elif defined CONFIG_IDF_TARGET_ESP32C61
 
 #define ESP_SPI_CONTROLLER      1
-#define GPIO_MOSI           7
-#define GPIO_MISO           2
-#define GPIO_SCLK           6
-#define GPIO_CS             8
 #define DMA_CHAN            SPI_DMA_CH_AUTO
 
 #define SPI_CLK_MHZ         26
 
 #elif defined CONFIG_IDF_TARGET_ESP32S31
 
-/* GPSPI2 (FSPI) IO_MUX quad pin set 1: CLK=20, MOSI=21, MISO=22, CS=23 */
 #define ESP_SPI_CONTROLLER      1
-#define GPIO_MOSI           21
-#define GPIO_MISO           22
-#define GPIO_SCLK           20
-#define GPIO_CS             23
 #define DMA_CHAN            SPI_DMA_CH_AUTO
 
 #define SPI_CLK_MHZ         26

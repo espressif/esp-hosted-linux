@@ -1,6 +1,6 @@
 # Architecture overview
 
-Linux keeps standard networking and Bluetooth interfaces. The hosted IEEE 802.15.4 RCP is exposed separately as the `/dev/esp_rcp0` character device. The firmware backend uses ESP-IDF OpenThread RCP/Spinel, while Thread or Zigbee policy stays in the host stack. ESP firmware owns the radio/controller side, and ESP-Hosted-Linux moves control messages and data between Linux and the ESP over SDIO, SPI, or USB.
+Linux keeps standard networking and Bluetooth interfaces. The hosted IEEE 802.15.4 RCP is exposed separately as the `/dev/esp_rcp0` character device. The firmware backend uses ESP-IDF OpenThread RCP/Spinel, while Thread or Zigbee policy stays in the host stack. ESP firmware owns the radio/controller side, and ESP-Hosted-Linux moves control messages and data between Linux and the ESP over SDIO, SPI, SPI-HD/QSPI or USB.
 
 ![ESP-Hosted-Linux system architecture](../assets/system-architecture.svg)
 
@@ -30,7 +30,7 @@ Linux network stack
 ESP-Hosted driver
 ```
 
-Bluetooth over the hosted SDIO/SPI/USB link uses Linux HCI:
+Bluetooth over the Hosted link uses Linux HCI:
 
 ```text
 BlueZ / HCI user space
@@ -55,7 +55,7 @@ Wi-Fi is the primary service and is independent of the secondary-radio selector.
 
 Normal Wi-Fi, Bluetooth, and Thread applications do not need a private ESP-Hosted user-space API. Module parameters and debugfs entries are used for setup, diagnostics, raw transport testing, OTA, and similar maintenance functions.
 
-When Bluetooth HCI is routed over UART instead, Linux attaches the UART HCI device through its normal Bluetooth UART path rather than sending HCI through the ESP-Hosted SDIO/SPI/USB driver. Similarly, firmware can optionally route OpenThread RCP to a dedicated UART interface if physical separation is required.
+When Bluetooth HCI is routed over UART instead, Linux attaches the UART HCI device through its normal Bluetooth UART path rather than sending HCI through the ESP-Hosted driver. Similarly, firmware can optionally route OpenThread RCP to a dedicated UART interface if physical separation is required.
 
 ## ESP firmware
 
@@ -63,7 +63,7 @@ ESP firmware lives in `esp/esp_driver/network_adapter/` and uses ESP-IDF radio/c
 
 It handles:
 
-- SDIO, SPI, or USB peripheral transport
+- SDIO, SPI, SPI-HD/QSPI or USB peripheral transport
 - host command processing and firmware responses/events
 - Wi-Fi data forwarding
 - Bluetooth HCI forwarding when HCI shares the hosted transport
@@ -71,7 +71,7 @@ It handles:
 
 ## Transport payload
 
-SDIO, SPI, and USB use the same packed 12-byte ESP-Hosted header before payload data. `offset` may be larger than 12 when DMA alignment padding is inserted.
+All four transports use the same packed 12-byte ESP-Hosted header before payload data. `offset` may be larger than 12 when DMA alignment padding is inserted.
 
 | Field | Size | Purpose |
 |---|---:|---|
@@ -88,4 +88,4 @@ SDIO, SPI, and USB use the same packed 12-byte ESP-Hosted header before payload 
 
 Multi-byte header fields are carried in little-endian wire order by current host and firmware code.
 
-[SDIO](sdio.md), [SPI](spi.md), and [USB](usb.md) describe bus-specific framing and transfer behavior.
+[SDIO](sdio.md), [SPI](spi.md), [SPI-HD/QSPI](spi-hd.md) and [USB](usb.md) describe bus-specific framing and transfer behavior.

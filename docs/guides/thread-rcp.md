@@ -29,7 +29,7 @@ compatible Zigbee Radio Spinel host
                  |
         ESP-Hosted driver
                  |
-          SDIO / SPI / USB
+          SDIO / SPI / SPI-HD / USB
                  |
         ESP-Hosted firmware
                  |
@@ -127,7 +127,7 @@ sudo ot-ctl ipaddr
 
 The RCP byte stream is not Thread-specific at the ESP-Hosted layer. A Zigbee host implementation that supports Espressif/OpenThread Radio Spinel can open the same `/dev/esp_rcp0` endpoint and use the ESP IEEE 802.15.4 radio.
 
-Espressif's Zigbee gateway uses an `ot_rcp` image as the remote 802.15.4 radio and communicates with it through Radio Spinel. On ESP-Hosted-Linux, SDIO/SPI/USB carries the same Spinel byte stream instead of a dedicated RCP UART.
+Espressif's Zigbee gateway uses an `ot_rcp` image as the remote 802.15.4 radio and communicates with it through Radio Spinel. On ESP-Hosted-Linux, the selected Hosted transport carries the same Spinel byte stream instead of a dedicated RCP UART.
 
 ESP-Hosted-Linux does not currently provide a Zigbee daemon or Zigbee-specific userspace wrapper. End-to-end Zigbee qualification should therefore use the intended Linux Zigbee host stack and be tracked separately from the existing OpenThread HIL qualification.
 
@@ -159,16 +159,9 @@ C6 OpenThread RCP has been physically qualified over SPI and SDIO.
 
 ESP32-S31 can route the OpenThread/Spinel RCP to a UART instead of the ESP-Hosted transport. This is an explicit alternative for products that require physically separate host interfaces.
 
-Disable hosted RCP and select the UART backend:
+In `idf.py menuconfig`, disable **IEEE 802.15.4 RCP byte stream over ESP-Hosted** under **Example Configuration**. Select the UART RCP backend in the ESP-IDF OpenThread settings, then enable **Expose OpenThread RCP over a dedicated UART** in **Example Configuration**.
 
-```text
-CONFIG_ESP_HOSTED_RCP=n
-CONFIG_OPENTHREAD_RCP_CUSTOM=n
-CONFIG_OPENTHREAD_RCP_UART=y
-CONFIG_ESP_THREAD_RCP_UART=y
-```
-
-The project defaults are UART2 at 460800 baud with hardware flow control disabled. Set `CONFIG_ESP_THREAD_RCP_UART_TX_PIN` and `CONFIG_ESP_THREAD_RCP_UART_RX_PIN` for the board. Bluetooth HCI can use a different UART, such as UART1.
+The project defaults are UART2 at 460800 baud with hardware flow control disabled. The default ESP TX/RX GPIOs are 16/17. Change them only if necessary in `CONFIG_ESP_THREAD_RCP_UART_TX_PIN` and `CONFIG_ESP_THREAD_RCP_UART_RX_PIN`. Bluetooth HCI can use a different UART, such as UART1.
 
 When the RCP uses the dedicated UART, Linux talks to that serial device directly; `/dev/esp_rcp0` is used only by the hosted RCP path.
 

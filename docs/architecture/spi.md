@@ -2,15 +2,17 @@
 
 ESP-Hosted-Linux uses full-duplex SPI plus two required ESP-to-host GPIOs to coordinate transfers between Linux and ESP firmware.
 
+For half-duplex SPI with quad data lines, see [SPI-HD/QSPI](spi-hd.md).
+
 ## Signals
 
 Along with MOSI, MISO, SCLK, chip select, reset, and ground, ESP-Hosted SPI requires:
 
 **Handshake** — ESP is ready for a transaction.
 
-**Data Ready** — ESP has a packet waiting for Linux.
+**Data Ready** — ESP has a packet waiting for Linux. The canonical GPIO is shared with SPI-HD/QSPI. For new boards, use the [shared SPI/QSPI wiring](../getting-started/hardware-setup.md#spi-hd-qspi), including D2/D3 and Handshake, so either transport can be selected without rewiring.
 
-Both signals must be assigned in the ESP firmware and Linux host configuration and physically connected between the ESP and host. They are required for normal SPI operation.
+Use the default ESP pin assignments in [Hardware setup](../getting-started/hardware-setup.md#spi). Both signals must be assigned in the ESP firmware and Linux host configuration and physically connected between the ESP and host. They are required for normal SPI operation.
 
 Linux can start a transfer when it has data to send, but it waits for ESP readiness before clocking the bus.
 
@@ -29,11 +31,11 @@ The SPI host driver binds to an `espressif,esp32-spi` Device Tree node rather th
   - Mode 2 (`CONFIG_ESP_SPI_MODE=2`, default): CPOL=1, CPHA=0 (`spi-cpol`)
   - Mode 3 (`CONFIG_ESP_SPI_MODE=3`): CPOL=1, CPHA=1 (`spi-cpol` and `spi-cpha`)
 - chip select: see [Chip select polarity](#chip-select-polarity) below
-- `reset-gpios`: optional GPIO descriptor for ESP reset/enable (active-low); preferred when the board exposes EN/reset
+- `reset-gpios`: GPIO descriptor for ESP EN/reset (active-low). Recommended for board-level reset and recovery; optional for runtime operation
 - `handshake-gpios`: required GPIO descriptor for Handshake interrupt input (active-high)
 - `data-ready-gpios`: required GPIO descriptor for Data Ready interrupt input (active-high)
 
-Example Device Tree snippet:
+Example Device Tree snippet (shared Raspberry Pi SPI/QSPI reference sidebands; adapt to your board):
 
 ```dts
 &spi0 {
@@ -46,7 +48,7 @@ Example Device Tree snippet:
         spi-cpol;
         reset-gpios = <&gpio 6 GPIO_ACTIVE_LOW>;
         handshake-gpios = <&gpio 22 GPIO_ACTIVE_HIGH>;
-        data-ready-gpios = <&gpio 27 GPIO_ACTIVE_HIGH>;
+        data-ready-gpios = <&gpio 12 GPIO_ACTIVE_HIGH>;
     };
 };
 ```

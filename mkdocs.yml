@@ -35,6 +35,7 @@ nav:
       - Overview: architecture/overview.md
       - SDIO transport: architecture/sdio.md
       - SPI transport: architecture/spi.md
+      - SPI-HD/QSPI transport: architecture/spi-hd.md
       - USB transport: architecture/usb.md
   - Reference:
       - Supported hardware: reference/supported-hardware.md

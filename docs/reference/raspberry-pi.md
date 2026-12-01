@@ -1,12 +1,10 @@
 # Raspberry Pi reference setup
 
-Raspberry Pi is a convenient development and validation host for ESP-Hosted-Linux, but it is not required. Use the generic [Hardware setup](../getting-started/hardware-setup.md), [Build, flash, and load](../getting-started/build-and-flash.md), and [Porting](../porting.md) pages for the platform-independent flow.
-
-This page collects the Raspberry Pi-specific pin mappings, boot configuration, UART setup, and `rpi_init.sh` helper usage in one place.
+For other Linux hosts, use the generic [Hardware setup](../getting-started/hardware-setup.md), [Build, flash, and load](../getting-started/build-and-flash.md), and [Porting](../porting.md) pages for the platform-independent flow.
 
 ## Pin numbering
 
-Pin numbers in the tables below are **physical 40-pin header numbers**. The `rpi_init.sh` helper uses **BCM GPIO numbers** when applying the SPI Device Tree overlay (`resetgpio=`, `handshakegpio=`, `datareadygpio=`). The helper defaults to BCM6 for reset (physical pin 31), BCM22 for Handshake (pin 15), and BCM27 for Data Ready (pin 13). Direct kernel module loading does not accept a `resetpin=` parameter.
+Pin numbers in the tables below are **physical 40-pin header numbers**. The `rpi_init.sh` helper uses **BCM GPIO numbers** when applying the SPI Device Tree overlay (`resetgpio=`, `handshakegpio=`, `datareadygpio=`). For new designs, use BCM6 for reset (physical pin 31), BCM22 for Handshake (pin 15), and BCM12 for Data Ready (pin 32) in both SPI and SPI-HD/QSPI. Handshake is connected on the board but used only by full-duplex SPI. Pass the GPIO options explicitly in the commands below; the helper's existing full-duplex SPI default is retained for previously wired boards. Direct kernel module loading does not accept a `resetpin=` parameter.
 
 Raspberry Pi GPIO is 3.3 V logic. Do not connect ESP signals to 5 V logic.
 
@@ -20,12 +18,13 @@ Use the ESP-side signal assignments from [Hardware setup](../getting-started/har
 | SCLK | 23 |
 | MISO | 21 |
 | MOSI | 19 |
-| Ground | 25 |
+| Ground | 39 |
 | Handshake (ESP → host) | 15 |
-| Data Ready (ESP → host) | 13 |
-| ESP reset | 31 |
+| Data Ready (ESP → host) | 32 |
+| ESP EN/reset (active low) | 31 |
+| Additional GPIOs | Board-selected free GPIOs; see [additional GPIOs](../getting-started/hardware-setup.md#additional-gpio-connections) |
 
-**Handshake and Data Ready are mandatory for SPI operation.** The helper uses BCM22 for Handshake, BCM27 for Data Ready, and BCM6 for ESP reset by default.
+**Handshake and Data Ready are mandatory for SPI operation.** Connect EN and the additional GPIOs in the table. For shared strap/runtime pins, use the same physical net and release the reset-time driver before runtime; allocate additional GPIOs only for other straps. See the [shared SPI/QSPI wiring](../rpi5-spi-hd-qio.md#raspberry-pi-5-wiring) for D2/D3 and target-specific requirements.
 
 Enable SPI in the active Raspberry Pi `config.txt`:
 
@@ -37,10 +36,10 @@ Recent Raspberry Pi OS images keep this file at `/boot/firmware/config.txt`; old
 
 The project helper builds and loads `spidev_disabler.dts` before inserting the ESP SPI module so `spidev` does not claim the same chip select.
 
-## Optional SPI-HD / QSPI on Raspberry Pi 5
+## SPI-HD / QSPI on Raspberry Pi 5
 
 `spi_hd` uses ESP SPI Slave-HD with four bidirectional data lines
-(SIO0–SIO3). Unlike standard `spi`, it needs no Handshake GPIO.
+(SIO0–SIO3). Unlike standard `spi`, it does not use Handshake. Connect the SPI-only Handshake line on new QSPI-capable boards so they can also use full-duplex SPI.
 
 Raspberry Pi 5 RP1 SPI0 requires a Linux driver with quad-transfer
 support. Pi 4 and older onboard SPI controllers lack quad support.
@@ -61,10 +60,11 @@ Use the ESP-side signal assignments and pull-up guidance from [Hardware setup](.
 | DAT0 | 18 |
 | DAT1 | 22 |
 | DAT2 | 37 |
-| ESP reset | 31 |
+| ESP EN/reset (active low) | 31 |
+| Additional GPIOs | Board-selected free GPIOs; see [additional GPIOs](../getting-started/hardware-setup.md#additional-gpio-connections) |
 | Ground | 39 |
 
-For production SDIO recovery with host-controlled ESP EN, first install
+For the legacy Raspberry Pi MMC controller (`sdio` overlay), to enable full-chip recovery with host-controlled ESP EN, first install
 `host/overlays/esp32-sdio-pwrseq.dtbo` into the Raspberry Pi boot overlays
 directory, then enable the reset pwrseq **before** the SDIO overlay in the active
 `config.txt`:
@@ -78,13 +78,13 @@ The ESP overlay marks the MMC host with `espressif,full-chip-reset`; the Linux
 driver will only treat `mmc_hw_reset()` as a firmware reincarnation when that
 explicit marker and a bound pwrseq are both present. Reboot after changing the
 boot Device Tree. Without this overlay, SDIO remains supported and recovery uses
-the generation-ACKed in-band software reboot fallback.
+the generation-ACKed in-band software reboot fallback. On other MMC controllers, including RP1, use the appropriate controller pinctrl and an equivalent power-sequence node rather than assuming the legacy overlay targets the correct device.
 
 ## USB reference connection
 
 ESP32-S31 provides a native USB 2.0 High-Speed bulk interface. Connect the ESP32-S31 USB port directly to any available USB port on the Raspberry Pi using a standard USB cable.
 
-- No Raspberry Pi GPIOs, Device Tree overlays, or external D+/D- pull-ups are required.
+- USB runtime requires no Raspberry Pi Handshake/Data Ready GPIOs, Device Tree overlay or external D+/D- pull-ups. Route EN and the [USB additional GPIOs](../getting-started/hardware-setup.md#usb) as shown in Hardware setup.
 - VBUS is present on the normal USB cable; power the ESP board according to its board design.
 - Ready replay and firmware restart requests are communicated in-band with USB vendor control transfers.
 - Verify USB enumeration with `lsusb -d 303a:4002`.
@@ -124,14 +124,16 @@ From `host/`:
 ```sh
 ./rpi_init.sh sdio
 # or
-./rpi_init.sh spi
+./rpi_init.sh spi resetgpio=6 handshakegpio=22 datareadygpio=12
+# or (Pi 5 with quad-capable controller driver)
+./rpi_init.sh spi_hd resetgpio=6 datareadygpio=12
 # or
 ./rpi_init.sh usb
 ```
 
-The helper combines the common module build/load flow with Raspberry Pi-specific bus and GPIO setup. For SPI, it compiles and applies the Device Tree overlay (`overlays/esp32-spi.dtbo` and `spidev_disabler.dtbo`) using BCM6 for ESP reset, BCM22 for Handshake, and BCM27 for Data Ready unless overridden. For SDIO, it builds `overlays/esp32-sdio-pwrseq.dtbo` when `dtc` is available and, after loading the driver, waits briefly for the ESP SDIO function to bind before verifying the full-chip-reset marker on that controller ancestry; neither `dtc` nor the hardware-reset overlay is required for the acknowledged software-reboot fallback. For USB, no GPIO or Device Tree setup is required; `./rpi_init.sh usb` builds and loads `esp32_usb.ko`, and the USB core binds the device when connected.
+The helper combines the common module build/load flow with Raspberry Pi-specific bus and GPIO setup. For SPI, it compiles and applies the Device Tree overlay (`overlays/esp32-spi.dtbo` and `spidev_disabler.dtbo`) using the GPIOs specified in the command above. The explicit `datareadygpio=12` selects the shared reference wiring without changing defaults for existing installations. For SDIO, it builds `overlays/esp32-sdio-pwrseq.dtbo` when `dtc` is available and, after loading the driver, waits briefly for the ESP SDIO function to bind before verifying the full-chip-reset marker on that controller ancestry; neither `dtc` nor the hardware-reset overlay is required for the acknowledged software-reboot fallback. For USB runtime, no GPIO or Device Tree setup is required; `./rpi_init.sh usb` builds and loads `esp32_usb.ko`, and the USB core binds the device when connected.
 
-The **default** SPI and SDIO reference mappings conflict: Raspberry Pi SDIO uses BCM22..27, while default ESP SPI uses BCM22/27 for Handshake/Data Ready, and the ESP SDIO pwrseq uses BCM6, the default SPI reset. The helper reads the live SDIO `brcm,pins` group and pwrseq reset GPIO and refuses SPI only when those boot-owned GPIOs overlap SPI0 (GPIO7..11) or the selected ESP control GPIOs. Alternate Raspberry Pi SDIO groups such as GPIO34..39 can therefore coexist with SPI when the complete GPIO sets are disjoint. Unknown/custom active SDIO pinmuxes still fail closed.
+The SPI and SDIO reference mappings are alternatives, not simultaneous configurations: Raspberry Pi legacy SDIO uses BCM22..27, which overlaps the recommended SPI Handshake at BCM22; the SDIO pwrseq and SPI also share BCM6 for reset. The helper reads the live SDIO `brcm,pins` group and pwrseq reset GPIO and refuses SPI only when those boot-owned GPIOs overlap SPI0 (GPIO7..11) or the selected ESP control GPIOs. Alternate Raspberry Pi SDIO groups such as GPIO34..39 can therefore coexist with SPI when the complete GPIO sets are disjoint. Unknown/custom active SDIO pinmuxes still fail closed.
 
 Useful arguments include:
 
@@ -140,14 +142,14 @@ Useful arguments include:
 | `ap_support` | Build with access-point support |
 | `btuart` | Configure Raspberry Pi pins for 4-wire HCI UART |
 | `btuart_2pins` | Configure Raspberry Pi TX/RX pins for HCI UART without hardware flow control |
-| `resetgpio=<BCM-number>` | Override ESP reset GPIO in SPI Device Tree overlay; default is BCM6 (`resetpin=` is accepted as an alias) |
+| `resetgpio=<BCM-number>` | Override ESP reset GPIO for SPI or SPI-HD; default is BCM6 (`resetpin=` is accepted as an alias) |
 | `handshakegpio=<BCM-number>` | Override Handshake GPIO in SPI Device Tree overlay; default is BCM22 |
-| `datareadygpio=<BCM-number>` | Override Data Ready GPIO in SPI Device Tree overlay; default is BCM27 |
+| `datareadygpio=<BCM-number>` | Set Data Ready GPIO; use BCM12 for the shared reference wiring in both transports |
 | `rawtp_host_to_esp` | Run raw host-to-ESP transport traffic |
 | `rawtp_esp_to_host` | Run raw ESP-to-host transport traffic |
 | `ota_file=/path/to/firmware.bin` | Send a firmware image to ESP |
 
-Run `./rpi_init.sh --help` for the complete argument list.
+Run `./rpi_init.sh --help` for the complete argument list. When changing transports, start from a clean host boot without the previous transport overlay or driver and select the matching ESP firmware. Do not load both SPI transports on the same chip select.
 
 ### Select hosted Bluetooth or Thread
 
@@ -159,7 +161,7 @@ echo bt+154 | sudo tee /sys/module/esp32_usb/parameters/radio_service
 cat /sys/module/esp32_usb/parameters/radio_service_active
 ```
 
-Use `esp32_spi` or `esp32_sdio` in the path for those transports.
+Use `esp32_sdio`, `esp32_spi`, `esp32_spi_hd` or `esp32_usb` in the path for the selected transport.
 
 ## Verify bring-up
 
