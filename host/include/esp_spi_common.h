@@ -7,12 +7,18 @@
 #include <linux/errno.h>
 #include <linux/interrupt.h>
 #include <linux/skbuff.h>
+#include <linux/spi/spi.h>
 #include "esp.h"
-#include "esp_cmd.h"
-#include "esp_host_wire_bounds.h"
 #include "esp_transport_buf.h"
 
-/* Shared transport-independent buffer alignment and command metadata. */
+/* SPI-family chipset policy, buffers, GPIO and controller setup. */
+
+#define ESP_SPI_HD_CHIPSET_MASK (BIT_ULL(ESP_FIRMWARE_CHIP_ESP32S2) | \
+	BIT_ULL(ESP_FIRMWARE_CHIP_ESP32S3) | BIT_ULL(ESP_FIRMWARE_CHIP_ESP32C2) | \
+	BIT_ULL(ESP_FIRMWARE_CHIP_ESP32C3) | BIT_ULL(ESP_FIRMWARE_CHIP_ESP32C5) | \
+	BIT_ULL(ESP_FIRMWARE_CHIP_ESP32C6) | BIT_ULL(ESP_FIRMWARE_CHIP_ESP32C61) | \
+	BIT_ULL(ESP_FIRMWARE_CHIP_ESP32S31))
+
 static inline struct sk_buff *esp_spi_alloc_aligned_skb(u32 len,
 							  u32 min_len)
 {
@@ -26,36 +32,26 @@ static inline unsigned long esp_spi_gpio_irq_flags(struct gpio_desc *gpio)
 		IRQF_TRIGGER_FALLING : IRQF_TRIGGER_RISING;
 }
 
-static inline bool esp_spi_get_cmd_info(struct sk_buff *skb, u8 *cmd_code, u16 *cmd_seq)
+/* Restore software and controller state even if initial setup failed.
+ * spi_setup() may normalize the software fields, so restore them again. */
+static inline void esp_spi_restore_config(struct spi_device *spi,
+					  u32 speed, u32 mode, u8 bits,
+					  bool setup_attempted)
 {
-	struct esp_payload_header *payload_header;
-	struct command_header *cmd;
-	u16 offset;
+	int ret;
 
-	if (!skb || skb->len < sizeof(*payload_header))
-		return false;
-	payload_header = (struct esp_payload_header *)skb->data;
-	if (payload_header->packet_type != PACKET_TYPE_COMMAND_REQUEST)
-		return false;
-	offset = esp_wire_le16_to_cpu(payload_header->offset);
-	if (offset + sizeof(*cmd) > skb->len)
-		return false;
-	cmd = (struct command_header *)(skb->data + offset);
-	if (cmd_code)
-		*cmd_code = cmd->cmd_code;
-	if (cmd_seq)
-		*cmd_seq = esp_wire_le16_to_cpu(cmd->seq_num);
-	return true;
-}
+	spi->max_speed_hz = speed;
+	spi->mode = mode;
+	spi->bits_per_word = bits;
+	if (!setup_attempted)
+		return;
 
-static inline bool esp_spi_is_stateful_packet(const struct sk_buff *skb)
-{
-	const struct esp_payload_header *header;
-
-	if (!skb || skb->len < sizeof(*header))
-		return false;
-	header = (const void *)skb->data;
-	return header->if_type == ESP_HCI_IF || header->if_type == ESP_RCP_IF;
+	ret = spi_setup(spi);
+	if (ret)
+		dev_warn(&spi->dev, "Failed to restore SPI controller settings: %d\n", ret);
+	spi->max_speed_hz = speed;
+	spi->mode = mode;
+	spi->bits_per_word = bits;
 }
 
 /* Assert the logical reset level, deassert it and release the line.
@@ -83,6 +79,17 @@ static inline int esp_spi_pulse_reset_gpio(struct gpio_desc *gpio, bool *driven,
 	if (settle_ms)
 		msleep(settle_ms);
 	return 0;
+}
+
+/* Restore input only if this binding actually drove the reset line. */
+static inline void esp_spi_release_reset_gpio(struct gpio_desc **gpio, bool *driven)
+{
+	if (!*gpio)
+		return;
+	if (*driven && gpiod_direction_input(*gpio))
+		esp_warn("Failed to release SPI-family reset GPIO\n");
+	*driven = false;
+	*gpio = NULL;
 }
 
 #endif /* ESP_SPI_COMMON_H */

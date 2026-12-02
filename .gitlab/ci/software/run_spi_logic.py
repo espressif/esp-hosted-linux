@@ -32,9 +32,10 @@ def main():
     if harness.count(marker) != 1:
         raise ValueError("SPI harness marker changed")
     extracted = [extract_function(src, n) for n in FUNCTIONS]
-    common = (ROOT / "host/include/esp_spi_common.h").read_text()
-    extracted.append(extract_typed_function(common, "esp_spi_get_cmd_info", "inline bool"))
-    extracted.append(extract_typed_function(common, "esp_spi_is_stateful_packet", "inline bool"))
+    common = (ROOT / "host/include/esp_transport_tx.h").read_text()
+    extracted.append(extract_typed_function(common, "esp_tx_frame_valid", "inline bool"))
+    extracted.append(extract_typed_function(common, "esp_tx_get_cmd_info", "inline bool"))
+    extracted.append(extract_typed_function(common, "esp_tx_is_stateful_packet", "inline bool"))
     extracted.extend(extract_typed_function(src, n, "int")
                      for n in HOST_INT_FUNCTIONS)
     extracted.append(

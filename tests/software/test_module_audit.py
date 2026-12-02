@@ -23,7 +23,8 @@ class AuditModuleTests(unittest.TestCase):
             folder = self.root / t
             folder.mkdir()
             raw = b"\x7fELF" + t.encode()
-            (folder / f"esp32_{t}.ko").write_bytes(raw)
+            module = "esp_hosted.ko" if t == "hosted" else f"esp32_{t}.ko"
+            (folder / module).write_bytes(raw)
             (folder / "modinfo.txt").write_text("license: GPL\n")
             (folder / "sha256.txt").write_text(hashlib.sha256(raw).hexdigest() + "  module\n")
 
@@ -36,7 +37,7 @@ class AuditModuleTests(unittest.TestCase):
             return "6.1.184 SMP mod_unload ARMv7 p2v8\n"
         raise AssertionError(args)
 
-    def test_all_four_proper_artifact_sets_pass(self):
+    def test_all_module_variants_proper_artifact_sets_pass(self):
         with patch.object(mod, "command", self.fake_command):
             results = mod.audit(self.root, "6.1.184", "arm")
         self.assertEqual(list(results), list(mod.TRANSPORTS))

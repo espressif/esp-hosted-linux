@@ -22,6 +22,34 @@
 #include <linux/err.h>
 #include <linux/mutex.h>
 
+/*
+ * Each in-use node holds a reference on its pool and on the adapter.
+ * Teardown waits a bounded time for holders, then orphans the pool rather
+ * than blocking unbind forever: a late holder recycles into the orphaned
+ * pool and the last reference frees it. A leaked node costs this memory,
+ * never a hung removal or a use-after-free.
+ */
+struct esp_cmd_pool {
+	struct kref refs;
+	struct esp_adapter *adapter;
+	/* Written under cmd_lock and cmd_free_queue_lock. */
+	bool orphaned;
+	struct command_node nodes[ESP_NUM_OF_CMD_NODES];
+};
+
+static void esp_cmd_pool_release(struct kref *ref)
+{
+	struct esp_cmd_pool *pool = container_of(ref, struct esp_cmd_pool, refs);
+	int i;
+
+	for (i = 0; i < ESP_NUM_OF_CMD_NODES; i++) {
+		kfree(pool->nodes[i].mgmt_frame);
+		dev_kfree_skb_any(pool->nodes[i].cmd_skb);
+		dev_kfree_skb_any(pool->nodes[i].resp_skb);
+	}
+	kfree(pool);
+}
+
 #define COMMAND_RESPONSE_TIMEOUT (5 * HZ)
 #define OTA_COMMAND_RESPONSE_TIMEOUT (30 * HZ)
 #define SCAN_COMPLETION_TIMEOUT  (30 * HZ)
@@ -47,7 +75,6 @@ struct hosted_mgmt_tx_status_event {
 	uint8_t pad[3];
 	uint8_t frame[];
 } __packed;
-extern u32 raw_tp_mode;
 
 static inline bool esp_size_add_overflow(size_t a, size_t b, size_t *sum)
 {
@@ -504,8 +531,7 @@ static void esp_mlme_timeout_work(struct work_struct *work)
 		esp_err("MLME ASSOC timeout awaiting terminal event from firmware\n");
 		esp_wifi_clear_assoc_pending(priv);
 		if (priv->adapter) {
-			esp_schedule_fw_reset_recovery(priv->adapter);
-			esp_request_firmware_restart(priv->adapter);
+			esp_restart_firmware(priv->adapter);
 		}
 	}
 	if (disc_timed_out) {
@@ -517,16 +543,14 @@ static void esp_mlme_timeout_work(struct work_struct *work)
 		if (priv->ndev)
 			CFG80211_DISCONNECTED(priv->ndev, WLAN_REASON_UNSPECIFIED, NULL, 0, true, GFP_KERNEL);
 		if (priv->adapter) {
-			esp_schedule_fw_reset_recovery(priv->adapter);
-			esp_request_firmware_restart(priv->adapter);
+			esp_restart_firmware(priv->adapter);
 		}
 	}
 	if (auth_timed_out) {
 		esp_err("MLME AUTH timeout awaiting terminal event from firmware\n");
 		esp_wifi_clear_auth_pending(priv);
 		if (priv->adapter) {
-			esp_schedule_fw_reset_recovery(priv->adapter);
-			esp_request_firmware_restart(priv->adapter);
+			esp_restart_firmware(priv->adapter);
 		}
 	}
 }
@@ -548,8 +572,7 @@ static void esp_scan_timeout_work(struct work_struct *work)
 		}
 		if (req && priv->adapter) {
 			esp_warn("Scan timeout awaiting scan done from firmware, aborting scan\n");
-			esp_schedule_fw_reset_recovery(priv->adapter);
-			esp_request_firmware_restart(priv->adapter);
+			esp_restart_firmware(priv->adapter);
 		}
 	}
 }
@@ -681,8 +704,7 @@ static void esp_mlme_stage_event(struct esp_wifi_device *priv,
 		}
 		spin_unlock_bh(&priv->bss_lock);
 		if (priv->adapter) {
-			esp_schedule_fw_reset_recovery(priv->adapter);
-			esp_request_firmware_restart(priv->adapter);
+			esp_restart_firmware(priv->adapter);
 		}
 		return;
 	}
@@ -782,7 +804,7 @@ static bool esp_cmd_is_admitted(struct esp_adapter *adapter, u8 cmd_code)
 	if (test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags))
 		return cmd_code == CMD_DEINIT_INTERFACE &&
 		       test_bit(ESP_ALLOW_DEINIT, &adapter->state_flags);
-	if (test_bit(ESP_ALLOW_RECONSTRUCT, &adapter->state_flags))
+	if (esp_boot_reconstructing(adapter))
 		return cmd_code == CMD_INIT_INTERFACE ||
 		       cmd_code == CMD_GET_MAC ||
 		       cmd_code == CMD_DEINIT_INTERFACE ||
@@ -795,12 +817,34 @@ static bool esp_cmd_is_admitted(struct esp_adapter *adapter, u8 cmd_code)
 	if (test_bit(ESP_CLEANUP_IN_PROGRESS, &adapter->state_flags))
 		return cmd_code == CMD_DEINIT_INTERFACE &&
 		       test_bit(ESP_ALLOW_DEINIT, &adapter->state_flags);
+	/*
+	 * Ordinary control belongs only to a fully committed firmware session.
+	 * A recovery request can race cfg80211 after Linux objects are visible;
+	 * reject it here as well as in the worker so a queued command cannot
+	 * cross the recovery boundary.
+	 */
+	if (test_bit(ESP_FW_RECOVERY_PENDING, &adapter->state_flags) ||
+	    test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags) ||
+	    atomic_read(&adapter->state) < ESP_CONTEXT_READY)
+		return false;
 	return true;
+}
+
+/* Caller holds cmd_lock. The node reference pins pool, not its incarnation.
+ * Fence on the firmware incarnation, not fw_recovery_gen: a transport-only
+ * recovery keeps the firmware session, so its in-flight commands stay valid. */
+static bool esp_cmd_node_current(struct esp_adapter *adapter,
+                                 const struct command_node *node)
+{
+	return node->pool == adapter->cmd_pool && !node->pool->orphaned &&
+		test_bit(ESP_CMD_INIT_DONE, &adapter->state_flags) &&
+		node->generation == (u32)atomic_read(&adapter->cmd_incarnation);
 }
 
 static struct command_node *get_free_cmd_node(struct esp_adapter *adapter, u8 cmd_code)
 {
 	struct command_node *cmd_node;
+	struct sk_buff *(*alloc_skb)(u32 len);
 
 	spin_lock_bh(&adapter->cmd_lock);
 	if (!test_bit(ESP_CMD_INIT_DONE, &adapter->state_flags)) {
@@ -808,7 +852,9 @@ static struct command_node *get_free_cmd_node(struct esp_adapter *adapter, u8 cm
 		return ERR_PTR(-EBUSY);
 	}
 
-	if (!esp_cmd_is_admitted(adapter, cmd_code)) {
+	if (!esp_cmd_is_admitted(adapter, cmd_code) ||
+	    test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags) ||
+	    !adapter->if_ops || !adapter->if_ops->alloc_skb) {
 		spin_unlock_bh(&adapter->cmd_lock);
 		return ERR_PTR(-EBUSY);
 	}
@@ -826,11 +872,20 @@ static struct command_node *get_free_cmd_node(struct esp_adapter *adapter, u8 cm
 	list_del_init(&cmd_node->list);
 	cmd_node->in_pending_queue = false;
 	cmd_node->in_use = true;
+	cmd_node->generation = atomic_read(&adapter->cmd_incarnation);
+	cmd_node->cmd_code = cmd_code;
+	cmd_node->cmd_seq = ++adapter->next_cmd_seq;
+	if (!cmd_node->cmd_seq)
+		cmd_node->cmd_seq = ++adapter->next_cmd_seq;
+	alloc_skb = adapter->if_ops->alloc_skb;
 	atomic_inc(&adapter->cmd_nodes_in_use);
+	kref_get(&cmd_node->pool->refs);
+	esp_adapter_get(adapter);
 	spin_unlock_bh(&adapter->cmd_free_queue_lock);
 	spin_unlock_bh(&adapter->cmd_lock);
 
-	cmd_node->cmd_skb = esp_if_alloc_skb(adapter, ESP_SIZE_OF_CMD_NODE);
+	/* Allocators use no physical context; snapshot while admitted. */
+	cmd_node->cmd_skb = alloc_skb(ESP_SIZE_OF_CMD_NODE);
 	if (!cmd_node->cmd_skb) {
 		esp_err("No free cmd node skb found\n");
 		recycle_cmd_node(adapter, cmd_node);
@@ -884,7 +939,8 @@ static int queue_cmd_node(struct esp_adapter *adapter,
 	spin_lock_bh(&adapter->cmd_lock);
 	spin_lock_bh(&adapter->cmd_pending_queue_lock);
 
-	if (!esp_cmd_is_admitted(adapter, cmd_node->cmd_code)) {
+	if (!esp_cmd_node_current(adapter, cmd_node) ||
+	    !esp_cmd_is_admitted(adapter, cmd_node->cmd_code)) {
 		cmd_node->result = -ESHUTDOWN;
 		cmd_node->completed = true;
 		spin_unlock_bh(&adapter->cmd_pending_queue_lock);
@@ -1128,22 +1184,32 @@ static int decode_monitor_resp(struct command_node *cmd_node)
 static void recycle_cmd_node(struct esp_adapter *adapter,
 		struct command_node *cmd_node)
 {
+	struct esp_cmd_pool *pool;
 	bool was_in_use;
 
 	if (!adapter || !cmd_node)
 		return;
 
+	pool = cmd_node->pool;
 	was_in_use = cmd_node->in_use;
 	reset_cmd_node(adapter, cmd_node);
 	cmd_node->in_use = false;
 
+	/* An orphaned pool is no longer the adapter's: neither its free list
+	 * nor the adapter's in-use count may see this node again. */
 	spin_lock_bh(&adapter->cmd_free_queue_lock);
-	list_add_tail(&cmd_node->list, &adapter->cmd_free_queue);
+	if (!pool->orphaned) {
+		list_add_tail(&cmd_node->list, &adapter->cmd_free_queue);
+		if (was_in_use)
+			atomic_dec(&adapter->cmd_nodes_in_use);
+	}
 	spin_unlock_bh(&adapter->cmd_free_queue_lock);
 
 	if (was_in_use) {
-		atomic_dec(&adapter->cmd_nodes_in_use);
 		wake_up_all(&adapter->wait_for_cmd_resp);
+		kref_put(&pool->refs, esp_cmd_pool_release);
+		/* Last: may release the adapter after its binding was freed. */
+		esp_adapter_put(adapter);
 	}
 }
 
@@ -1208,7 +1274,9 @@ static long esp_cmd_wait_event_guard(struct esp_adapter *adapter,
 
 	/* On timeout, synchronize with cmd_work and pending queue under lock */
 	spin_lock_bh(&adapter->cmd_lock);
-	if (cmd_node->completed) {
+	if (!esp_cmd_node_current(adapter, cmd_node)) {
+		ret = -ESHUTDOWN;
+	} else if (cmd_node->completed) {
 		ret = 1;
 	} else {
 		/* Safely retire command if still queued in pending queue before cmd_work can submit it */
@@ -1228,7 +1296,7 @@ static long esp_cmd_wait_event_guard(struct esp_adapter *adapter,
 		    esp_cmd_timeout_is_commit_ambiguous(cmd_node->cmd_code) &&
 		    !test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags) &&
 		    !test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags) &&
-		    !test_bit(ESP_ALLOW_RECONSTRUCT, &adapter->state_flags) &&
+		    !esp_boot_reconstructing(adapter) &&
 		    !test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags)) {
 			restart = true;
 		}
@@ -1238,8 +1306,7 @@ static long esp_cmd_wait_event_guard(struct esp_adapter *adapter,
 	if (restart) {
 		esp_err("CMD_TIMEOUT_QUARANTINE code=%u seq=%u\n",
 			cmd_node->cmd_code, cmd_node->cmd_seq);
-		esp_schedule_fw_reset_recovery(adapter);
-		esp_request_firmware_restart(adapter);
+		esp_restart_firmware_generation(adapter, cmd_node->generation);
 	}
 
 	return ret;
@@ -1252,19 +1319,18 @@ static int wait_and_decode_cmd_resp(struct esp_wifi_device *priv,
 	unsigned long elapsed_ms = 0;
 	unsigned long sent_ms = 0;
 	bool was_current = false;
+	bool restart = false;
+	struct esp_cmd_pool *pool = cmd_node ? cmd_node->pool : NULL;
 	int ret = 0;
 
-	if (!priv || !priv->adapter || !cmd_node) {
-		esp_info("Invalid params\n");
-		if (priv && priv->adapter) {
-			adapter = priv->adapter;
-			if (cmd_node)
-				recycle_cmd_node(adapter, cmd_node);
-		}
+	if (!cmd_node)
+		return -EINVAL;
+	/* Do not dereference a possibly retired priv to find the owner. */
+	adapter = cmd_node->pool->adapter;
+	if (!priv) {
+		recycle_cmd_node(adapter, cmd_node);
 		return -EINVAL;
 	}
-
-	adapter = priv->adapter;
 
 	/* Once submitted, command ownership is protocol state. Do not let a
 	 * userspace signal abandon a command that firmware may still execute.
@@ -1285,6 +1351,14 @@ static int wait_and_decode_cmd_resp(struct esp_wifi_device *priv,
 		sent_ms = jiffies_to_msecs(jiffies - cmd_node->sent_at);
 
 	spin_lock_bh(&adapter->cmd_lock);
+	/* A retired holder may only recycle. The lock serializes decoder side
+	 * effects against closing command admission and endpoint retirement. */
+	if (!esp_cmd_node_current(adapter, cmd_node)) {
+		if (adapter->cur_cmd == cmd_node)
+			adapter->cur_cmd = NULL;
+		ret = -ESHUTDOWN;
+		goto unlock_recycle;
+	}
 	/* A response can win the race at the timeout boundary after the wait
 	 * returned zero. Recheck completion while holding the same lock used by
 	 * process_cmd_resp() before declaring the command lost. */
@@ -1321,7 +1395,6 @@ static int wait_and_decode_cmd_resp(struct esp_wifi_device *priv,
 	} else if (ret > 0) {
 		ret = cmd_node->result;
 	}
-	spin_unlock_bh(&adapter->cmd_lock);
 
 	if (ret == -ETIMEDOUT)
 		esp_err("CMD_TIMEOUT code=%u seq=%u stage=%s elapsed_ms=%lu sent_ms=%lu\n",
@@ -1343,12 +1416,11 @@ static int wait_and_decode_cmd_resp(struct esp_wifi_device *priv,
 	    !test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags) &&
 	    !test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags) &&
 	    !test_bit(ESP_OTA_IN_PROGRESS, &adapter->state_flags) &&
-	    !test_bit(ESP_ALLOW_RECONSTRUCT, &adapter->state_flags) &&
+	    !esp_boot_reconstructing(adapter) &&
 	    !test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags)) {
 		esp_err("CMD_TIMEOUT_RESTART code=%u seq=%u: submitted command state unknown\n",
 			cmd_node->cmd_code, cmd_node->cmd_seq);
-		esp_schedule_fw_reset_recovery(adapter);
-		esp_request_firmware_restart(adapter);
+		restart = true;
 	}
 
 	if (!test_bit(ESP_DRIVER_ACTIVE, &adapter->state_flags) && !ret)
@@ -1439,63 +1511,87 @@ static int wait_and_decode_cmd_resp(struct esp_wifi_device *priv,
 		break;
 	}
 
+unlock_recycle:
+	spin_unlock_bh(&adapter->cmd_lock);
+	/* Recovery may sleep, and must compare the captured generation under
+	 * fw_recovery_lock rather than restart a later incarnation. */
+	if (restart)
+		esp_restart_firmware_generation(adapter, cmd_node->generation);
+
+	/* Pin the pool as well: comparing a freed pool address could match a
+	 * newly allocated pool at the same address. */
+	kref_get(&pool->refs);
+	esp_adapter_get(adapter);
 	recycle_cmd_node(adapter, cmd_node);
 
-	/* The completed/timed-out node is no longer current or pending. This is
-	 * the only safe point to start the next command. */
-	if (adapter->cmd_wq && test_bit(ESP_CMD_INIT_DONE, &adapter->state_flags))
+	spin_lock_bh(&adapter->cmd_lock);
+	if (adapter->cmd_pool == pool && !pool->orphaned &&
+	    adapter->cmd_wq && test_bit(ESP_CMD_INIT_DONE, &adapter->state_flags))
 		queue_work(adapter->cmd_wq, &adapter->cmd_work);
+	spin_unlock_bh(&adapter->cmd_lock);
+	kref_put(&pool->refs, esp_cmd_pool_release);
+	esp_adapter_put(adapter);
 	return ret;
 }
 
+/* Drop the adapter's ownership of its pool; in-use nodes keep it alive. */
 static void free_esp_cmd_pool(struct esp_adapter *adapter)
 {
-	int i;
-	struct command_node *cmd_pool = NULL;
+	struct esp_cmd_pool *pool;
 
 	if (!adapter || !adapter->cmd_pool)
 		return;
 
-	cmd_pool = adapter->cmd_pool;
-
-	for (i = 0; i < ESP_NUM_OF_CMD_NODES; i++) {
-
-		spin_lock_bh(&adapter->cmd_lock);
-		if (cmd_pool[i].resp_skb) {
-			dev_kfree_skb_any(cmd_pool[i].resp_skb);
-			cmd_pool[i].resp_skb = NULL;
-		}
-		if (cmd_pool[i].cmd_skb) {
-			dev_kfree_skb_any(cmd_pool[i].cmd_skb);
-			cmd_pool[i].cmd_skb = NULL;
-		}
-		spin_unlock_bh(&adapter->cmd_lock);
-	}
-
-	kfree(adapter->cmd_pool);
+	spin_lock_bh(&adapter->cmd_lock);
+	pool = adapter->cmd_pool;
 	adapter->cmd_pool = NULL;
+	adapter->cur_cmd = NULL;
+	spin_unlock_bh(&adapter->cmd_lock);
+	kref_put(&pool->refs, esp_cmd_pool_release);
 }
 
 static int alloc_esp_cmd_pool(struct esp_adapter *adapter)
 {
+	struct esp_cmd_pool *pool;
 	u16 i;
 
-	struct command_node *cmd_pool = kcalloc(ESP_NUM_OF_CMD_NODES,
-		sizeof(struct command_node), GFP_KERNEL);
-
-	if (!cmd_pool)
+	pool = kzalloc(sizeof(*pool), GFP_KERNEL);
+	if (!pool)
 		return -ENOMEM;
 
-	adapter->cmd_pool = cmd_pool;
+	kref_init(&pool->refs);
+	pool->adapter = adapter;
+	adapter->cmd_pool = pool;
 
 	for (i = 0; i < ESP_NUM_OF_CMD_NODES; i++) {
-
-		cmd_pool[i].cmd_skb = NULL;
-		cmd_pool[i].resp_skb = NULL;
-		recycle_cmd_node(adapter, &cmd_pool[i]);
+		pool->nodes[i].pool = pool;
+		recycle_cmd_node(adapter, &pool->nodes[i]);
 	}
 
 	return 0;
+}
+
+/*
+ * Detach a pool whose in-use nodes outlived the bounded teardown wait. The
+ * stragglers keep the pool and adapter alive and recycle into nothing.
+ */
+static void esp_cmd_orphan_pool(struct esp_adapter *adapter)
+{
+	struct esp_cmd_pool *pool = adapter->cmd_pool;
+
+	if (!pool)
+		return;
+
+	spin_lock_bh(&adapter->cmd_lock);
+	adapter->cur_cmd = NULL;
+	spin_lock_bh(&adapter->cmd_free_queue_lock);
+	pool->orphaned = true;
+	INIT_LIST_HEAD(&adapter->cmd_free_queue);
+	atomic_set(&adapter->cmd_nodes_in_use, 0);
+	spin_unlock_bh(&adapter->cmd_free_queue_lock);
+	spin_unlock_bh(&adapter->cmd_lock);
+
+	free_esp_cmd_pool(adapter);
 }
 
 static void esp_cmd_work(struct work_struct *work)
@@ -1505,10 +1601,7 @@ static void esp_cmd_work(struct work_struct *work)
 	struct esp_adapter *adapter = NULL;
 	struct esp_payload_header *payload_header = NULL;
 
-	adapter = esp_get_adapter();
-
-	if (!adapter)
-		return;
+	adapter = container_of(work, struct esp_adapter, cmd_work);
 
 	if (!test_bit(ESP_DRIVER_ACTIVE, &adapter->state_flags))
 		return;
@@ -1522,7 +1615,7 @@ static void esp_cmd_work(struct work_struct *work)
 	     !test_bit(ESP_ALLOW_DEINIT, &adapter->state_flags)) ||
 	    (test_bit(ESP_CLEANUP_IN_PROGRESS, &adapter->state_flags) &&
 	     !test_bit(ESP_ALLOW_DEINIT, &adapter->state_flags) &&
-	     !test_bit(ESP_ALLOW_RECONSTRUCT, &adapter->state_flags))) {
+	     !esp_boot_reconstructing(adapter))) {
 		spin_unlock_bh(&adapter->cmd_lock);
 		return;
 	}
@@ -1554,7 +1647,8 @@ static void esp_cmd_work(struct work_struct *work)
 	}
 	esp_verbose("Processing Command [0x%X]\n", cmd_node->cmd_code);
 
-	if (!esp_cmd_is_admitted(adapter, cmd_node->cmd_code)) {
+	if (!esp_cmd_node_current(adapter, cmd_node) ||
+	    !esp_cmd_is_admitted(adapter, cmd_node->cmd_code)) {
 		list_del_init(&cmd_node->list);
 		cmd_node->in_pending_queue = false;
 		cmd_node->result = -ESHUTDOWN;
@@ -1600,6 +1694,8 @@ static void esp_cmd_work(struct work_struct *work)
 			jiffies_to_msecs(cmd_node->sent_at - cmd_node->queued_at),
 			cmd_node->cmd_skb->len);
 
+	((struct esp_skb_cb *)cmd_node->cmd_skb->cb)->cmd_generation =
+		cmd_node->generation;
 	ret = esp_send_packet(adapter, cmd_node->cmd_skb);
 	cmd_node->cmd_skb = NULL;
 
@@ -1631,15 +1727,18 @@ static int create_cmd_wq(struct esp_adapter *adapter)
 
 static void destroy_cmd_wq(struct esp_adapter *adapter)
 {
-	if (adapter->cmd_wq) {
-		cancel_work_sync(&adapter->cmd_work);
-		destroy_workqueue(adapter->cmd_wq);
-		adapter->cmd_wq = NULL;
-	}
-	if (adapter->if_rx_workqueue) {
-		flush_workqueue(adapter->if_rx_workqueue);
-	}
+	struct workqueue_struct *wq;
 
+	spin_lock_bh(&adapter->cmd_lock);
+	wq = adapter->cmd_wq;
+	adapter->cmd_wq = NULL;
+	spin_unlock_bh(&adapter->cmd_lock);
+	if (wq) {
+		cancel_work_sync(&adapter->cmd_work);
+		destroy_workqueue(wq);
+	}
+	if (adapter->if_rx_workqueue)
+		flush_workqueue(adapter->if_rx_workqueue);
 }
 
 static struct command_node *prepare_command_request_for_if(struct esp_adapter *adapter,
@@ -1685,14 +1784,6 @@ static struct command_node *prepare_command_request_for_if(struct esp_adapter *a
 		return ERR_PTR(-ENOMEM);
 	}
 
-	node->cmd_code = cmd_code;
-	spin_lock_bh(&adapter->cmd_lock);
-	node->cmd_seq = ++adapter->next_cmd_seq;
-	if (!node->cmd_seq)
-		node->cmd_seq = ++adapter->next_cmd_seq;
-	spin_unlock_bh(&adapter->cmd_lock);
-	node->completed = false;
-	node->result = 0;
 
 	if (esp_size_add_overflow(len, sizeof(struct esp_payload_header), &len)) {
 		esp_err("command overflow code=%u\n", cmd_code);
@@ -1860,15 +1951,16 @@ int process_cmd_resp(struct esp_adapter *adapter, struct sk_buff *skb)
 	return 0;
 }
 
-void esp_cmd_transport_failed(struct esp_adapter *adapter, uint8_t cmd_code,
-		u16 cmd_seq, int error)
+static void esp_cmd_transport_failed_common(struct esp_adapter *adapter,
+		u8 cmd_code, u16 cmd_seq, int error, bool check_generation, u32 generation)
 {
 	if (!adapter)
 		return;
 
 	spin_lock_bh(&adapter->cmd_lock);
 	if (!adapter->cur_cmd || adapter->cur_cmd->cmd_code != cmd_code ||
-			adapter->cur_cmd->cmd_seq != cmd_seq) {
+			adapter->cur_cmd->cmd_seq != cmd_seq ||
+			(check_generation && adapter->cur_cmd->generation != generation)) {
 		esp_err("CMD_TRANSPORT_FAILURE_STALE code=%u seq=%u error=%d current=%u/%u\n",
 				cmd_code, cmd_seq, error,
 				adapter->cur_cmd ? adapter->cur_cmd->cmd_code : 0,
@@ -1892,6 +1984,19 @@ void esp_cmd_transport_failed(struct esp_adapter *adapter, uint8_t cmd_code,
 			cmd_code, cmd_seq, adapter->cur_cmd->result);
 	spin_unlock_bh(&adapter->cmd_lock);
 	wake_up_all(&adapter->wait_for_cmd_resp);
+}
+
+void esp_cmd_transport_failed(struct esp_adapter *adapter, u8 cmd_code,
+		u16 cmd_seq, int error)
+{
+	esp_cmd_transport_failed_common(adapter, cmd_code, cmd_seq, error, false, 0);
+}
+
+void esp_cmd_transport_failed_generation(struct esp_adapter *adapter,
+		u8 cmd_code, u16 cmd_seq, int error, u32 generation)
+{
+	esp_cmd_transport_failed_common(adapter, cmd_code, cmd_seq, error, true,
+					generation);
 }
 
 static void process_mgmt_tx_status(struct esp_wifi_device *priv,
@@ -2553,7 +2658,6 @@ int cmd_connect_request(struct esp_wifi_device *priv,
 
 	if (retry) {
 		queue_cmd_node(adapter, cmd_node, ESP_CMD_DFLT_PRIO);
-		queue_work(adapter->cmd_wq, &adapter->cmd_work);
 
 		RET_ON_FAIL(wait_and_decode_cmd_resp(priv, cmd_node));
 	} else {
@@ -3501,8 +3605,7 @@ int esp_ota_finish_or_recover(struct esp_wifi_device *priv, int ret)
 	 * The only safe reconciliation is a fresh firmware incarnation. */
 	if (!test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags)) {
 		esp_err("OTA stage failed ret=%d: forcing firmware reincarnation\n", ret);
-		esp_schedule_fw_reset_recovery(adapter);
-		esp_request_firmware_restart(adapter);
+		esp_restart_firmware(adapter);
 	}
 	return ret;
 }
@@ -3601,6 +3704,7 @@ int cmd_init_raw_tp_task_timer(struct esp_wifi_device *priv)
 	struct command_node *cmd_node = NULL;
 	struct cmd_raw_tp *cmd = NULL;
 	u32 run_id;
+	u32 mode;
 
 	if (!priv || !priv->adapter) {
 		esp_err("Invalid argument\n");
@@ -3608,15 +3712,23 @@ int cmd_init_raw_tp_task_timer(struct esp_wifi_device *priv)
 	}
 
 	cmd_len = sizeof(struct cmd_raw_tp);
-	run_id = esp_raw_tp_alloc_run_id();
+	mode = READ_ONCE(priv->adapter->raw_tp_mode);
+	run_id = esp_raw_tp_alloc_run_id(priv->adapter);
 
-	if (raw_tp_mode == ESP_TEST_RAW_TP_ESP_TO_HOST) {
-		cmd_node = prepare_command_request(priv->adapter, CMD_RAW_TP_ESP_TO_HOST, cmd_len);
-	} else if (raw_tp_mode == ESP_TEST_RAW_TP_HOST_TO_ESP) {
-		cmd_node = prepare_command_request(priv->adapter, CMD_RAW_TP_HOST_TO_ESP, cmd_len);
-	} else if (raw_tp_mode == (ESP_TEST_RAW_TP_ESP_TO_HOST |
-				       ESP_TEST_RAW_TP_HOST_TO_ESP)) {
-		/* One firmware command starts both counters/flows atomically. */
+	/* Arm E2H before command publication, including the first seq0. */
+#if TEST_RAW_TP
+	if (mode & ESP_TEST_RAW_TP_ESP_TO_HOST)
+		RET_ON_FAIL(process_test_capabilities(priv->adapter,
+						     ESP_TEST_RAW_TP_ESP_TO_HOST));
+#endif
+	if (mode == ESP_TEST_RAW_TP_ESP_TO_HOST) {
+		cmd_node = prepare_command_request(priv->adapter,
+				CMD_RAW_TP_ESP_TO_HOST, cmd_len);
+	} else if (mode == ESP_TEST_RAW_TP_HOST_TO_ESP) {
+		cmd_node = prepare_command_request(priv->adapter,
+				CMD_RAW_TP_HOST_TO_ESP, cmd_len);
+	} else if (mode == (ESP_TEST_RAW_TP_ESP_TO_HOST |
+			    ESP_TEST_RAW_TP_HOST_TO_ESP)) {
 		cmd_node = prepare_command_request(priv->adapter,
 				CMD_RAW_TP_BIDIRECTIONAL, cmd_len);
 	} else {
@@ -3630,13 +3742,6 @@ int cmd_init_raw_tp_task_timer(struct esp_wifi_device *priv)
 				    sizeof(struct esp_payload_header));
 	cmd->run_id = esp_wire_cpu_to_le32(run_id);
 
-	/* Firmware may emit seq0 immediately after replying. Arm the E2H
-	 * receiver before publication, while reconstruction keeps H2E closed.
-	 */
-#if TEST_RAW_TP
-	if (raw_tp_mode & ESP_TEST_RAW_TP_ESP_TO_HOST)
-		process_test_capabilities(ESP_TEST_RAW_TP_ESP_TO_HOST);
-#endif
 	queue_cmd_node(priv->adapter, cmd_node, ESP_CMD_DFLT_PRIO);
 
 	RET_ON_FAIL(wait_and_decode_cmd_resp(priv, cmd_node));
@@ -3879,9 +3984,17 @@ int esp_commands_teardown(struct esp_adapter *adapter)
 	if (!wait_event_timeout(adapter->wait_for_cmd_resp,
 			atomic_read(&adapter->cmd_nodes_in_use) == 0,
 			COMMAND_RESPONSE_TIMEOUT)) {
-		esp_err("Command teardown timed out with %d active command nodes; keeping cmd_pool allocated\n",
+		/*
+		 * abort_waiters() and destroy_cmd_wq() have already stopped every
+		 * command producer, so a node still in use is stuck or leaked.
+		 * Waiting forever would hang unbind. Each in-use node pins its pool
+		 * and the adapter, so orphan the pool and let the last holder free
+		 * it; a leaked node then costs memory, not a hung system.
+		 */
+		esp_err("Command teardown: %d nodes still in use after bounded wait; orphaning pool\n",
 				atomic_read(&adapter->cmd_nodes_in_use));
-		return -EBUSY;
+		esp_cmd_orphan_pool(adapter);
+		return -ETIMEDOUT;
 	}
 	free_esp_cmd_pool(adapter);
 
@@ -3894,10 +4007,6 @@ void esp_cmd_abort_waiters(struct esp_adapter *adapter)
 	struct command_node *tmp;
 
 	if (!adapter)
-		return;
-
-	if (!test_bit(ESP_CMD_INIT_DONE, &adapter->state_flags) &&
-	    !adapter->cmd_wq)
 		return;
 
 	spin_lock_bh(&adapter->cmd_lock);
@@ -3937,20 +4046,20 @@ int esp_commands_setup(struct esp_adapter *adapter)
 		free_esp_cmd_pool(adapter);
 	}
 
-	init_waitqueue_head(&adapter->wait_for_cmd_resp);
 	atomic_set(&adapter->cmd_nodes_in_use, 0);
-
-	spin_lock_init(&adapter->cmd_lock);
-
+	/* Command locks and waiters live for the adapter, across BOOT. */
+	spin_lock_bh(&adapter->cmd_lock);
+	spin_lock_bh(&adapter->cmd_pending_queue_lock);
 	INIT_LIST_HEAD(&adapter->cmd_pending_queue);
+	spin_unlock_bh(&adapter->cmd_pending_queue_lock);
+	spin_lock_bh(&adapter->cmd_free_queue_lock);
 	INIT_LIST_HEAD(&adapter->cmd_free_queue);
-
-	spin_lock_init(&adapter->cmd_pending_queue_lock);
-	spin_lock_init(&adapter->cmd_free_queue_lock);
+	spin_unlock_bh(&adapter->cmd_free_queue_lock);
 	adapter->cur_cmd = NULL;
 	adapter->cmd_resp = 0;
 	adapter->cmd_resp_seq = 0;
-	adapter->next_cmd_seq = 0;
+	/* Keep sequence continuity across firmware reconstruction. */
+	spin_unlock_bh(&adapter->cmd_lock);
 
 	ret = create_cmd_wq(adapter);
 	if (ret)
@@ -3962,7 +4071,9 @@ int esp_commands_setup(struct esp_adapter *adapter)
 		return ret;
 	}
 
+	spin_lock_bh(&adapter->cmd_lock);
 	set_bit(ESP_CMD_INIT_DONE, &adapter->state_flags);
+	spin_unlock_bh(&adapter->cmd_lock);
 	return 0;
 }
 
@@ -4169,9 +4280,10 @@ int cmd_add_station(struct esp_wifi_device *priv, const uint8_t *mac,
 	}
 #endif
 
-	esp_info("AP_STATION TX cmd=%s mask=0x%x set=0x%x modify=0x%x aid=%u\\n",
-		is_changed ? "CHANGE" : "ADD", sta->sta_flags_mask,
-		sta->sta_flags_set, sta->sta_modify_mask, sta->aid);
+	esp_adapter_info(priv->adapter,
+			 "AP_STATION TX cmd=%s mask=0x%x set=0x%x modify=0x%x aid=%u\n",
+			 is_changed ? "CHANGE" : "ADD", sta->sta_flags_mask,
+			 sta->sta_flags_set, sta->sta_modify_mask, sta->aid);
 	queue_cmd_node(priv->adapter, cmd_node, ESP_CMD_DFLT_PRIO);
 
 	RET_ON_FAIL(wait_and_decode_cmd_resp(priv, cmd_node));

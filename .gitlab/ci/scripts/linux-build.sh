@@ -50,11 +50,16 @@ require_kconfig CONFIG_MMC
 require_kconfig CONFIG_SPI
 require_kconfig CONFIG_USB
 
-mkdir -p "${OUT_ROOT}/sdio" "${OUT_ROOT}/spi" "${OUT_ROOT}/usb" "${OUT_ROOT}/spi_hd"
+mkdir -p "${OUT_ROOT}/sdio" "${OUT_ROOT}/spi" "${OUT_ROOT}/usb" "${OUT_ROOT}/spi_hd" "${OUT_ROOT}/hosted"
 
 build_transport() {
     local transport="$1"
-    local module="esp32_${transport}.ko"
+    local module
+    if [[ "${transport}" == hosted ]]; then
+        module="esp_hosted.ko"
+    else
+        module="esp32_${transport}.ko"
+    fi
     local out="${OUT_ROOT}/${transport}"
     local log="${out}/build.log"
 
@@ -98,6 +103,8 @@ build_transport spi
 build_transport usb
 # Same compatibility matrix for QSPI as all other host transports.
 build_transport spi_hd
+# Unified multi-adapter output must satisfy the same kernel matrix.
+build_transport hosted
 
 make -C "${HOST_DIR}" \
     KERNEL="${KERNEL}" \
@@ -114,7 +121,7 @@ make -C "${HOST_DIR}" \
 } > "${OUT_ROOT}/build-info.txt"
 
 # Audit real module ELF architecture, vermagic, SHA-256, and ARM runtime
-# linkage before granting this four-transport compatibility job a PASS.
+# linkage before granting this five-module compatibility job a PASS.
 python3 .gitlab/ci/software/audit_modules.py \
     --directory "${OUT_ROOT}" --kernel "${KERNEL_VERSION}" --arch "${ARCH}"
 
@@ -123,4 +130,4 @@ if command -v ccache >/dev/null 2>&1; then
     ccache -s || true
 fi
 
-echo "=== PASS: Linux ${KERNEL_VERSION} SDIO + SPI + USB + SPI-HD ==="
+echo "=== PASS: Linux ${KERNEL_VERSION} SDIO + SPI + USB + SPI-HD + HOSTED ==="

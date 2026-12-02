@@ -2,13 +2,13 @@
 #include <linux/printk.h>
 
 #include "utils.h"
+#include "esp.h"
 
-#define esp_fmt(fmt) "%s: %s: " fmt, KBUILD_MODNAME, function
-static char *get_kern_log_level(int level)
+static const char *get_kern_log_level(int level)
 {
-	char *kern_level;
+	const char *kern_level;
 
-	switch(level) {
+	switch (level) {
 	case ESP_ERR:
 		kern_level = KERN_ERR;
 		break;
@@ -32,9 +32,9 @@ static char *get_kern_log_level(int level)
 	return kern_level;
 }
 
-void esp_logger(int level, const char *function, const char* fmt, ...)
+void esp_logger(int level, const char *function, const char *fmt, ...)
 {
-	char *kern_level;
+	const char *kern_level;
 	struct va_format vaf;
 	va_list args;
 
@@ -50,6 +50,44 @@ void esp_logger(int level, const char *function, const char* fmt, ...)
 
 	printk("%s%s: %s: %pV", kern_level, KBUILD_MODNAME, function, &vaf);
 
+	va_end(args);
+}
+
+/*
+ * Adapter-qualified diagnostics never dereference a bus device pointer:
+ * a stale diagnostic callback may outlive SPI/SDIO/USB physical unbind.
+ * Caller must still own the logical adapter for the duration of this call.
+ */
+void esp_logger_adapter(const struct esp_adapter *adapter, int level,
+			const char *function, const char *fmt, ...)
+{
+	int limit = READ_ONCE(log_level);
+	struct va_format vaf;
+	va_list args;
+	int instance_id = -1;
+	unsigned int transport_type = 0;
+	unsigned int chipset = 0;
+	int recovery_gen = 0;
+
+	if (adapter) {
+		int override = READ_ONCE(adapter->log_level_override);
+
+		if (override >= ESP_ERR && override <= ESP_VERBOSE)
+			limit = override;
+		instance_id = READ_ONCE(adapter->instance_id);
+		transport_type = READ_ONCE(adapter->if_type);
+		chipset = READ_ONCE(adapter->chipset);
+		recovery_gen = atomic_read(&adapter->fw_recovery_gen);
+	}
+	if (level > limit)
+		return;
+
+	va_start(args, fmt);
+	vaf.fmt = fmt;
+	vaf.va = &args;
+	printk("%s%s: esp%d/transport=%u/chip=%u/gen=%d %s: %pV",
+	       get_kern_log_level(level), KBUILD_MODNAME, instance_id,
+	       transport_type, chipset, recovery_gen, function, &vaf);
 	va_end(args);
 }
 

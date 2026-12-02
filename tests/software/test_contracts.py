@@ -6,6 +6,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 TARGETS = ("sdio", "spi", "usb", "spi_hd")
+BUILD_TARGETS = TARGETS + ("hosted",)
 
 def read(rel):
     return (ROOT / rel).read_text()
@@ -20,12 +21,12 @@ class SourceContractTests(unittest.TestCase):
         loops = quality_targets(read(".gitlab/ci/scripts/linux-quality.sh"))
         self.assertEqual(len(loops), 3)
         for loop in loops:
-            self.assertEqual(loop, set(TARGETS))
+            self.assertEqual(loop, set(BUILD_TARGETS))
 
     def test_negative_quality_fixture_detected(self):
         src = read(".gitlab/ci/scripts/linux-quality.sh")
-        altered = src.replace("for transport in sdio spi usb spi_hd; do",
-                              "for transport in sdio spi usb; do", 1)
+        altered = src.replace("for transport in sdio spi usb spi_hd hosted; do",
+                              "for transport in sdio spi usb spi_hd; do", 1)
         self.assertNotEqual(quality_targets(altered), quality_targets(src))
 
     def test_host_firmware_mirrors_are_byte_identical(self):
@@ -48,15 +49,17 @@ class SourceContractTests(unittest.TestCase):
         self.assertEqual(linux.count("bash .gitlab/ci/scripts/linux-quality.sh "), 3)
         self.assertIn('bash .gitlab/ci/scripts/linux-build.sh "$KERNEL_VERSION"', cross)
 
-    def test_compatibility_build_includes_four(self):
+    def test_compatibility_build_includes_all_module_variants(self):
         src = read(".gitlab/ci/scripts/linux-build.sh")
-        for t in TARGETS:
+        for t in BUILD_TARGETS:
             self.assertRegex(src, rf"build_transport\s+{t}\b")
 
-    def test_host_makefile_supports_four(self):
+    def test_host_makefile_supports_unified_and_standalone_targets(self):
         src = read("host/Makefile")
-        for t in TARGETS:
-            self.assertIn("ifeq ($(target), " + t + ")", src)
+        self.assertIn("spi sdio usb spi_hd hosted", src)
+        self.assertIn("ifeq ($(target),hosted)", src)
+        self.assertIn("MODULE_NAME := esp_hosted", src)
+        self.assertIn("MODULE_NAME := esp32_$(target)", src)
 
     def test_kernel_versions_and_plan_match(self):
         src = read(".gitlab/ci/linux.yml")
@@ -91,7 +94,9 @@ class SourceContractTests(unittest.TestCase):
         # production wire-span guard work added after the initial CI design.
         implemented = set(manifest["software_implemented"])
         self.assertEqual(implemented,
-                         {"source_contracts", "shared_wire_abi_native",
+                         {"source_contracts", "multi_slave_source_contracts",
+                          "multi_adapter_production_logic_native",
+                          "shared_wire_abi_native",
                           "production_wire_span_guard_four_backends",
                           "production_wire_span_native",
                           "kernel_module_artifact_abi_audit",
@@ -104,6 +109,11 @@ class SourceContractTests(unittest.TestCase):
                           "spi_hd_batch_ack_predicates_extracted",
 })
         self.assertTrue(implemented.isdisjoint(manifest["software_unimplemented"]))
+
+    def test_multi_slave_source_checker_is_automatic(self):
+        runner = read(".gitlab/ci/software/run.py")
+        self.assertIn('"multi_slave_source_contracts"', runner)
+        self.assertIn('"host/scripts/multi-slave-source-check.py"', runner)
 
     def test_cross_compile_selects_cross_toolchain(self):
         build = read(".gitlab/ci/scripts/linux-build.sh")

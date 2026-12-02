@@ -17,7 +17,6 @@
 #define ESP_VERSION_BUFFER_SIZE 50
 
 extern int log_level;
-extern char version_str[ESP_VERSION_BUFFER_SIZE];
 
 #ifndef MAC2STR
 #define MAC2STR(a) (a)[0], (a)[1], (a)[2], (a)[3], (a)[4], (a)[5]
@@ -34,7 +33,11 @@ enum esp_log_level {
 	ESP_VERBOSE,
 };
 
+struct esp_adapter;
+
 void esp_logger(int level, const char *function, const char* format, ...);
+void esp_logger_adapter(const struct esp_adapter *adapter, int level,
+			const char *function, const char *format, ...);
 void esp_hex_dump(const char *prefix_str, const void *buf, size_t len);
 void esp_hex_dump_verbose(const char *prefix_str, const void *buf, size_t len);
 
@@ -46,5 +49,11 @@ void debugfs_exit(void);
 #define esp_info(format, ...) esp_logger(ESP_INFO, __func__, format, ##__VA_ARGS__)
 #define esp_dbg(format, ...) esp_logger(ESP_DEBUG, __func__, format, ##__VA_ARGS__)
 #define esp_verbose(format, ...) esp_logger(ESP_VERBOSE, __func__, format, ##__VA_ARGS__)
+
+#define esp_adapter_err(adapter, format, ...) esp_logger_adapter(adapter, ESP_ERR, __func__, format, ##__VA_ARGS__)
+#define esp_adapter_warn(adapter, format, ...) esp_logger_adapter(adapter, ESP_WARNING, __func__, format, ##__VA_ARGS__)
+#define esp_adapter_info(adapter, format, ...) esp_logger_adapter(adapter, ESP_INFO, __func__, format, ##__VA_ARGS__)
+#define esp_adapter_dbg(adapter, format, ...) esp_logger_adapter(adapter, ESP_DEBUG, __func__, format, ##__VA_ARGS__)
+#define esp_adapter_verbose(adapter, format, ...) esp_logger_adapter(adapter, ESP_VERBOSE, __func__, format, ##__VA_ARGS__)
 
 #endif

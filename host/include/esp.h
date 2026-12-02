@@ -15,10 +15,13 @@
 #include <linux/inetdevice.h>
 #include <linux/etherdevice.h>
 #include <linux/spinlock.h>
+#include <linux/rwsem.h>
+#include <linux/kref.h>
 #include <net/cfg80211.h>
 #include <net/bluetooth/bluetooth.h>
 #include <net/bluetooth/hci_core.h>
 #include "adapter.h"
+#include "utils.h"
 
 #define ESP_IF_TYPE_SDIO        1
 #define ESP_IF_TYPE_SPI         2
@@ -70,6 +73,14 @@ struct esp_monitor_device;
 #define ESP_USB_TX_AGGR_SIZE_MAX   16384U
 #define ESP_TX_AGGR_SIZE_ALIGN       512U
 
+enum esp_boot_publication {
+	ESP_BOOT_IDLE,
+	ESP_BOOT_PREPARE,
+	ESP_BOOT_RECONSTRUCT,
+	ESP_BOOT_WLAN,
+	ESP_BOOT_RADIO,
+};
+
 enum adapter_flags_e {
 	ESP_CLEANUP_IN_PROGRESS,    /* Driver unloading or ESP reset */
 	ESP_CMD_INIT_DONE,          /* Cmd component is initialized with esp_commands_setup() */
@@ -78,14 +89,13 @@ enum adapter_flags_e {
 	ESP_OTA_IN_PROGRESS,        /* Firmware OTA in progress */
 	ESP_DRIVER_UNLOADING,       /* module exit owns teardown; reject boot/reprobe */
 	ESP_ALLOW_DEINIT,           /* admit only the final module-exit deinit cmd */
-	ESP_ALLOW_RECONSTRUCT,      /* admit init/get-mac/OTA/deinit during card rebuild */
 	ESP_FW_RECOVERY_PENDING,    /* quarantine current incarnation while recovery owns it */
 	ESP_FW_RESET_EXPECTED,      /* known or observed firmware reincarnation */
 	ESP_TRANSPORT_REMOVING,     /* physical transport removal: reject new work/recovery */
 	ESP_SKIP_FW_DEINIT,         /* scoped local-only netdev teardown */
-	ESP_FW_RESTART_NEEDED,      /* firmware restart requested but not yet confirmed sent */
+	ESP_FW_RESTART_NEEDED,      /* pending dispatch or reset not yet acknowledged */
 	ESP_FW_RECOVERY_EXHAUSTED,  /* terminal: no more automatic reboot after retry cap */
-	ESP_FW_RADIO_INIT_PENDING,  /* budget held until runtime-radio convergence */
+	ESP_DUPLICATE_IDENTITY,     /* losing physical binding must not reset peer */
 };
 
 #define ESP_FW_RECOVERY_QUIET_MS        500
@@ -100,8 +110,13 @@ enum priv_flags_e {
 	ESP_INTERFACE_INITIALIZED,
 };
 
+struct esp_cmd_pool;
+
 struct command_node {
 	struct list_head list;
+	/* Owning pool; pins it (and the adapter) while in_use. */
+	struct esp_cmd_pool *pool;
+	u32 generation;
 	uint8_t cmd_code;
 	uint16_t cmd_seq;
 	struct sk_buff *cmd_skb;
@@ -120,26 +135,70 @@ struct command_node {
 	bool mgmt_dont_wait_for_ack;
 };
 
+struct esp_raw_tp_state;
+struct esp_rcp_ref;
+struct dentry;
+
+/* Startup bytes may not cross firmware-session boundaries. */
+struct esp_rcp_boot_state {
+	struct sk_buff_head early_q;
+	bool pending;
+	bool overflow;
+};
+
 struct esp_adapter {
+	/* Module registry protects membership and the ephemeral Linux ID. */
+	struct list_head        registry_node;
+	int                     instance_id;
+	bool                    registry_attached;
+	bool                    binding_active;
+	bool                    binding_probe_inflight;
+	bool                    management_ready;
+	struct esp_reprobe_state *reprobe;
+	bool                    sysfs_identity_registered;
+	struct device           *sysfs_identity_dev;
+	/* Serializes physical-binding lifetime across transport controls and management FDs. */
+	struct rw_semaphore      binding_sem;
 	struct device           *dev;
 	struct wiphy            *wiphy;
+	/* BOOT identity from this physical chip, never shared with a peer. */
+	spinlock_t              identity_lock;
 	u8                      base_mac[MAC_ADDR_LEN];
 	u8                      base_mac_count;
 	bool                    base_mac_present;
+	/* Snapshot of the firmware version for this session. */
+	spinlock_t              firmware_version_lock;
+	char                    firmware_version[ESP_VERSION_BUFFER_SIZE];
 
 	uint8_t                 if_type;
+	/* Per-firmware-session suspend state, not a transport-global flag. */
+	bool                    host_sleep;
+	struct esp_raw_tp_state *raw_tp_state;
+	struct esp_rcp_boot_state rcp_boot;
+	struct esp_rcp_ref *rcp_ref;
+	u32                     raw_tp_mode;
+	/* One-shot OTA request owned by this firmware session. */
+	char                    *ota_path;
 	atomic_t                state;
 	uint32_t                capabilities;
 	uint32_t                ext_capabilities;
 	u64                     rcp_session_nonce;
 	u8                      radio_service_active;
+	u8                      radio_service_desired;
+	/* Protected by esp_management_lock. */
+	u64                     radio_service_request_generation;
+	u64                     radio_service_applied_generation;
+	u64                     radio_service_canceled_generation;
+	u64                     radio_service_failed_generation;
+	int                     radio_service_last_error;
+	/* -1 inherits the compatibility module default; otherwise adapter-local. */
+	int                     log_level_override;
 	u8                      radio_service_flags;
 
-	/* Possible types:
-	 * struct esp_sdio_context */
+	/* Transport-private context for the active physical binding. */
 	void                    *if_context;
 
-	struct esp_if_ops       *if_ops;
+	const struct esp_if_ops *if_ops;
 
 	/* Private for each interface */
 	struct esp_wifi_device  *priv[ESP_MAX_INTERFACE];
@@ -166,8 +225,11 @@ struct esp_adapter {
 	uint16_t                next_cmd_seq;
 
 	/* wpa supplicant commands structures */
-	struct command_node     *cmd_pool;
+	struct esp_cmd_pool     *cmd_pool;
 	atomic_t                cmd_nodes_in_use;
+	/* Binding ownership plus one reference per in-use command node, so a
+	 * late command holder never touches freed adapter memory. */
+	struct kref             refs;
 	struct list_head        cmd_free_queue;
 	spinlock_t              cmd_free_queue_lock;
 	struct list_head        cmd_pending_queue;
@@ -176,7 +238,7 @@ struct esp_adapter {
 	struct command_node     *cur_cmd;
 	spinlock_t              cmd_lock;
 
-	struct work_struct      mac_flter_work;
+	struct work_struct      mac_filter_work;
 	struct work_struct      radio_service_work;
 
 	struct workqueue_struct *cmd_wq;
@@ -186,27 +248,99 @@ struct esp_adapter {
 	struct workqueue_struct *events_wq;
 	struct work_struct      events_work;
 
+	/* Latest regulatory request survives firmware recovery; no borrowed
+	 * cfg80211 pointers are retained. This work must drain before wiphy free. */
+	spinlock_t              reg_lock;
+	struct work_struct      reg_apply_work;
+	char                    reg_alpha2[2];
+	u32                     reg_policy_generation;
+	u32                     reg_applied_generation;
+	bool                    reg_policy_valid;
+	bool                    reg_replay_required;
+
 	/* In-place reopen after firmware flash/reset while the driver stays bound. */
 	struct delayed_work     fw_recovery_work;
 	spinlock_t              fw_recovery_lock;
 	unsigned int            fw_recovery_backoff_ms;
 	atomic_t                fw_recovery_gen;
+	/* Firmware incarnation for command fencing. Unlike fw_recovery_gen it
+	 * does not change on transport-only recovery, which keeps the session. */
+	atomic_t                cmd_incarnation;
 	u32                     fw_reconstruct_gen;
+	u8                      fw_publication; /* enum esp_boot_publication, under recovery lock */
 	/* Under fw_recovery_lock: requested reset -> fresh committed boot. */
 	unsigned int            fw_boot_reset_attempts;
 	unsigned long           fw_boot_deadline;
-	/* Commit epoch invalidates transport-specific queued reset requests. */
-	atomic_t                fw_boot_commit_epoch;
+	/* Monotonic attempt identity, retained across same-slot rebind. */
+	u32                     fw_boot_attempt_id;
 
 	unsigned long           state_flags;
 	int                     chipset;
 	u32                     tx_aggr_size;
 };
 
+/* Call with fw_recovery_lock held; a reset callback must not adopt a
+ * newer attempt simply because it ran late.
+ */
+static inline bool esp_reset_attempt_current_locked(const struct esp_adapter *adapter,
+						    u32 attempt_id)
+{
+	return adapter->fw_boot_deadline &&
+		adapter->fw_boot_attempt_id == attempt_id &&
+		test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags) &&
+		test_bit(ESP_FW_RESTART_NEEDED, &adapter->state_flags) &&
+		!test_bit(ESP_FW_RECOVERY_EXHAUSTED, &adapter->state_flags) &&
+		!test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags) &&
+		!test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags);
+}
+
+/* Only the command-reconstruction phase admits bootstrap commands. */
+static inline bool esp_boot_reconstructing(const struct esp_adapter *adapter)
+{
+	return READ_ONCE(adapter->fw_publication) == ESP_BOOT_RECONSTRUCT;
+}
+
+/* Reconstruction and transport-only RX have separate admission rules. */
+static inline bool esp_data_session_ready(const struct esp_adapter *adapter)
+{
+	return adapter &&
+		test_bit(ESP_INIT_DONE, &adapter->state_flags) &&
+		atomic_read(&adapter->state) >= ESP_CONTEXT_READY &&
+		!esp_boot_reconstructing(adapter) &&
+		!test_bit(ESP_FW_RECOVERY_PENDING, &adapter->state_flags) &&
+		!test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags) &&
+		!test_bit(ESP_CLEANUP_IN_PROGRESS, &adapter->state_flags) &&
+		!test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags) &&
+		!test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags);
+}
+
+/* Recheck under the backend queue/state lock before publishing a packet. */
+static inline bool esp_tx_session_allowed(const struct esp_adapter *adapter)
+{
+	bool deinit = test_bit(ESP_ALLOW_DEINIT, &adapter->state_flags);
+	bool reconstructing = esp_boot_reconstructing(adapter);
+
+	if (test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags) ||
+	    (test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags) && !deinit))
+		return false;
+	if (deinit || reconstructing)
+		return true;
+	return atomic_read(&adapter->state) >= ESP_CONTEXT_READY &&
+		!test_bit(ESP_CLEANUP_IN_PROGRESS, &adapter->state_flags) &&
+		!test_bit(ESP_FW_RECOVERY_PENDING, &adapter->state_flags) &&
+		!test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags);
+}
+
 struct esp_device {
 	struct device           *dev;
 	struct wiphy            *wiphy;
 	struct esp_adapter      *adapter;
+	/* cfg80211 mutates channel state: never share these with another wiphy. */
+	struct ieee80211_supported_band band_2ghz;
+	struct ieee80211_supported_band band_5ghz;
+	struct ieee80211_channel *channels_2ghz;
+	struct ieee80211_channel *channels_5ghz;
+	struct ieee80211_rate *rates;
 };
 
 struct esp_monitor_device {
@@ -293,5 +427,6 @@ struct esp_wifi_device {
 
 struct esp_skb_cb {
 	struct esp_wifi_device      *priv;
+	u32                         cmd_generation;
 };
 #endif

@@ -76,4 +76,4 @@ For example:
 sudo insmod ./esp32_sdio.ko raw_tp_mode=1
 ```
 
-Use the module matching the selected transport (`esp32_sdio.ko`, `esp32_spi.ko`, `esp32_spi_hd.ko` or `esp32_usb.ko`). Configure the controller and GPIOs first as described in [Porting](../porting.md).
+Use the module matching the selected transport (`esp32_sdio.ko`, `esp32_spi.ko`, `esp32_spi_hd.ko` or `esp32_usb.ko`). Configure the controller and GPIOs first as described in [Porting](../porting.md). The unified driver uses `target=hosted`; select a particular adapter with its `esp_hosted_raw_tp_mode` attribute (see [Multi-adapter operation](../guides/multi-adapter.md)). Raw throughput is diagnostic traffic, not Wi-Fi goodput.

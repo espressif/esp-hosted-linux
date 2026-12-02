@@ -7,6 +7,7 @@
  * SPDX-License-Identifier: GPL-2.0-only
  */
 #include "utils.h"
+#include <linux/slab.h>
 #include "esp.h"
 #include "esp_api.h"
 #include "esp_cfg80211.h"
@@ -124,7 +125,7 @@ static struct ieee80211_channel esp_channels_5ghz[] = {
 	{.center_freq = 5885, .hw_value = 177, .max_power = 20, },
 };
 
-static struct ieee80211_supported_band esp_wifi_bands_2ghz = {
+static const struct ieee80211_supported_band esp_wifi_bands_2ghz = {
 	.channels = esp_channels_2ghz,
 	.n_channels = ARRAY_SIZE(esp_channels_2ghz),
 	.bitrates = esp_rates,
@@ -136,7 +137,7 @@ static struct ieee80211_supported_band esp_wifi_bands_2ghz = {
 	.ht_cap.ht_supported = true,
 };
 
-static struct ieee80211_supported_band esp_wifi_bands_5ghz = {
+static const struct ieee80211_supported_band esp_wifi_bands_5ghz = {
 	.channels = esp_channels_5ghz,
 	.n_channels = ARRAY_SIZE(esp_channels_5ghz),
 	.bitrates = esp_rates + 4,
@@ -193,7 +194,8 @@ static const u32 esp_cipher_suites_gcmp[] = {
 };
 
 static const struct wiphy_wowlan_support esp_wowlan_support = {
-	.flags = WIPHY_WOWLAN_ANY | WIPHY_WOWLAN_MAGIC_PKT | WIPHY_WOWLAN_DISCONNECT | WIPHY_WOWLAN_4WAY_HANDSHAKE,
+	.flags = WIPHY_WOWLAN_ANY | WIPHY_WOWLAN_MAGIC_PKT |
+		 WIPHY_WOWLAN_DISCONNECT | WIPHY_WOWLAN_4WAY_HANDSHAKE,
 	.n_patterns = 0,
 	.pattern_max_len = 0,
 	.pattern_min_len = 0,
@@ -216,45 +218,42 @@ static bool is_txpwr_valid(int mbm)
 
 static int mbm_to_esp_pwr(int mbm)
 {
-	return ((mbm * 4) / 100);
+	return (mbm * 4) / 100;
 }
 
 static int esp_pwr_to_dbm(int power)
 {
-	return ((power / 4));
+	return power / 4;
 }
 
 static int esp_inetaddr_event(struct notifier_block *nb,
 	unsigned long event, void *data)
 {
 	struct in_ifaddr *ifa = data;
-	struct net_device *netdev = ifa->ifa_dev ? ifa->ifa_dev->dev : NULL;
-	struct esp_wifi_device *priv;
-	struct esp_adapter *adapter = esp_get_adapter();
-	struct esp_wifi_device *esp_priv = adapter->priv[0];
+	struct net_device *netdev = ifa && ifa->ifa_dev ? ifa->ifa_dev->dev : NULL;
+	struct esp_wifi_device *priv = container_of(nb, struct esp_wifi_device, nb);
 
-	if (!netdev)
+	if (!netdev || !priv->ndev || netdev != priv->ndev)
 		return 0;
 
-	esp_verbose("------- IP event for interface %s -------\n", netdev->name);
-
-	priv = netdev_priv(netdev);
-	if (esp_priv != priv)
-		return 0;
+	esp_adapter_verbose(priv->adapter, "IP event for interface %s\n",
+			    netdev->name);
 
 	switch (event) {
 
 	case NETDEV_UP:
-		esp_info("NETDEV_UP interface %s ip changed to  %pi4\n",
-				netdev->name, &ifa->ifa_local);
-		if (priv && (priv->if_type == ESP_STA_IF))
+		esp_adapter_info(priv->adapter,
+				 "NETDEV_UP interface %s IP changed to %pi4\n",
+				 netdev->name, &ifa->ifa_local);
+		if (priv->if_type == ESP_STA_IF)
 			cmd_set_ip_address(priv, ifa->ifa_local);
 		break;
 
 	case NETDEV_DOWN:
-		if (priv && (priv->if_type == ESP_STA_IF)) {
+		if (priv->if_type == ESP_STA_IF) {
 			cmd_set_ip_address(priv, cpu_to_be32(0));
-			esp_info("Interface %s Down: %d\n", netdev->name, priv->if_type);
+			esp_adapter_info(priv->adapter, "Interface %s down: %d\n",
+					 netdev->name, priv->if_type);
 		}
 		break;
 	}
@@ -371,8 +370,7 @@ static int esp_monitor_stop(struct net_device *ndev)
 			 * path. Do not send further WLAN commands to this image. */
 			adapter->monitor_up = false;
 			esp_err("Monitor disable unconfirmed (%d); requesting firmware restart\n", ret);
-			esp_schedule_fw_reset_recovery(adapter);
-			esp_request_firmware_restart(adapter);
+			esp_restart_firmware(adapter);
 			return 0;
 		}
 	}
@@ -636,6 +634,7 @@ static struct wireless_dev *esp_cfg80211_add_monitor_iface(struct wiphy *wiphy,
 	struct esp_adapter *adapter;
 	struct esp_monitor_device *mon;
 	struct net_device *ndev;
+	bool was_present, was_up;
 	int ret;
 
 	if (!esp_dev || !esp_dev->adapter)
@@ -663,6 +662,19 @@ static struct wireless_dev *esp_cfg80211_add_monitor_iface(struct wiphy *wiphy,
 	SET_NETDEV_DEV(ndev, wiphy_dev(wiphy));
 	netif_carrier_off(ndev);
 
+	/*
+	 * Netdevice registration is a publication boundary: NETDEV_REGISTER
+	 * notifiers may observe the interface before this call returns. Make
+	 * the fully initialized monitor ownership visible first, with capture
+	 * still disabled, and retract it if registration rolls back. RTNL and
+	 * the caller's wiphy lock serialize competing VIF operations.
+	 */
+	was_present = adapter->monitor_present;
+	was_up = adapter->monitor_up;
+	adapter->monitor_up = false;
+	adapter->monitor_present = true;
+	WRITE_ONCE(adapter->monitor, mon);
+
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
 	/*
 	 * cfg80211 add_virtual_intf callbacks already hold RTNL + the wiphy
@@ -674,13 +686,20 @@ static struct wireless_dev *esp_cfg80211_add_monitor_iface(struct wiphy *wiphy,
 	ret = register_netdevice(ndev);
 #endif
 	if (ret) {
+		/* Failed registration never publishes a usable monitor. RX may
+		 * already have fetched the pointer: drain if_rx_workqueue before
+		 * freeing, as del_iface and detach do. Keep any prior intent so a
+		 * failed in-place restore can be retried by the next BOOT. */
+		WRITE_ONCE(adapter->monitor, NULL);
+		if (adapter->if_rx_workqueue)
+			flush_workqueue(adapter->if_rx_workqueue);
+		adapter->monitor_present = was_present;
+		adapter->monitor_up = was_up;
 		dev_net_set(ndev, NULL);
 		free_netdev(ndev);
 		return ERR_PTR(ret);
 	}
 
-	WRITE_ONCE(adapter->monitor, mon);
-	adapter->monitor_present = true;
 	snprintf(adapter->monitor_name, sizeof(adapter->monitor_name), "%s",
 		 ndev->name);
 	return &mon->wdev;
@@ -1023,7 +1042,7 @@ struct wireless_dev *esp_cfg80211_add_iface(struct wiphy *wiphy,
 
 	/* Do not publish wlan0 while reconstruction still rejects ordinary
 	 * cfg80211 commands. Boot/reload registers after INIT_DONE. */
-	if (!test_bit(ESP_ALLOW_RECONSTRUCT, &esp_dev->adapter->state_flags)) {
+	if (!esp_boot_reconstructing(esp_dev->adapter)) {
 		if (esp_cfg80211_register_iface(esp_wdev))
 			goto free_and_return;
 	}
@@ -1045,6 +1064,7 @@ free_and_return:
 int esp_cfg80211_register_iface(struct esp_wifi_device *priv)
 {
 	struct net_device *ndev;
+	int ret;
 
 	if (!priv || !priv->ndev)
 		return -EINVAL;
@@ -1052,12 +1072,20 @@ int esp_cfg80211_register_iface(struct esp_wifi_device *priv)
 		return 0;
 
 	ndev = priv->ndev;
-	if (register_netdevice(ndev))
-		return -EIO;
+	/* register_netdevice() publishes the interface to notifier callbacks.
+	 * Complete its IP-notifier private state first, with reverse rollback
+	 * when netdevice publication fails. Both operations run under RTNL. */
+	priv->nb.notifier_call = esp_inetaddr_event;
+	ret = register_inetaddr_notifier(&priv->nb);
+	if (ret)
+		return ret;
+	ret = register_netdevice(ndev);
+	if (ret) {
+		unregister_inetaddr_notifier(&priv->nb);
+		return ret;
+	}
 
 	set_bit(ESP_NETWORK_UP, &priv->priv_flags);
-	priv->nb.notifier_call = esp_inetaddr_event;
-	register_inetaddr_notifier(&priv->nb);
 	return 0;
 }
 
@@ -1530,7 +1558,8 @@ static int esp_cfg80211_disassoc(struct wiphy *wiphy, struct net_device *dev,
 static int esp_cfg80211_suspend(struct wiphy *wiphy,
 			struct cfg80211_wowlan *wowlan)
 {
-	struct esp_adapter *adapter = esp_get_adapter();
+	struct esp_device *esp_dev = wiphy ? wiphy_priv(wiphy) : NULL;
+	struct esp_adapter *adapter = esp_dev ? esp_dev->adapter : NULL;
 	struct esp_wifi_device *priv = NULL;
 
 	if (!wiphy || !adapter) {
@@ -1558,7 +1587,8 @@ static int esp_cfg80211_suspend(struct wiphy *wiphy,
 
 static int esp_cfg80211_resume(struct wiphy *wiphy)
 {
-	struct esp_adapter *adapter = esp_get_adapter();
+	struct esp_device *esp_dev = wiphy ? wiphy_priv(wiphy) : NULL;
+	struct esp_adapter *adapter = esp_dev ? esp_dev->adapter : NULL;
 	struct esp_wifi_device *priv = NULL;
 	struct cfg80211_wowlan wowlan = {0};
 
@@ -1590,7 +1620,8 @@ static int esp_cfg80211_set_tx_power(struct wiphy *wiphy,
 #endif
 				     enum nl80211_tx_power_setting type, int mbm)
 {
-	struct esp_adapter *adapter = esp_get_adapter();
+	struct esp_device *esp_dev = wiphy ? wiphy_priv(wiphy) : NULL;
+	struct esp_adapter *adapter = esp_dev ? esp_dev->adapter : NULL;
 	struct esp_wifi_device *priv = NULL;
 	enum nl80211_tx_power_setting new_type;
 	int new_pwr;
@@ -1749,7 +1780,7 @@ static int esp_cfg80211_get_tx_power(struct wiphy *wiphy,
 	 * last value instead of queueing a command into a tearing-down driver. */
 	if (!test_bit(ESP_INTERFACE_INITIALIZED, &priv->priv_flags) ||
 	    !test_bit(ESP_INIT_DONE, &priv->adapter->state_flags) ||
-	    test_bit(ESP_ALLOW_RECONSTRUCT, &priv->adapter->state_flags) ||
+	    esp_boot_reconstructing(priv->adapter) ||
 	    test_bit(ESP_CLEANUP_IN_PROGRESS, &priv->adapter->state_flags)) {
 		*dbm = esp_pwr_to_dbm(priv->tx_pwr);
 		return 0;
@@ -2050,6 +2081,21 @@ static int esp_set_ies(struct esp_wifi_device *priv, struct cfg80211_beacon_data
 		goto fail;
 	}
 
+	/*
+	 * hostapd may repeat a beacon update after every association, often
+	 * omitting optional extra-IE slots. Avoid issuing redundant SET_IE/
+	 * UNSET_IE commands, particularly unsets of already-empty slots.
+	 */
+	for (i = 0; i < 5; i++) {
+		if (!update[i])
+			continue;
+		if (priv->ap_ie_len[i] == new_len[i] &&
+		    (!new_len[i] ||
+		     (priv->ap_ie_buf[i] &&
+		      !memcmp(priv->ap_ie_buf[i], new_buf[i], new_len[i]))))
+			update[i] = false;
+	}
+
 	/* Allocate all programmed-cache buffers upfront before modifying firmware. */
 	for (i = 0; i < 5; i++) {
 		if (!update[i] || !new_len[i])
@@ -2191,11 +2237,14 @@ static int esp_change_ap_ies(struct esp_wifi_device *priv,
 	}
 
 	/*
-	 * hostapd may repeat a beacon update after every association, often
-	 * omitting optional extra-IE slots. Avoid issuing redundant SET_IE/
-	 * UNSET_IE commands, particularly unsets of already-empty slots:
-	 * the firmware can reject an absent optional slot as invalid and turn a
-	 * successful association into an AP beacon-update failure.
+	 * hostapd often repeats beacon updates after association without
+	 * changing the optional application-IE slots. Only send real deltas:
+	 * firmware may reject UNSET_IE on a slot that was already empty,
+	 * causing a spurious beacon-update failure during WPA2 association.
+	 *
+	 * A fresh nonzero slot and a real transition to empty still reach
+	 * firmware. Compare against the adapter's own committed AP IE state,
+	 * never against state from another physical slave.
 	 */
 	for (i = 0; i < 5; i++) {
 		if (!update[i])
@@ -2207,7 +2256,7 @@ static int esp_change_ap_ies(struct esp_wifi_device *priv,
 			update[i] = false;
 	}
 
-	/* Execute changed updates sequentially with checked rollback on failure. */
+	/* Execute only changed updates sequentially with checked rollback. */
 	for (i = 0; i < 5; i++) {
 		if (!update[i])
 			continue;
@@ -2216,8 +2265,9 @@ static int esp_change_ap_ies(struct esp_wifi_device *priv,
 		ret = cmd_set_ie(priv, esp_ap_ie_slot_type[i],
 				 new_len[i] ? new_buf[i] : &empty_ie, new_len[i]);
 		if (ret) {
-			esp_err("Failed to set AP IE slot %d type %u ret=%d, rolling back\n",
-				i, esp_ap_ie_slot_type[i], ret);
+			esp_adapter_err(priv->adapter,
+					"Failed to set AP IE slot %d type %u ret=%d; rolling back\n",
+					i, esp_ap_ie_slot_type[i], ret);
 			while (--i >= 0) {
 				int rb_ret;
 
@@ -2227,11 +2277,12 @@ static int esp_change_ap_ies(struct esp_wifi_device *priv,
 						    priv->ap_ie_len[i] ? priv->ap_ie_buf[i] : &empty_ie,
 						    priv->ap_ie_len[i]);
 				if (rb_ret) {
-					esp_err("change_beacon rollback failed for slot %d type %u (ret=%d), scheduling recovery\n",
+					esp_adapter_err(priv->adapter,
+						"change_beacon rollback failed for slot %d type %u "
+						"(ret=%d); scheduling recovery\n",
 						i, esp_ap_ie_slot_type[i], rb_ret);
 					if (priv->adapter) {
-						esp_schedule_fw_reset_recovery(priv->adapter);
-						esp_request_firmware_restart(priv->adapter);
+						esp_restart_firmware(priv->adapter);
 					}
 				}
 			}
@@ -2283,7 +2334,24 @@ static int esp_cfg80211_change_beacon(struct wiphy *wiphy, struct net_device *nd
 	if (!priv || priv->if_type != ESP_AP_IF)
 		return -EINVAL;
 
-	return esp_change_ap_ies(priv, info);
+	{
+		int ret = esp_change_ap_ies(priv, info);
+
+		/* Log only status and interface, never RSN/IE payload bytes.
+		 * A post-association SET_BEACON failure must not be mistaken
+		 * for an EAPOL or STA-authentication command failure. */
+		if (ret)
+			esp_adapter_err(priv->adapter,
+					"AP_BEACON_UPDATE_FAILED if=%s ret=%d "
+					"head_len=%zu tail_len=%zu beacon_extra=%zu "
+					"probe_extra=%zu assoc_extra=%zu\n",
+					ndev->name, ret, (size_t)info->head_len,
+					(size_t)info->tail_len,
+					(size_t)info->beacon_ies_len,
+					(size_t)info->proberesp_ies_len,
+					(size_t)info->assocresp_ies_len);
+		return ret;
+	}
 }
 
 static int esp_clear_ap_ies(struct esp_wifi_device *priv)
@@ -2428,8 +2496,7 @@ rollback:
 		esp_err("AP start rollback failed (ie_ret=%d stop_ret=%d), scheduling recovery\n",
 			cleanup_ret, stop_ret);
 		if (priv->adapter) {
-			esp_schedule_fw_reset_recovery(priv->adapter);
-			esp_request_firmware_restart(priv->adapter);
+			esp_restart_firmware(priv->adapter);
 		}
 	}
 	esp_port_close(priv);
@@ -2464,8 +2531,7 @@ static int esp_cfg80211_stop_ap(struct wiphy *wiphy, struct net_device *dev
 	if (ie_ret) {
 		esp_err("AP stop: IE cleanup failed: %d, scheduling recovery\n", ie_ret);
 		if (priv->adapter) {
-			esp_schedule_fw_reset_recovery(priv->adapter);
-			esp_request_firmware_restart(priv->adapter);
+			esp_restart_firmware(priv->adapter);
 		}
 	}
 	esp_port_close(priv);
@@ -2593,13 +2659,15 @@ static int esp_cfg80211_change_station(struct wiphy *wiphy,
 		 * Keep station authorization changes on the normal firmware path.
 		 */
 		if (params->vlan && params->vlan != dev) {
-			esp_err("AP station VLAN rebind to a different netdev is unsupported\\n");
+			esp_adapter_err(priv->adapter,
+					"AP station VLAN rebind to a different netdev is unsupported\n");
 			return -EOPNOTSUPP;
 		}
 		if (params->vlan && !params->sta_flags_mask &&
 		    !params->sta_modify_mask) {
-			esp_dbg("AP default-BSS station VLAN confirmed for "MACSTR"\\n",
-				MAC2STR(mac));
+			esp_adapter_dbg(priv->adapter,
+					"AP default-BSS station VLAN confirmed for " MACSTR "\n",
+					MAC2STR(mac));
 			return 0;
 		}
 
@@ -2624,18 +2692,21 @@ static int esp_cfg80211_change_station(struct wiphy *wiphy,
 
 			if (params->sta_flags_mask &
 			    ~(authorized | preamble | wme | mfp)) {
-				esp_err("AP unsupported station flag mask=0x%x\\n",
-					params->sta_flags_mask);
+				esp_adapter_err(priv->adapter,
+						"AP unsupported station flag mask=0x%x\n",
+						params->sta_flags_mask);
 				return -EOPNOTSUPP;
 			}
 			if ((params->sta_flags_mask & mfp) &&
 			    (params->sta_flags_set & mfp)) {
-				esp_err("AP MFP station transition not yet qualified\\n");
+				esp_adapter_err(priv->adapter,
+						"AP MFP station transition not yet qualified\n");
 				return -EOPNOTSUPP;
 			}
 			if (!(params->sta_flags_mask & authorized)) {
 				if (params->sta_modify_mask) {
-					esp_err("AP unsupported station modify mask=0x%x\\n",
+					esp_adapter_err(priv->adapter,
+						"AP unsupported station modify mask=0x%x\n",
 						params->sta_modify_mask);
 					return -EOPNOTSUPP;
 				}
@@ -2648,8 +2719,9 @@ static int esp_cfg80211_change_station(struct wiphy *wiphy,
 			ret = cfg80211_check_station_change(wiphy, &auth_only,
 						CFG80211_STA_AP_MLME_CLIENT);
 			if (ret) {
-				esp_err("AP station authorization rejected ret=%d set=0x%x\\n",
-					ret, auth_only.sta_flags_set);
+					esp_adapter_err(priv->adapter,
+						"AP station authorization rejected ret=%d set=0x%x\n",
+						ret, auth_only.sta_flags_set);
 				return ret;
 			}
 			return cmd_add_station(priv, mac, &auth_only, true);
@@ -2661,9 +2733,11 @@ static int esp_cfg80211_change_station(struct wiphy *wiphy,
 		bool authorized = !!(params->sta_flags_set &
 				 BIT(NL80211_STA_FLAG_AUTHORIZED));
 
-		esp_dbg("STA_PORT_AUTH_RX "MACSTR" authorized=%u mask=0x%x set=0x%x\n",
-			 MAC2STR(mac), authorized, params->sta_flags_mask,
-			 params->sta_flags_set);
+		esp_adapter_dbg(priv->adapter,
+				"STA_PORT_AUTH_RX " MACSTR
+				" authorized=%u mask=0x%x set=0x%x\n",
+				MAC2STR(mac), authorized, params->sta_flags_mask,
+				params->sta_flags_set);
 		return cmd_sta_set_authorized(priv, mac, authorized);
 	}
 
@@ -2684,7 +2758,7 @@ static int esp_cfg80211_change_station(struct wiphy *wiphy,
 			__typeof__(&(modern))), \
 		modern, legacy)
 
-static struct cfg80211_ops esp_cfg80211_ops = {
+static const struct cfg80211_ops esp_cfg80211_ops = {
 	.add_virtual_intf = ESP_CFG80211_SELECT_OP(add_virtual_intf,
 					  esp_cfg80211_add_virtual_iface,
 					  esp_cfg80211_add_virtual_iface_with_flags),
@@ -2745,32 +2819,128 @@ esp_default_mgmt_stypes[NUM_NL80211_IFTYPES] = {
 	},
 };
 
+/* Run outside cfg80211's registration/notifier context. The copied policy
+ * survives wiphy destruction; the worker is canceled before priv is freed. */
+static bool esp_reg_pending_locked(struct esp_adapter *adapter)
+{
+	return adapter->reg_policy_valid &&
+		(adapter->reg_replay_required ||
+		 adapter->reg_applied_generation != adapter->reg_policy_generation);
+}
+
+static void esp_reg_apply_worker(struct work_struct *work)
+{
+	struct esp_adapter *adapter =
+		container_of(work, struct esp_adapter, reg_apply_work);
+	struct esp_wifi_device *priv;
+	unsigned long flags;
+	char alpha2[3];
+	u32 generation, recovery_gen;
+	bool pending;
+	int ret;
+	unsigned int attempts;
+
+	for (attempts = 0; attempts < 4; attempts++) {
+		recovery_gen = atomic_read(&adapter->fw_recovery_gen);
+		if (!esp_data_session_ready(adapter))
+			return;
+
+		priv = READ_ONCE(adapter->priv[ESP_STA_NW_IF]);
+		if (!priv || !test_bit(ESP_NETWORK_UP, &priv->priv_flags))
+			return;
+
+		spin_lock_irqsave(&adapter->reg_lock, flags);
+		pending = esp_reg_pending_locked(adapter);
+		alpha2[0] = adapter->reg_alpha2[0];
+		alpha2[1] = adapter->reg_alpha2[1];
+		alpha2[2] = '\0';
+		generation = adapter->reg_policy_generation;
+		spin_unlock_irqrestore(&adapter->reg_lock, flags);
+		if (!pending)
+			return;
+
+		ret = cmd_set_reg_domain(priv, alpha2);
+		if (ret) {
+			esp_adapter_warn(adapter,
+					 "regulatory apply %c%c failed: %d (generation %u)\n",
+					 alpha2[0], alpha2[1], ret, generation);
+			return; /* Retry on a later BOOT or policy notification. */
+		}
+
+		spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
+		spin_lock(&adapter->reg_lock);
+		if (generation == adapter->reg_policy_generation &&
+		    recovery_gen == atomic_read(&adapter->fw_recovery_gen) &&
+		    esp_data_session_ready(adapter)) {
+			adapter->reg_applied_generation = generation;
+			adapter->reg_replay_required = false;
+		}
+		pending = esp_reg_pending_locked(adapter);
+		spin_unlock(&adapter->reg_lock);
+		spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
+		if (!pending)
+			return;
+	}
+	/* Bound processing of rapid notifier storms. */
+	esp_queue_control_work(adapter, &adapter->reg_apply_work);
+}
+
+void esp_regulatory_init(struct esp_adapter *adapter)
+{
+	spin_lock_init(&adapter->reg_lock);
+	INIT_WORK(&adapter->reg_apply_work, esp_reg_apply_worker);
+}
+
+void esp_regulatory_on_boot(struct esp_adapter *adapter)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&adapter->reg_lock, flags);
+	/* Invalidate an in-flight apply even when alpha2 itself has not changed.
+	 * A successful old-image ACK must not clear replay for the new BOOT. */
+	if (adapter->reg_policy_valid) {
+		adapter->reg_policy_generation++;
+		adapter->reg_replay_required = true;
+	}
+	spin_unlock_irqrestore(&adapter->reg_lock, flags);
+}
+
+void esp_regulatory_replay(struct esp_adapter *adapter)
+{
+	unsigned long flags;
+	bool pending;
+
+	if (!adapter)
+		return;
+	spin_lock_irqsave(&adapter->reg_lock, flags);
+	pending = esp_reg_pending_locked(adapter);
+	spin_unlock_irqrestore(&adapter->reg_lock, flags);
+	if (pending)
+		esp_queue_control_work(adapter, &adapter->reg_apply_work);
+}
+
+void esp_regulatory_cancel(struct esp_adapter *adapter)
+{
+	if (adapter)
+		cancel_work_sync(&adapter->reg_apply_work);
+}
+
 static void esp_reg_notifier(struct wiphy *wiphy,
 			     struct regulatory_request *request)
 {
 	struct esp_device *esp_dev;
 	struct esp_adapter *adapter;
-	struct esp_wifi_device *priv;
-	int ret;
+	unsigned long flags;
+	bool changed;
 
 	if (!wiphy || !request)
 		return;
-
-	adapter = esp_get_adapter();
-	if (!adapter)
-		return;
-	if (test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags) ||
-	    test_bit(ESP_CLEANUP_IN_PROGRESS, &adapter->state_flags) ||
-	    !test_bit(ESP_INIT_DONE, &adapter->state_flags))
-		return;
-
 	esp_dev = wiphy_priv(wiphy);
-	if (!esp_dev || !esp_dev->adapter)
+	adapter = esp_dev ? esp_dev->adapter : NULL;
+	if (!adapter ||
+	    test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags) ||
+	    test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags))
 		return;
-	priv = esp_dev->adapter->priv[0];
-	if (!priv)
-		return;
-
 	switch (request->initiator) {
 	case NL80211_REGDOM_SET_BY_DRIVER:
 	case NL80211_REGDOM_SET_BY_CORE:
@@ -2780,16 +2950,107 @@ static void esp_reg_notifier(struct wiphy *wiphy,
 	default:
 		return;
 	}
+	/* Copy request fields before returning; firmware commands can sleep. */
+	spin_lock_irqsave(&adapter->reg_lock, flags);
+	changed = !adapter->reg_policy_valid ||
+		  memcmp(adapter->reg_alpha2, request->alpha2, 2);
+	if (changed) {
+		memcpy(adapter->reg_alpha2, request->alpha2, 2);
+		adapter->reg_policy_valid = true;
+		adapter->reg_policy_generation++;
+		adapter->reg_replay_required = true;
+	}
+	spin_unlock_irqrestore(&adapter->reg_lock, flags);
+	if (changed)
+		esp_regulatory_replay(adapter);
+}
 
-	/* Do not pre-commit alpha2. Identical callbacks are suppressed only
-	 * after firmware has acknowledged the country-code update. */
-	if (!memcmp(request->alpha2, priv->country_code, 2))
+/* Do not share mutable cfg80211 channel/rate state between firmware sessions.
+ * Copy the immutable templates before publishing the wiphy to Linux.
+ */
+static void esp_free_wiphy_caps(struct esp_device *esp_dev)
+{
+	if (!esp_dev)
 		return;
 
-	ret = cmd_set_reg_domain(priv, request->alpha2);
-	if (ret)
-		esp_err("Regulatory domain %c%c apply failed: %d\n",
-			request->alpha2[0], request->alpha2[1], ret);
+	kfree(esp_dev->channels_5ghz);
+	kfree(esp_dev->channels_2ghz);
+	kfree(esp_dev->rates);
+	esp_dev->channels_5ghz = NULL;
+	esp_dev->channels_2ghz = NULL;
+	esp_dev->rates = NULL;
+}
+
+static int esp_init_wiphy_caps(struct esp_device *esp_dev, int chipset)
+{
+	esp_dev->rates = kmemdup(esp_rates, sizeof(esp_rates), GFP_KERNEL);
+	esp_dev->channels_2ghz = kmemdup(esp_channels_2ghz,
+					sizeof(esp_channels_2ghz), GFP_KERNEL);
+	if (!esp_dev->rates || !esp_dev->channels_2ghz)
+		goto nomem;
+
+	esp_dev->band_2ghz = esp_wifi_bands_2ghz;
+	esp_dev->band_2ghz.channels = esp_dev->channels_2ghz;
+	esp_dev->band_2ghz.bitrates = esp_dev->rates;
+
+	if (chipset == ESP_FIRMWARE_CHIP_ESP32C5) {
+		esp_dev->channels_5ghz = kmemdup(esp_channels_5ghz,
+						sizeof(esp_channels_5ghz),
+						GFP_KERNEL);
+		if (!esp_dev->channels_5ghz)
+			goto nomem;
+		esp_dev->band_5ghz = esp_wifi_bands_5ghz;
+		esp_dev->band_5ghz.channels = esp_dev->channels_5ghz;
+		esp_dev->band_5ghz.bitrates = esp_dev->rates + 4;
+	}
+	return 0;
+
+nomem:
+	esp_free_wiphy_caps(esp_dev);
+	return -ENOMEM;
+}
+
+static bool esp_wiphy_gcmp_supported(struct esp_adapter *adapter)
+{
+	return adapter && ((adapter->capabilities & ESP_WLAN_GCMP_SUPPORT) ||
+		adapter->chipset == ESP_FIRMWARE_CHIP_ESP32C3 ||
+		adapter->chipset == ESP_FIRMWARE_CHIP_ESP32S3 ||
+		adapter->chipset == ESP_FIRMWARE_CHIP_ESP32C5 ||
+		adapter->chipset == ESP_FIRMWARE_CHIP_ESP32C6 ||
+		adapter->chipset == ESP_FIRMWARE_CHIP_ESP32C61 ||
+		adapter->chipset == ESP_FIRMWARE_CHIP_ESP32S31);
+}
+
+static unsigned int esp_wiphy_scan_ie_len(const struct esp_adapter *adapter)
+{
+	return (adapter->ext_capabilities & ESP_EXT_CAP_SCAN_IE) ?
+		ESP_SCAN_IE_MAX_LEN : 0;
+}
+
+bool esp_cfg80211_wiphy_matches(struct esp_adapter *adapter)
+{
+	struct wiphy *wiphy;
+	u8 base_mac[MAC_ADDR_LEN];
+	bool have_base_mac;
+	bool current_gcmp;
+
+	if (!adapter || !(wiphy = adapter->wiphy))
+		return true;
+	if (!!(wiphy->interface_modes & BIT(NL80211_IFTYPE_MONITOR)) !=
+	    !!(adapter->capabilities & ESP_WLAN_MONITOR_SUPPORT))
+		return false;
+	current_gcmp = wiphy->cipher_suites == esp_cipher_suites_gcmp &&
+		wiphy->n_cipher_suites == ARRAY_SIZE(esp_cipher_suites_gcmp);
+	if (current_gcmp != esp_wiphy_gcmp_supported(adapter) ||
+	    wiphy->max_scan_ie_len != esp_wiphy_scan_ie_len(adapter))
+		return false;
+	if (!!wiphy->bands[NL80211_BAND_5GHZ] !=
+	    (adapter->chipset == ESP_FIRMWARE_CHIP_ESP32C5))
+		return false;
+	have_base_mac = esp_snapshot_base_mac(adapter, base_mac, NULL);
+	if (have_base_mac)
+		return ether_addr_equal(wiphy->perm_addr, base_mac);
+	return is_zero_ether_addr(wiphy->perm_addr);
 }
 
 int esp_add_wiphy(struct esp_adapter *adapter)
@@ -2813,10 +3074,18 @@ int esp_add_wiphy(struct esp_adapter *adapter)
 	adapter->wiphy = wiphy;
 
 	esp_dev = wiphy_priv(wiphy);
+	memset(esp_dev, 0, sizeof(*esp_dev));
 	esp_dev->wiphy = wiphy;
 	esp_dev->adapter = adapter;
 
 	esp_dev->dev = adapter->dev;
+
+	ret = esp_init_wiphy_caps(esp_dev, adapter->chipset);
+	if (ret) {
+		adapter->wiphy = NULL;
+		wiphy_free(wiphy);
+		return ret;
+	}
 
 	set_wiphy_dev(wiphy, esp_dev->dev);
 
@@ -2834,18 +3103,11 @@ int esp_add_wiphy(struct esp_adapter *adapter)
 #ifdef CONFIG_AP_MODE
 	wiphy->interface_modes |= BIT(NL80211_IFTYPE_AP);
 #endif
-	wiphy->bands[NL80211_BAND_2GHZ] = &esp_wifi_bands_2ghz;
-	if (adapter->chipset == ESP_FIRMWARE_CHIP_ESP32C5) {
-		wiphy->bands[NL80211_BAND_5GHZ] = &esp_wifi_bands_5ghz;
-	}
-	/* Initialize cipher suits */
-	if ((adapter->capabilities & ESP_WLAN_GCMP_SUPPORT) ||
-	    adapter->chipset == ESP_FIRMWARE_CHIP_ESP32C3 ||
-	    adapter->chipset == ESP_FIRMWARE_CHIP_ESP32S3 ||
-	    adapter->chipset == ESP_FIRMWARE_CHIP_ESP32C5 ||
-	    adapter->chipset == ESP_FIRMWARE_CHIP_ESP32C6 ||
-	    adapter->chipset == ESP_FIRMWARE_CHIP_ESP32C61 ||
-	    adapter->chipset == ESP_FIRMWARE_CHIP_ESP32S31) {
+	wiphy->bands[NL80211_BAND_2GHZ] = &esp_dev->band_2ghz;
+	if (adapter->chipset == ESP_FIRMWARE_CHIP_ESP32C5)
+		wiphy->bands[NL80211_BAND_5GHZ] = &esp_dev->band_5ghz;
+	/* Initialize cipher suites. */
+	if (esp_wiphy_gcmp_supported(adapter)) {
 		wiphy->cipher_suites = esp_cipher_suites_gcmp;
 		wiphy->n_cipher_suites = ARRAY_SIZE(esp_cipher_suites_gcmp);
 	} else {
@@ -2855,10 +3117,7 @@ int esp_add_wiphy(struct esp_adapter *adapter)
 
 	/* ESP scan supports at most one SSID and no scheduled scans. */
 	wiphy->max_scan_ssids = 1;
-	/*	wiphy->max_match_sets = 10;*/
-	wiphy->max_scan_ie_len =
-		(adapter->ext_capabilities & ESP_EXT_CAP_SCAN_IE) ?
-		ESP_SCAN_IE_MAX_LEN : 0;
+	wiphy->max_scan_ie_len = esp_wiphy_scan_ie_len(adapter);
 	wiphy->max_sched_scan_ssids = 0;
 	wiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
 #ifdef CONFIG_PM
@@ -2871,19 +3130,22 @@ int esp_add_wiphy(struct esp_adapter *adapter)
 
 	wiphy->reg_notifier = esp_reg_notifier;
 
-	/* set caps */
+	/* Advertise supported cfg80211 capabilities. */
 	wiphy->flags |= WIPHY_FLAG_AP_PROBE_RESP_OFFLOAD;
 	wiphy->flags |= WIPHY_FLAG_REPORTS_OBSS;
-	//wiphy->features |= NL80211_CMD_PROBE_CLIENT;
 	wiphy->features |= NL80211_FEATURE_SK_TX_STATUS;
-
 	/* Optional immutable identity arrives in the firmware boot event. */
-	if (adapter->base_mac_present)
-		ether_addr_copy(wiphy->perm_addr, adapter->base_mac);
+	{
+		u8 base_mac[MAC_ADDR_LEN];
+
+		if (esp_snapshot_base_mac(adapter, base_mac, NULL))
+			ether_addr_copy(wiphy->perm_addr, base_mac);
+	}
 	ret = wiphy_register(wiphy);
 	if (ret) {
-		esp_err("Failed to register wiphy: %d\n", ret);
+		esp_adapter_err(adapter, "Failed to register wiphy: %d\n", ret);
 		adapter->wiphy = NULL;
+		esp_free_wiphy_caps(esp_dev);
 		wiphy_free(wiphy);
 	}
 
@@ -2893,9 +3155,13 @@ int esp_add_wiphy(struct esp_adapter *adapter)
 int esp_remove_wiphy(struct esp_adapter *adapter)
 {
 	if (adapter && adapter->wiphy) {
+		struct wiphy *wiphy = adapter->wiphy;
+		struct esp_device *esp_dev = wiphy_priv(wiphy);
+
 		esp_cfg80211_detach_monitor(adapter);
-		wiphy_unregister(adapter->wiphy);
-		wiphy_free(adapter->wiphy);
+		wiphy_unregister(wiphy);
+		esp_free_wiphy_caps(esp_dev);
+		wiphy_free(wiphy);
 		adapter->wiphy = NULL;
 	}
 

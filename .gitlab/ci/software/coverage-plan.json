@@ -89,6 +89,8 @@
   ],
   "software_implemented": [
     "source_contracts",
+    "multi_slave_source_contracts",
+    "multi_adapter_production_logic_native",
     "shared_wire_abi_native",
     "production_wire_span_guard_four_backends",
     "production_wire_span_native",

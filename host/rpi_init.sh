@@ -39,6 +39,48 @@ die()
     exit 1
 }
 
+# The driver rejects insertion-time ota_file=: an image must target one
+# verified device. This script loads exactly one transport module, so wait for
+# that module's single ready binding, queue the image on it and request the
+# reset whose next BOOT consumes the image.
+queue_ota_on_sole_binding()
+{
+    local module="$1" image="$2" dev drv state found waited=0
+    local -a matches
+
+    case "$image" in
+        /*) ;;
+        *) image="$(cd "$(dirname "$image")" && pwd)/$(basename "$image")" ;;
+    esac
+    [ -r "$image" ] || die "OTA image not readable: $image"
+
+    while [ "$waited" -lt 60 ]; do
+        matches=()
+        found=""
+        for dev in /sys/bus/spi/devices/* /sys/bus/sdio/devices/* /sys/bus/usb/devices/*; do
+            [ -r "$dev/esp_hosted_state" ] || continue
+            drv="$(readlink -f "$dev/driver/module" 2>/dev/null || true)"
+            [ "$(basename "$drv")" = "$module" ] || continue
+            matches+=("$dev")
+            state="$(cat "$dev/esp_hosted_state" 2>/dev/null || true)"
+            [ "$state" = "ready" ] && found="$dev"
+        done
+        if [ "${#matches[@]}" -gt 1 ]; then
+            die "$module bound ${#matches[@]} devices; queue OTA per device via esp_hosted_ota_path (see docs/guides/ota.md)"
+        fi
+        if [ -n "$found" ]; then
+            echo "Queueing OTA image $image on $found"
+            printf '%s\n' "$image" | run_root tee "$found/esp_hosted_ota_path" >/dev/null
+            echo 1 | run_root tee "$found/esp_hosted_reset" >/dev/null
+            echo "OTA queued; the ESP restarts and receives the image. Follow progress in dmesg."
+            return 0
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    die "no ready $module binding within 60 s; OTA not queued"
+}
+
 module_loaded()
 {
     grep -q "^$1 " /proc/modules 2>/dev/null
@@ -457,9 +499,6 @@ setup_spi()
     remove_runtime_overlay spidev_disabler
 
     module_args=("raw_tp_mode=$RAW_TP_MODE" "spi_cs_change=$SPI_CS_CHANGE")
-    if [ -n "$OTA_FILE" ]; then
-        module_args+=("ota_file=$OTA_FILE")
-    fi
 
     # Register our freshly built driver before creating the DT child so udev
     # cannot win a modalias race with an older installed esp32_spi.ko.
@@ -523,9 +562,6 @@ setup_spi_hd()
 
     module_args=()
     [ "$RAW_TP_MODE" = "0" ] || module_args+=("raw_tp_mode=$RAW_TP_MODE")
-    if [ -n "$OTA_FILE" ]; then
-        module_args+=("ota_file=$OTA_FILE")
-    fi
 
     if ! grep -qw spi_dw /proc/modules || ! grep -qw spi_dw_mmio /proc/modules; then
         echo "WARNING: DesignWare SPI modules are not loaded." >&2
@@ -575,9 +611,6 @@ setup_sdio()
     local -a module_args
 
     module_args=("raw_tp_mode=$RAW_TP_MODE")
-    if [ -n "$OTA_FILE" ]; then
-        module_args+=("ota_file=$OTA_FILE")
-    fi
 
     run_root insmod ./esp32_sdio.ko "${module_args[@]}"
 
@@ -601,9 +634,6 @@ setup_usb()
     local -a module_args
 
     module_args=("raw_tp_mode=$RAW_TP_MODE")
-    if [ -n "$OTA_FILE" ]; then
-        module_args+=("ota_file=$OTA_FILE")
-    fi
 
     # USB needs no Raspberry Pi GPIO or Device Tree setup. Loading the module
     # is sufficient; the USB core binds it when the ESP32-S31 enumerates as
@@ -665,6 +695,10 @@ wlan_init()
     if ! bringup_network_interface; then
         echo "WARNING: module loaded but wlan0 did not appear yet" >&2
         echo "Check dmesg for firmware/transport bring-up logs." >&2
+    fi
+
+    if [ -n "$OTA_FILE" ]; then
+        queue_ota_on_sole_binding "esp32_$IF_TYPE" "$OTA_FILE"
     fi
 
     echo "ESP32 host init completed"

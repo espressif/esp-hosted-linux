@@ -147,7 +147,7 @@ Useful arguments include:
 | `datareadygpio=<BCM-number>` | Set Data Ready GPIO; use BCM12 for the shared reference wiring in both transports |
 | `rawtp_host_to_esp` | Run raw host-to-ESP transport traffic |
 | `rawtp_esp_to_host` | Run raw ESP-to-host transport traffic |
-| `ota_file=/path/to/firmware.bin` | Send a firmware image to ESP |
+| `ota_file=/path/to/firmware.bin` | After bring-up, queue the image on the single bound device (`esp_hosted_ota_path`) and reset it to start OTA |
 
 Run `./rpi_init.sh --help` for the complete argument list. When changing transports, start from a clean host boot without the previous transport overlay or driver and select the matching ESP firmware. Do not load both SPI transports on the same chip select.
 

@@ -106,7 +106,7 @@ make target=sdio \
   KERNEL=/path/to/kernel/build
 ```
 
-Choose `target=sdio`, `spi`, `spi_hd` or `usb` to match the firmware. [Porting](../porting.md) covers bus, GPIO, pinctrl, and device-tree integration on another Linux platform.
+Choose `target=sdio`, `spi`, `spi_hd` or `usb` for a standalone transport, or `target=hosted` for the unified `esp_hosted.ko` supporting all four backends. See [Multi-adapter operation](../guides/multi-adapter.md) for per-device discovery, controls and clock defaults. [Porting](../porting.md) covers bus, GPIO, pinctrl, and device-tree integration on another Linux platform.
 
 ## 4. Load the Linux driver
 
@@ -155,7 +155,7 @@ echo bt+154 | sudo tee /sys/module/esp32_usb/parameters/radio_service
 cat /sys/module/esp32_usb/parameters/radio_service_active
 ```
 
-Use the module name from the table in the sysfs path. Dedicated UART HCI and RCP are configured separately and do not use `radio_service`. Adding a service is applied in place. Removing any active hosted secondary service requires a controlled ESP firmware restart.
+Use the module name from the table in the sysfs path for exactly one bound adapter. For multiple adapters use the [per-device radio control](../guides/multi-adapter.md). Dedicated UART HCI and RCP are configured separately and do not use `radio_service`. Adding a service is applied in place. Removing any active hosted secondary service requires a controlled ESP firmware restart.
 
 Unload with:
 

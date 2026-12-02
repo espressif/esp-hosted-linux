@@ -37,6 +37,8 @@ int cmd_monitor_config(struct esp_adapter *adapter, bool enable, u8 channel);
 int process_cmd_resp(struct esp_adapter *adapter, struct sk_buff *skb);
 void esp_cmd_transport_failed(struct esp_adapter *adapter, uint8_t cmd_code,
 		uint16_t cmd_seq, int error);
+void esp_cmd_transport_failed_generation(struct esp_adapter *adapter,
+		u8 cmd_code, u16 cmd_seq, int error, u32 generation);
 void esp_wifi_put_bss(struct esp_wifi_device *priv);
 int cmd_scan_request(struct esp_wifi_device *priv,
 		struct cfg80211_scan_request *request);

@@ -12,6 +12,8 @@
 #include <linux/property.h>
 #include "esp_spi.h"
 #include "esp_if.h"
+#include "esp_transport_tx.h"
+#include "esp_transport_backend.h"
 #include "esp_api.h"
 #include "esp_bt_api.h"
 #include "esp_rcp_api.h"
@@ -33,87 +35,160 @@
 #define TX_MAX_PENDING_COUNT    100
 #define TX_RESUME_THRESHOLD     (TX_MAX_PENDING_COUNT/5)
 
-static bool spi_cs_change;
-module_param(spi_cs_change, bool, 0644);
-MODULE_PARM_DESC(spi_cs_change,
-		 "Set cs_change on ESP SPI single-transfer messages for controller-specific CS hold/toggle behavior");
-
 static struct sk_buff *read_packet(struct esp_adapter *adapter);
 static int write_packet(struct esp_adapter *adapter, struct sk_buff *skb);
-static void spi_exit(void);
-static int spi_init(void);
-static void adjust_spi_clock(u8 spi_clk_mhz);
-static void open_data_path(void);
-static bool spi_accepting_work(void);
+static void adjust_spi_clock(struct esp_spi_context *context,
+			      u8 spi_clk_mhz);
+static void open_data_path(struct esp_spi_context *context);
+static bool spi_accepting_work(struct esp_spi_context *context);
 static void esp_spi_pause_for_transport_recovery(struct esp_adapter *adapter);
-static int esp_spi_reset_target(struct esp_adapter *adapter);
-static int process_rx_buf(struct sk_buff *skb, bool rx_pending);
+static int process_rx_buf(struct esp_spi_context *context,
+				struct sk_buff *skb, bool rx_pending);
+static void esp_spi_purge_queues(struct esp_spi_context *context);
 
-static volatile u8 data_path;
-volatile u8 host_sleep;
-static struct esp_spi_context spi_context;
-static atomic_t tx_pending;
-/* Incremented on every HANDSHAKE rising edge. A post-transfer worker may
- * still observe the previous slot's HANDSHAKE high until the slave's
- * post-transaction callback runs. Requeue only after a new generation proves
- * that the next DMA slot has actually been armed. */
-static atomic_t spi_handshake_generation = ATOMIC_INIT(0);
-static DEFINE_MUTEX(spi_reset_lock);
-static bool spi_driver_registered;
-static atomic_t spi_soft_reboot_attempts = ATOMIC_INIT(0);
-/* Reboot attempts are scoped to the committed firmware incarnation. */
-static DEFINE_SPINLOCK(spi_reboot_budget_lock);
-static u32 spi_reboot_budget_epoch;
-/* Boot-frame rescue is an initial-probe exception only. Once a firmware
- * incarnation has committed, an explicit DT hardware reset must not be
- * cancelled by an old/replayed BOOT frame still visible on the wire. */
-static bool spi_boot_rescue_pending;
+/* One physical SPI device per independently allocated Hosted session. */
+static u8 spi_default_clk_mhz;
+static DEFINE_MUTEX(spi_binding_lock);
+static LIST_HEAD(spi_bindings);
+static int esp_spi_adjust_clock(struct esp_adapter *adapter, u8 mhz);
 
-static void esp_spi_reboot_budget_sync_locked(struct esp_adapter *adapter)
+static const struct esp_if_ops if_ops;
+
+static struct esp_spi_context *esp_spi_adapter_context(struct esp_adapter *adapter)
 {
-	u32 epoch = (u32)atomic_read(&adapter->fw_boot_commit_epoch);
+	struct esp_spi_context *context =
+		esp_transport_context(adapter, ESP_IF_TYPE_SPI, &if_ops);
 
-	if (spi_reboot_budget_epoch != epoch) {
-		spi_reboot_budget_epoch = epoch;
-		atomic_set(&spi_soft_reboot_attempts, 0);
+	return context && READ_ONCE(context->adapter) == adapter ? context : NULL;
+}
+
+
+/* spi_cs_change is a compatibility default. Never apply a module-global
+ * transfer-policy update to multiple independent SPI sessions. */
+static bool spi_cs_change;
+
+static int esp_spi_cs_change_param_set(const char *val,
+				     const struct kernel_param *kp)
+{
+	struct esp_spi_context *ctx, *only = NULL;
+	bool requested;
+	unsigned int count = 0;
+	int ret;
+
+	(void)kp;
+	ret = kstrtobool(val, &requested);
+	if (ret)
+		return ret;
+	mutex_lock(&spi_binding_lock);
+	list_for_each_entry(ctx, &spi_bindings, binding_node) {
+		only = ctx;
+		count++;
+	}
+	if (count > 1 && requested != READ_ONCE(spi_cs_change)) {
+		ret = -EBUSY;
+	} else {
+		WRITE_ONCE(spi_cs_change, requested);
+		if (count == 1)
+			WRITE_ONCE(only->cs_change, requested);
+		ret = 0;
+	}
+	mutex_unlock(&spi_binding_lock);
+	return ret;
+}
+
+static int esp_spi_cs_change_param_get(char *buf,
+				     const struct kernel_param *kp)
+{
+	(void)kp;
+	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(spi_cs_change));
+}
+
+static const struct kernel_param_ops esp_spi_cs_change_ops = {
+	.set = esp_spi_cs_change_param_set,
+	.get = esp_spi_cs_change_param_get,
+};
+
+module_param_cb(spi_cs_change, &esp_spi_cs_change_ops, NULL, 0644);
+MODULE_PARM_DESC(spi_cs_change,
+		 "Compatibility SPI cs_change default (runtime updates require <=1 SPI session)");
+
+static void esp_spi_unclaim_binding(struct esp_spi_context *ctx)
+{
+	if (!ctx || !ctx->binding_claimed)
+		return;
+	mutex_lock(&spi_binding_lock);
+	list_del_init(&ctx->binding_node);
+	ctx->binding_claimed = false;
+	mutex_unlock(&spi_binding_lock);
+}
+
+static int esp_spi_claim_binding(struct esp_spi_context *ctx)
+{
+	ctx->adapter = esp_alloc_binding_adapter(ESP_IF_TYPE_SPI, NULL, NULL);
+	if (!ctx->adapter)
+		return -ENOMEM;
+
+	/* The SPI core owns physical-device exclusion. Track only the
+	 * compatibility cs_change parameter's live SPI sessions.
+	 */
+	mutex_lock(&spi_binding_lock);
+	ctx->cs_change = READ_ONCE(spi_cs_change);
+	ctx->binding_claimed = true;
+	list_add_tail(&ctx->binding_node, &spi_bindings);
+	mutex_unlock(&spi_binding_lock);
+	return 0;
+}
+
+static void esp_spi_release_irqs(struct esp_spi_context *context, struct spi_device *spi)
+{
+	if (test_bit(ESP_SPI_GPIO_HS_IRQ_DONE, &context->spi_flags)) {
+		devm_free_irq(&spi->dev, context->handshake_irq, spi);
+		clear_bit(ESP_SPI_GPIO_HS_IRQ_DONE, &context->spi_flags);
+	}
+	if (test_bit(ESP_SPI_GPIO_DR_IRQ_DONE, &context->spi_flags)) {
+		devm_free_irq(&spi->dev, context->data_ready_irq, spi);
+		clear_bit(ESP_SPI_GPIO_DR_IRQ_DONE, &context->spi_flags);
 	}
 }
+
+static void esp_spi_release_context(struct esp_spi_context *ctx)
+{
+	struct esp_adapter *adapter;
+
+	if (!ctx)
+		return;
+	adapter = ctx->adapter;
+	if (ctx->spi_workqueue) {
+		esp_spi_purge_queues(ctx);
+		destroy_workqueue(ctx->spi_workqueue);
+		ctx->spi_workqueue = NULL;
+	}
+	esp_free_binding_adapter(adapter);
+	esp_spi_unclaim_binding(ctx);
+	kfree(ctx);
+}
+
+static u32 esp_spi_raw_tp_mode(struct esp_spi_context *context)
+{
+	struct esp_adapter *adapter = context ? READ_ONCE(context->adapter) : NULL;
+
+	return adapter ? READ_ONCE(adapter->raw_tp_mode) : 0;
+}
 /* Distinct reboot generations reject ACKs retained from prior attempts. */
-static atomic_t spi_reboot_cmd_seq = ATOMIC_INIT(0);
 
 static struct sk_buff *esp_spi_alloc_skb(u32 len)
 {
 	return esp_spi_alloc_aligned_skb(len, SPI_BUF_SIZE);
 }
 
-static void esp_spi_purge_queues(void)
+static void esp_spi_purge_queues(struct esp_spi_context *context)
 {
-	struct sk_buff *skb;
-	u8 q;
-	u8 cmd_code;
-	u16 cmd_seq;
-
-	for (q = 0; q < MAX_PRIORITY_QUEUES; q++) {
-		while ((skb = skb_dequeue(&spi_context.tx_q[q])) != NULL) {
-			if (spi_context.adapter && esp_spi_get_cmd_info(skb, &cmd_code, &cmd_seq))
-				esp_cmd_transport_failed(spi_context.adapter, cmd_code, cmd_seq, -EIO);
+	esp_purge_priority_queues(context->adapter, context->tx_q, context->rx_q,
+				  &context->tx_pending, NULL);
+	atomic_set(&context->tx_pending, 0);
 #if TEST_RAW_TP
-			{
-				struct esp_payload_header *header = (struct esp_payload_header *)skb->data;
-				if (header->if_type == ESP_TEST_IF)
-					esp_raw_tp_tx_failed(1);
-			}
-#endif
-			if (atomic_read(&tx_pending) > 0)
-				atomic_dec(&tx_pending);
-			dev_kfree_skb(skb);
-		}
-		skb_queue_purge(&spi_context.rx_q[q]);
-	}
-	atomic_set(&tx_pending, 0);
-#if TEST_RAW_TP
-	if (raw_tp_mode == ESP_TEST_RAW_TP_HOST_TO_ESP)
-		esp_raw_tp_queue_resume();
+	if (esp_spi_raw_tp_mode(context) & ESP_TEST_RAW_TP_HOST_TO_ESP)
+		esp_raw_tp_queue_resume(context->adapter);
 #endif
 }
 
@@ -136,98 +211,119 @@ static int esp_spi_gpio_asserted(struct gpio_desc *gpio, const char *name,
 }
 
 
-static void esp_spi_kick(void)
+static void esp_spi_kick(struct esp_spi_context *context)
 {
-	if (spi_accepting_work() && spi_context.spi_workqueue)
-		queue_work(spi_context.spi_workqueue, &spi_context.spi_work);
+	if (spi_accepting_work(context) && context->spi_workqueue)
+		queue_work(context->spi_workqueue, &context->spi_work);
 }
 
 static bool esp_spi_next_slot_ready(bool handshake,
 				    u32 handshake_generation_before,
 				    u32 handshake_generation_now)
 {
-	/* A high HANDSHAKE by itself can still belong to the slot that just
-	 * completed. Only a fresh rising-edge generation proves that firmware
-	 * has armed the next DMA slot. */
 	return handshake &&
 	       handshake_generation_now != handshake_generation_before;
 }
 
-static void esp_spi_requeue_if_pending(u32 handshake_generation_before)
+static void esp_spi_requeue_if_pending(struct esp_spi_context *context,
+				       u32 handshake_generation_before)
 {
 	bool handshake = false;
 	bool data_ready = false;
 	bool has_tx = false;
 
-	if (!spi_accepting_work() || !spi_context.spi_workqueue)
+	if (!spi_accepting_work(context) || !context->spi_workqueue)
 		return;
 
-	if (esp_spi_gpio_asserted(spi_context.handshake_gpio,
+	if (esp_spi_gpio_asserted(context->handshake_gpio,
 				 "handshake", &handshake) ||
-	    esp_spi_gpio_asserted(spi_context.data_ready_gpio,
+	    esp_spi_gpio_asserted(context->data_ready_gpio,
 				 "data-ready", &data_ready)) {
-		esp_spi_pause_for_transport_recovery(spi_context.adapter);
+		esp_spi_pause_for_transport_recovery(context->adapter);
 		return;
 	}
 
-	/*
-	 * Do not spin while the slave is not ready; the next handshake edge will
-	 * schedule us. When READY remains asserted, however, queue_work() calls
-	 * from multiple producers may have coalesced while this worker was
-	 * pending/running, so explicitly drain the remaining level-triggered
-	 * work one transfer at a time.
-	 */
-	/* spi_sync_transfer() may return before the slave-side post-transaction
-	 * callback has lowered HANDSHAKE for the slot we just consumed. Never use
-	 * that stale high level to start another transfer: doing so can clock the
-	 * slave before its next DMA descriptor is armed and return an all-zero
-	 * MISO frame while DATA_READY is asserted.
-	 *
-	 * A new HANDSHAKE rising-edge generation proves that firmware completed
-	 * the low->high slot handoff. If that IRQ has not arrived yet, simply
-	 * return; the IRQ handler will queue the worker once the next slot is
-	 * actually ready. */
-	if (!esp_spi_next_slot_ready(
-			handshake, handshake_generation_before,
-			(u32)atomic_read(&spi_handshake_generation)))
+	/* A stale high HANDSHAKE may still belong to the consumed DMA slot. */
+	if (!esp_spi_next_slot_ready(handshake, handshake_generation_before,
+			(u32)atomic_read(&context->handshake_generation)))
 		return;
 
-	if (atomic_read(&spi_context.adapter->state) >= ESP_CONTEXT_READY)
-		has_tx = !skb_queue_empty(&spi_context.tx_q[PRIO_Q_HIGH]) ||
-			 !skb_queue_empty(&spi_context.tx_q[PRIO_Q_MID]) ||
-			 !skb_queue_empty(&spi_context.tx_q[PRIO_Q_LOW]);
+	if (atomic_read(&context->adapter->state) >= ESP_CONTEXT_READY)
+		has_tx = !skb_queue_empty(&context->tx_q[PRIO_Q_HIGH]) ||
+			 !skb_queue_empty(&context->tx_q[PRIO_Q_MID]) ||
+			 !skb_queue_empty(&context->tx_q[PRIO_Q_LOW]);
 
 	if (data_ready || has_tx)
-		queue_work(spi_context.spi_workqueue, &spi_context.spi_work);
+		queue_work(context->spi_workqueue, &context->spi_work);
+}
+
+/*
+ * Recovery work belongs to the exact physical SPI context. BOOT
+ * reconstruction runs with CLEANUP_IN_PROGRESS set and still sends commands
+ * over this bus (see spi_accepting_work()), so a lost transfer there must
+ * still fail its waiter and request recovery.
+ */
+static bool esp_spi_binding_active(struct esp_spi_context *context)
+{
+	struct esp_adapter *adapter = context ? context->adapter : NULL;
+
+	return esp_transport_recovery_bound(adapter, context, ESP_IF_TYPE_SPI, &if_ops) &&
+		(!test_bit(ESP_CLEANUP_IN_PROGRESS, &adapter->state_flags) ||
+		 esp_boot_reconstructing(adapter));
 }
 
 static void esp_spi_pause_for_transport_recovery(struct esp_adapter *adapter)
 {
+	struct esp_spi_context *context;
+
+	/* Validate the backend before interpreting its context. */
+	context = esp_spi_adapter_context(adapter);
+	if (!esp_spi_binding_active(context))
+		return;
+
 	/*
 	 * Stop IRQ/work re-entry immediately. Existing TX queues remain intact
 	 * and are resumed if recover_transport() proves the same firmware session
 	 * is still usable.
 	 */
-	data_path = CLOSE_DATAPATH;
+	WRITE_ONCE(context->data_path, CLOSE_DATAPATH);
 	esp_schedule_transport_recovery(adapter);
 }
 
 static int esp_spi_quiesce_for_fw_reset(struct esp_adapter *adapter)
 {
-	if (!adapter || adapter != spi_context.adapter)
-		return -EINVAL;
+	struct esp_spi_context *context =
+		esp_spi_adapter_context(adapter);
+	bool terminal_quarantine;
+
+	terminal_quarantine = adapter &&
+		test_bit(ESP_FW_RECOVERY_EXHAUSTED, &adapter->state_flags);
+	/* Firmware reconstruction may set CLEANUP_IN_PROGRESS. A duplicate
+	 * physical binding is different: common code publishes REMOVING first
+	 * to drain controls, then deliberately calls this hook one final time
+	 * with RECOVERY_EXHAUSTED set to stop the losing host transport. */
+	if (!context ||
+	    test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags) ||
+	    (test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags) &&
+	     !terminal_quarantine))
+		return -ENODEV;
 	/*
-	 * A boot event already queued before a requested physical reset belongs
-	 * to the old incarnation. Reject it until ordered reset_work completes;
-	 * the recovery path will consume the new boot event afterwards.
+	 * A normal reconstruction must not race ordered reset_work. Terminal
+	 * duplicate quarantine instead joins that work before closing datapath,
+	 * so it cannot reopen SPI after the quarantine boundary.
 	 */
-	if (test_bit(ESP_SPI_RESETTING, &spi_context.spi_flags))
-		return -EAGAIN;
-	data_path = CLOSE_DATAPATH;
+	if (READ_ONCE(context->reset_attempt_id)) {
+		if (!terminal_quarantine)
+			return -EAGAIN;
+		if (context->spi_workqueue)
+			cancel_work_sync(&context->reset_work);
+		WRITE_ONCE(context->reset_attempt_id, 0);
+	}
+	WRITE_ONCE(context->data_path, CLOSE_DATAPATH);
 	atomic_set(&adapter->state, ESP_CONTEXT_DISABLED);
-	if (spi_context.spi_workqueue)
-		cancel_work_sync(&spi_context.spi_work);
-	esp_spi_purge_queues();
+	if (context->spi_workqueue)
+		cancel_work_sync(&context->spi_work);
+	esp_spi_purge_queues(context);
 	if (adapter->if_rx_workqueue)
 		cancel_work_sync(&adapter->if_rx_work);
 	return 0;
@@ -235,202 +331,121 @@ static int esp_spi_quiesce_for_fw_reset(struct esp_adapter *adapter)
 
 static int esp_spi_reinit_after_fw_reset(struct esp_adapter *adapter)
 {
-	if (!adapter || adapter != spi_context.adapter)
-		return -EINVAL;
+	struct esp_spi_context *context =
+		esp_spi_adapter_context(adapter);
+
+	/* Firmware reconstruction may set CLEANUP_IN_PROGRESS, but no
+	 * callback may follow a physically detached or cross-bus binding. */
+	if (!context ||
+	    test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags) ||
+	    test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags))
+		return -ENODEV;
 	atomic_set(&adapter->state, ESP_CONTEXT_READY);
-	open_data_path();
+	open_data_path(context);
 	/* A parsed boot TLV is insufficient to refill the retry budget.
 	 * WLAN/HCI/RCP publication still has to succeed. */
 	return 0;
 }
 
-static void esp_spi_commit_fw_recovery(struct esp_adapter *adapter)
-{
-	unsigned long flags;
-
-	/* The common epoch was advanced before invoking this callback. A new
-	 * reset may have charged the next epoch already; never erase it. */
-	spin_lock_irqsave(&spi_reboot_budget_lock, flags);
-	esp_spi_reboot_budget_sync_locked(adapter);
-	/* Boot-first rescue is only for the uncommitted incarnation present
-	 * when the SPI device initially binds. */
-	spi_boot_rescue_pending = false;
-	spin_unlock_irqrestore(&spi_reboot_budget_lock, flags);
-}
-
-static bool esp_spi_claim_boot_rescue(void)
-{
-	unsigned long flags;
-	bool rescue;
-
-	spin_lock_irqsave(&spi_reboot_budget_lock, flags);
-	rescue = spi_boot_rescue_pending;
-	spi_boot_rescue_pending = false;
-	spin_unlock_irqrestore(&spi_reboot_budget_lock, flags);
-	return rescue;
-}
-
-static void esp_spi_arm_boot_rescue(void)
-{
-	unsigned long flags;
-
-	spin_lock_irqsave(&spi_reboot_budget_lock, flags);
-	spi_boot_rescue_pending = true;
-	spin_unlock_irqrestore(&spi_reboot_budget_lock, flags);
-}
-
-static void esp_spi_retire_boot_rescue(void)
-{
-	unsigned long flags;
-
-	spin_lock_irqsave(&spi_reboot_budget_lock, flags);
-	spi_boot_rescue_pending = false;
-	spin_unlock_irqrestore(&spi_reboot_budget_lock, flags);
-}
-
-static void esp_spi_reset_binding_budget(struct esp_adapter *adapter)
-{
-	unsigned long flags;
-
-	spin_lock_irqsave(&spi_reboot_budget_lock, flags);
-	spi_reboot_budget_epoch =
-		adapter ? (u32)atomic_read(&adapter->fw_boot_commit_epoch) : 0;
-	atomic_set(&spi_soft_reboot_attempts, 0);
-	spi_boot_rescue_pending = false;
-	spin_unlock_irqrestore(&spi_reboot_budget_lock, flags);
-}
-
 static int esp_spi_recover_transport(struct esp_adapter *adapter)
 {
-	int ret;
+	struct esp_spi_context *context;
 
-	if (!adapter || adapter != spi_context.adapter)
-		return -EINVAL;
+	context = esp_spi_adapter_context(adapter);
+	if (!context)
+		return -ENODEV;
 	if (test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags) ||
 	    test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags))
 		return -ESHUTDOWN;
-	if (test_bit(ESP_SPI_RESETTING, &spi_context.spi_flags))
+	/* A failed physical restart is retried by the common boot deadline,
+	 * not by an uncounted second reset from transport recovery.
+	 */
+	if (READ_ONCE(context->reset_attempt_id) ||
+	    test_bit(ESP_FW_RESTART_NEEDED, &adapter->state_flags))
 		return -EAGAIN;
-	if (test_bit(ESP_FW_RESTART_NEEDED, &adapter->state_flags)) {
-		ret = esp_spi_reset_target(adapter);
-		if (ret)
-			return ret;
-		return -EAGAIN;
-	}
 
 	atomic_set(&adapter->state, ESP_CONTEXT_RX_READY);
-	if (spi_context.spi_workqueue)
-		cancel_work_sync(&spi_context.spi_work);
+	if (context->spi_workqueue)
+		cancel_work_sync(&context->spi_work);
 
 	if (test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags)) {
-		esp_spi_purge_queues();
-		open_data_path();
-		esp_spi_kick();
+		esp_spi_purge_queues(context);
+		open_data_path(context);
+		esp_spi_kick(context);
 		esp_process_new_packet_intr(adapter);
 		return 0;
 	}
 
 	if (test_bit(ESP_INIT_DONE, &adapter->state_flags)) {
-		data_path = OPEN_DATAPATH;
+		WRITE_ONCE(context->data_path, OPEN_DATAPATH);
 		atomic_set(&adapter->state, ESP_CONTEXT_READY);
-		esp_spi_kick();
+		esp_spi_kick(context);
 		esp_process_new_packet_intr(adapter);
 		return 1;
 	}
 
-	open_data_path();
-	esp_spi_kick();
+	open_data_path(context);
+	esp_spi_kick(context);
 	esp_process_new_packet_intr(adapter);
 	return 0;
 }
 
 static void esp_spi_flush_if_traffic(struct esp_adapter *adapter, u8 if_type)
 {
-	struct sk_buff *skb, *tmp;
+	struct esp_spi_context *context;
 	struct sk_buff_head free_q;
 	u8 q;
-	unsigned long flags;
 	bool has_work;
 	bool data_ready = false;
 
-	__skb_queue_head_init(&free_q);
-	for (q = 0; q < MAX_PRIORITY_QUEUES; q++) {
-		spin_lock_irqsave(&spi_context.tx_q[q].lock, flags);
-		skb_queue_walk_safe(&spi_context.tx_q[q], skb, tmp) {
-			struct esp_payload_header *header;
-			if (skb->len < sizeof(*header))
-				continue;
-			header = (struct esp_payload_header *)skb->data;
-			if (header->if_type == if_type) {
-				__skb_unlink(skb, &spi_context.tx_q[q]);
-				if (atomic_read(&tx_pending) > 0)
-					atomic_dec(&tx_pending);
-				__skb_queue_tail(&free_q, skb);
-			}
-		}
-		spin_unlock_irqrestore(&spi_context.tx_q[q].lock, flags);
-	}
+	/* Flush is valid during physical removal. */
+	context = esp_spi_adapter_context(adapter);
+	if (!context)
+		return;
 
-	if (spi_context.spi_workqueue)
-		cancel_work_sync(&spi_context.spi_work);
+	skb_queue_head_init(&free_q);
+	for (q = 0; q < MAX_PRIORITY_QUEUES; q++)
+		esp_queue_extract_if(&context->tx_q[q], &free_q, if_type,
+				     &context->tx_pending, NULL);
 
-	for (q = 0; q < MAX_PRIORITY_QUEUES; q++) {
-		spin_lock_irqsave(&spi_context.rx_q[q].lock, flags);
-		skb_queue_walk_safe(&spi_context.rx_q[q], skb, tmp) {
-			struct esp_payload_header *header;
-			if (skb->len < sizeof(*header))
-				continue;
-			header = (struct esp_payload_header *)skb->data;
-			if (header->if_type == if_type) {
-				__skb_unlink(skb, &spi_context.rx_q[q]);
-				__skb_queue_tail(&free_q, skb);
-			}
-		}
-		spin_unlock_irqrestore(&spi_context.rx_q[q].lock, flags);
-	}
+	if (context->spi_workqueue)
+		cancel_work_sync(&context->spi_work);
 
-	while ((skb = __skb_dequeue(&free_q)) != NULL)
-		dev_kfree_skb(skb);
+	for (q = 0; q < MAX_PRIORITY_QUEUES; q++)
+		esp_queue_extract_if(&context->rx_q[q], &free_q, if_type,
+				     NULL, NULL);
 
-	if (spi_accepting_work()) {
-		if (esp_spi_gpio_asserted(spi_context.data_ready_gpio,
+	skb_queue_purge(&free_q);
+
+	if (spi_accepting_work(context)) {
+		if (esp_spi_gpio_asserted(context->data_ready_gpio,
 					 "data-ready", &data_ready)) {
 			esp_spi_pause_for_transport_recovery(adapter);
 			return;
 		}
 		has_work = data_ready ||
-			   !skb_queue_empty(&spi_context.tx_q[PRIO_Q_HIGH]) ||
-			   !skb_queue_empty(&spi_context.tx_q[PRIO_Q_MID]) ||
-			   !skb_queue_empty(&spi_context.tx_q[PRIO_Q_LOW]);
+			   !skb_queue_empty(&context->tx_q[PRIO_Q_HIGH]) ||
+			   !skb_queue_empty(&context->tx_q[PRIO_Q_MID]) ||
+			   !skb_queue_empty(&context->tx_q[PRIO_Q_LOW]);
 		if (has_work)
-			esp_spi_kick();
+			esp_spi_kick(context);
 	}
 }
 
-static void esp_spi_flush_bt_traffic(struct esp_adapter *adapter)
-{
-	esp_spi_flush_if_traffic(adapter, ESP_HCI_IF);
-}
-
-static void esp_spi_flush_rcp_traffic(struct esp_adapter *adapter)
-{
-	esp_spi_flush_if_traffic(adapter, ESP_RCP_IF);
-}
-
-static void esp_spi_restore_startup_clock(void)
+static void esp_spi_restore_startup_clock(struct esp_spi_context *context)
 {
 	u32 max_mhz;
 
 	/* The firmware always starts in its default SPI mode. The first
 	 * boot event must be received at the safe bootstrap speed rather
 	 * than at the last incarnation's negotiated throughput clock. */
-	spi_context.spi_clk_mhz = SPI_BOOTSTRAP_CLK_MHZ;
-	max_mhz = spi_context.spi_max_hz / NUMBER_1M;
-	if (max_mhz && spi_context.spi_clk_mhz > max_mhz)
-		spi_context.spi_clk_mhz = min_t(u32, max_mhz, 255U);
-	if (spi_context.esp_spi_dev)
-		spi_context.esp_spi_dev->max_speed_hz =
-			(u32)spi_context.spi_clk_mhz * NUMBER_1M;
+	context->spi_clk_mhz = SPI_BOOTSTRAP_CLK_MHZ;
+	max_mhz = context->spi_max_hz / NUMBER_1M;
+	if (max_mhz && context->spi_clk_mhz > max_mhz)
+		context->spi_clk_mhz = min_t(u32, max_mhz, 255U);
+	if (context->esp_spi_dev)
+		context->esp_spi_dev->max_speed_hz =
+			(u32)context->spi_clk_mhz * NUMBER_1M;
 }
 
 static int esp_spi_pulse_reset_gpio_locked(struct esp_spi_context *context,
@@ -439,7 +454,6 @@ static int esp_spi_pulse_reset_gpio_locked(struct esp_spi_context *context,
 {
 	if (!context || !context->reset_gpio)
 		return -ENODEV;
-
 	esp_info("Resetting ESP SPI target (%s) via reset-gpios\n", reason);
 	return esp_spi_pulse_reset_gpio(context->reset_gpio,
 					&context->reset_gpio_driven,
@@ -448,22 +462,22 @@ static int esp_spi_pulse_reset_gpio_locked(struct esp_spi_context *context,
 
 static int esp_spi_hw_reset(struct esp_adapter *adapter)
 {
+	struct esp_spi_context *context = esp_spi_adapter_context(adapter);
 	int ret = 0;
 
-	if (!adapter || adapter != spi_context.adapter)
+	if (!context)
 		return -EINVAL;
 	if (test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags) ||
 	    test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags))
 		return -ESHUTDOWN;
 
-	mutex_lock(&spi_reset_lock);
+	mutex_lock(&context->reset_lock);
 	if (test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags) ||
 	    test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags)) {
 		ret = -ESHUTDOWN;
 		goto out;
 	}
-	ret = esp_spi_pulse_reset_gpio_locked(&spi_context,
-					      SPI_RESET_SETTLE_MS,
+	ret = esp_spi_pulse_reset_gpio_locked(context, SPI_RESET_SETTLE_MS,
 					      "recovery");
 	if (ret)
 		goto out;
@@ -472,15 +486,15 @@ static int esp_spi_hw_reset(struct esp_adapter *adapter)
 	 * Do not try to receive the new boot event at a clock negotiated by the
 	 * previous incarnation.
 	 */
-	esp_spi_restore_startup_clock();
+	esp_spi_restore_startup_clock(context);
 out:
-	mutex_unlock(&spi_reset_lock);
+	mutex_unlock(&context->reset_lock);
 	return ret;
 }
 
 /* Bootstrap reboot does not depend on a Wi-Fi device, the normal
  * command queue, or a negotiated SPI clock. It runs exclusively inside the
- * ordered SPI workqueue while ESP_SPI_RESETTING gates all normal traffic.
+ * ordered SPI workqueue while reset_attempt_id gates all normal traffic.
  *
  * A firmware ACK is meaningful only after a complete SPI transaction:
  * firmware's post-transaction worker delays esp_restart() until the master
@@ -619,6 +633,7 @@ static int esp_spi_bootstrap_check_boot(struct esp_adapter *adapter,
 					struct sk_buff **pending_boot,
 					bool allow_firmware_reboot)
 {
+	struct esp_spi_context *context = esp_spi_adapter_context(adapter);
 	struct spi_transfer trans = {};
 	struct esp_payload_header *wire;
 	struct command_header *cmd;
@@ -632,15 +647,15 @@ static int esp_spi_bootstrap_check_boot(struct esp_adapter *adapter,
 	int ret = -ETIMEDOUT;
 	int n = 0;
 
-	if (!adapter || !spi_context.esp_spi_dev || !pending_boot)
+	if (!context || !context->esp_spi_dev || !pending_boot)
 		return -ENODEV;
 	*pending_boot = NULL;
 	if (allow_firmware_reboot) {
 		/* Never reuse the same ACK sequence on consecutive attempts.
 		 * An old already-clocked response must not authorize a new reboot. */
-		reboot_seq = (u16)atomic_inc_return(&spi_reboot_cmd_seq);
+		reboot_seq = (u16)atomic_inc_return(&context->reboot_cmd_seq);
 		if (!reboot_seq)
-			reboot_seq = (u16)atomic_inc_return(&spi_reboot_cmd_seq);
+			reboot_seq = (u16)atomic_inc_return(&context->reboot_cmd_seq);
 	}
 	tx = kzalloc(SPI_BUF_SIZE, GFP_KERNEL);
 	rx = kzalloc(SPI_BUF_SIZE, GFP_KERNEL);
@@ -650,17 +665,17 @@ static int esp_spi_bootstrap_check_boot(struct esp_adapter *adapter,
 	}
 	/* A slow bootstrap clock is required: there is no way to obtain
 	 * data over SPI without the Linux master supplying SCLK. */
-	spi_context.spi_clk_mhz = SPI_BOOTSTRAP_CLK_MHZ;
-	spi_context.esp_spi_dev->max_speed_hz =
+	context->spi_clk_mhz = SPI_BOOTSTRAP_CLK_MHZ;
+	context->esp_spi_dev->max_speed_hz =
 		SPI_BOOTSTRAP_CLK_MHZ * NUMBER_1M;
 	deadline = jiffies + msecs_to_jiffies(allow_firmware_reboot ?
 				 SPI_REBOOT_ACK_TIMEOUT_MS : 400);
 	while (time_before(jiffies, deadline)) {
-		ret = esp_spi_gpio_asserted(spi_context.handshake_gpio,
+		ret = esp_spi_gpio_asserted(context->handshake_gpio,
 					      "handshake", &ready);
 		if (ret)
 			goto out;
-		ret = esp_spi_gpio_asserted(spi_context.data_ready_gpio,
+		ret = esp_spi_gpio_asserted(context->data_ready_gpio,
 					      "data-ready", &data_ready);
 		if (ret)
 			goto out;
@@ -668,11 +683,9 @@ static int esp_spi_bootstrap_check_boot(struct esp_adapter *adapter,
 			msleep(10);
 			continue;
 		}
-		if (!allow_firmware_reboot && !data_ready) {
-			/* No boot event is queued on the slave; avoid clocking
-			 * dummy 0xFF transactions before physical GPIO reset. */
+
+		if (!allow_firmware_reboot && !data_ready)
 			break;
-		}
 
 		memset(tx, 0, SPI_BUF_SIZE);
 		memset(rx, 0, SPI_BUF_SIZE);
@@ -697,7 +710,7 @@ static int esp_spi_bootstrap_check_boot(struct esp_adapter *adapter,
 		trans.rx_buf = rx;
 		trans.len = SPI_BUF_SIZE;
 		trans.speed_hz = SPI_BOOTSTRAP_CLK_MHZ * NUMBER_1M;
-		ret = spi_sync_transfer(spi_context.esp_spi_dev, &trans, 1);
+		ret = spi_sync_transfer(context->esp_spi_dev, &trans, 1);
 		if (ret)
 			goto out;
 
@@ -749,14 +762,24 @@ static void esp_spi_reset_work(struct work_struct *work)
 		container_of(work, struct esp_spi_context, reset_work);
 	struct esp_adapter *adapter = context->adapter;
 	struct sk_buff *pending_boot = NULL;
+	u32 attempt_id = READ_ONCE(context->reset_attempt_id);
+	unsigned long flags;
 	int ret;
+
+	spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
+	if (!esp_reset_attempt_current_locked(adapter, attempt_id)) {
+		WRITE_ONCE(context->reset_attempt_id, 0);
+		spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
+		return;
+	}
+	spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
 
 	if (context->reset_gpio) {
 		/* Boot-first rescue applies only while the initial probe has never
 		 * committed an incarnation. Once Linux explicitly decides a running
 		 * incarnation must die, a queued/replayed BOOT frame cannot cancel
 		 * the requested physical reset. */
-		if (esp_spi_claim_boot_rescue())
+		if (test_and_clear_bit(ESP_SPI_BOOT_RESCUE, &context->spi_flags))
 			ret = esp_spi_bootstrap_check_boot(adapter, &pending_boot, false);
 		else
 			ret = -ENODATA;
@@ -765,26 +788,25 @@ static void esp_spi_reset_work(struct work_struct *work)
 	} else {
 		ret = esp_spi_bootstrap_check_boot(adapter, &pending_boot, true);
 	}
-	/* Do not reset the attempt budget on a command ACK: the firmware
-	 * could acknowledge repeatedly yet never deliver a fresh boot event.
-	 * The accepted boot event (reinit callback) releases the budget. */
-	if (ret < 0) {
-		if (ret != -ESHUTDOWN && adapter) {
-			set_bit(ESP_FW_RESTART_NEEDED, &adapter->state_flags);
-			esp_err("SPI target reset failed: %d\n", ret);
-		}
-	} else if (adapter) {
-		clear_bit(ESP_FW_RESTART_NEEDED, &adapter->state_flags);
+	/* Retire the transport gate before delivering a rescued BOOT. */
+	if (ret < 0 && ret != -ESHUTDOWN)
+		esp_err("SPI target reset failed: %d\n", ret);
+	spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
+	if (!esp_reset_attempt_current_locked(adapter, attempt_id)) {
+		WRITE_ONCE(context->reset_attempt_id, 0);
+		spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
+		dev_kfree_skb_any(pending_boot);
+		return;
 	}
-
-	clear_bit(ESP_SPI_RESETTING, &context->spi_flags);
+	WRITE_ONCE(context->reset_attempt_id, 0);
+	spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
 	if (ret == 1 && pending_boot) {
 		/* Boot-event-first has already checked complete wire bounds,
 		 * checksum and required boot TLVs. Enqueue can still fail. */
-		data_path = OPEN_DATAPATH;
-		if (process_rx_buf(pending_boot, true)) {
+		WRITE_ONCE(context->data_path, OPEN_DATAPATH);
+		if (process_rx_buf(context, pending_boot, true)) {
 			dev_kfree_skb(pending_boot);
-			set_bit(ESP_FW_RESTART_NEEDED, &adapter->state_flags);
+			ret = -EIO;
 			esp_err("SPI pending boot enqueue failed; preserving reset intent\n");
 		}
 	} else if (ret == 0 && !context->reset_gpio) {
@@ -794,7 +816,7 @@ static void esp_spi_reset_work(struct work_struct *work)
 		 * cannot cross the reincarnation boundary. recover_transport() reopens
 		 * SPI when it is time to wait for the fresh BOOT TLV. */
 		esp_info("SPI CMD_HOST_REBOOT wire ACK accepted; holding datapath closed for new boot TLV\n");
-		data_path = CLOSE_DATAPATH;
+		WRITE_ONCE(context->data_path, CLOSE_DATAPATH);
 	}
 
 	/*
@@ -802,135 +824,117 @@ static void esp_spi_reset_work(struct work_struct *work)
 	 * recovery quiet window only after EN has been released, so recovery can
 	 * never reopen the data path while the physical reset is still active.
 	 */
-	if (adapter &&
-	    !test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags) &&
-	    !test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags))
-		mod_delayed_work(system_wq, &adapter->fw_recovery_work,
-				 msecs_to_jiffies(ESP_FW_RECOVERY_QUIET_MS));
+	esp_complete_reset_attempt(adapter, attempt_id, ret);
 }
 
-static int esp_spi_reset_target(struct esp_adapter *adapter)
+static int esp_spi_reset_target(struct esp_adapter *adapter, u32 attempt_id)
 {
+	struct esp_spi_context *context;
 	unsigned long flags;
-	u32 attempt_epoch;
-	bool software_reset;
+	int ret = 0;
 
-	if (!adapter || adapter != spi_context.adapter)
-		return -EINVAL;
+	context = esp_spi_adapter_context(adapter);
+	if (!context)
+		return -ENODEV;
 	if (test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags) ||
 	    test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags))
 		return -ESHUTDOWN;
-	if (!spi_context.spi_workqueue)
+	if (!context->spi_workqueue)
 		return -ENODEV;
 
-	/* A delayed commit callback must not erase a new incarnation's reboot,
-	 * or let an inherited count reject its first attempt. Serialize both
-	 * the generation check and the in-flight reset gate. */
-	spin_lock_irqsave(&spi_reboot_budget_lock, flags);
-	esp_spi_reboot_budget_sync_locked(adapter);
-	if (test_bit(ESP_SPI_RESETTING, &spi_context.spi_flags)) {
-		spin_unlock_irqrestore(&spi_reboot_budget_lock, flags);
-		return 0;
+	spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
+	if (!esp_reset_attempt_current_locked(adapter, attempt_id)) {
+		ret = -EAGAIN;
+		goto out;
 	}
-	software_reset = !spi_context.reset_gpio;
-	if (software_reset &&
-	    atomic_read(&spi_soft_reboot_attempts) >= ESP_FW_BOOT_MAX_ATTEMPTS) {
-		spin_unlock_irqrestore(&spi_reboot_budget_lock, flags);
-		return -EHOSTUNREACH;
+	if (READ_ONCE(context->reset_attempt_id)) {
+		ret = -EAGAIN;
+		goto out;
 	}
-	set_bit(ESP_SPI_RESETTING, &spi_context.spi_flags);
-	attempt_epoch = spi_reboot_budget_epoch;
-	if (software_reset)
-		atomic_inc(&spi_soft_reboot_attempts);
-	spin_unlock_irqrestore(&spi_reboot_budget_lock, flags);
+	WRITE_ONCE(context->reset_attempt_id, attempt_id);
 
-	data_path = CLOSE_DATAPATH;
+	WRITE_ONCE(context->data_path, CLOSE_DATAPATH);
 	if (atomic_read(&adapter->state) > ESP_CONTEXT_RX_READY)
 		atomic_set(&adapter->state, ESP_CONTEXT_RX_READY);
 
-	if (!queue_work(spi_context.spi_workqueue, &spi_context.reset_work)) {
-		spin_lock_irqsave(&spi_reboot_budget_lock, flags);
-		clear_bit(ESP_SPI_RESETTING, &spi_context.spi_flags);
-		/* No new reset was queued. Roll back only the current epoch. */
-		if (software_reset && spi_reboot_budget_epoch == attempt_epoch &&
-		    atomic_read(&spi_soft_reboot_attempts) > 0)
-			atomic_dec(&spi_soft_reboot_attempts);
-		spin_unlock_irqrestore(&spi_reboot_budget_lock, flags);
-		return -EBUSY;
+	if (!queue_work(context->spi_workqueue, &context->reset_work)) {
+		WRITE_ONCE(context->reset_attempt_id, 0);
+		ret = -EBUSY;
 	}
-	return 0;
+out:
+	spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
+	return ret;
 }
 
-static struct esp_if_ops if_ops = {
+static const struct esp_if_ops if_ops = {
+	.name = "spi",
+	.chipset_mask = ESP_SPI_HD_CHIPSET_MASK | BIT_ULL(ESP_FIRMWARE_CHIP_ESP32),
+	.wlan_cap = ESP_WLAN_SPI_SUPPORT,
+	.tx_aggregate_max = ESP_TX_AGGR_SIZE_MAX,
+	.tx_aggregate_align = 1,
+	.adjust_clock = esp_spi_adjust_clock,
 	.read		= read_packet,
 	.write		= write_packet,
 	.alloc_skb	= esp_spi_alloc_skb,
 	.quiesce_for_fw_reset = esp_spi_quiesce_for_fw_reset,
 	.reinit_after_fw_reset = esp_spi_reinit_after_fw_reset,
-	.commit_fw_recovery = esp_spi_commit_fw_recovery,
 	.reset_target = esp_spi_reset_target,
 	.recover_transport = esp_spi_recover_transport,
-	.flush_bt_traffic = esp_spi_flush_bt_traffic,
-	.flush_rcp_traffic = esp_spi_flush_rcp_traffic,
+	.flush_if_traffic = esp_spi_flush_if_traffic,
 };
 
-static void open_data_path(void)
+static void open_data_path(struct esp_spi_context *context)
 {
-	atomic_set(&tx_pending, 0);
+	atomic_set(&context->tx_pending, 0);
 	msleep(200);
-	data_path = OPEN_DATAPATH;
-	esp_spi_kick();
+	WRITE_ONCE(context->data_path, OPEN_DATAPATH);
+	esp_spi_kick(context);
 }
 
-static bool spi_accepting_work(void)
+static bool spi_accepting_work(struct esp_spi_context *context)
 {
-	struct esp_adapter *adapter = spi_context.adapter;
+	struct esp_adapter *adapter = context ? READ_ONCE(context->adapter) : NULL;
 
-	return data_path && adapter &&
-		!test_bit(ESP_SPI_RESETTING, &spi_context.spi_flags) &&
+	return adapter && READ_ONCE(context->data_path) &&
+		!READ_ONCE(context->reset_attempt_id) &&
 		!test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags) &&
 		(!test_bit(ESP_CLEANUP_IN_PROGRESS, &adapter->state_flags) ||
-		 test_bit(ESP_ALLOW_RECONSTRUCT, &adapter->state_flags));
+		 esp_boot_reconstructing(adapter));
 }
 
 static irqreturn_t spi_data_ready_interrupt_handler(int irq, void *dev)
 {
-	if (spi_accepting_work() && spi_context.spi_workqueue)
-		queue_work(spi_context.spi_workqueue, &spi_context.spi_work);
+	struct esp_spi_context *context = spi_get_drvdata((struct spi_device *)dev);
+
+	if (context && spi_accepting_work(context) && context->spi_workqueue)
+		queue_work(context->spi_workqueue, &context->spi_work);
 	return IRQ_HANDLED;
 }
 
 static irqreturn_t spi_interrupt_handler(int irq, void *dev)
 {
-	atomic_inc(&spi_handshake_generation);
-	if (spi_accepting_work() && spi_context.spi_workqueue)
-		queue_work(spi_context.spi_workqueue, &spi_context.spi_work);
+	struct esp_spi_context *context = spi_get_drvdata((struct spi_device *)dev);
+
+	if (context)
+		atomic_inc(&context->handshake_generation);
+
+	if (context && spi_accepting_work(context) && context->spi_workqueue)
+		queue_work(context->spi_workqueue, &context->spi_work);
 	return IRQ_HANDLED;
 }
 
 static struct sk_buff *read_packet(struct esp_adapter *adapter)
 {
 	struct esp_spi_context *context;
-	struct sk_buff *skb = NULL;
 
-	if (!data_path)
-		return NULL;
-	if (!adapter || !adapter->if_context) {
-		esp_err("Invalid args\n");
-		return NULL;
-	}
-	context = adapter->if_context;
-	if (context->esp_spi_dev) {
-		skb = skb_dequeue(&(context->rx_q[PRIO_Q_HIGH]));
-		if (!skb)
-			skb = skb_dequeue(&(context->rx_q[PRIO_Q_MID]));
-		if (!skb)
-			skb = skb_dequeue(&(context->rx_q[PRIO_Q_LOW]));
-	} else {
-		esp_err("Invalid args\n");
+	context = esp_spi_adapter_context(adapter);
+	if (!context) {
+		esp_err("Invalid SPI RX binding\n");
 		return NULL;
 	}
-	return skb;
+	if (!READ_ONCE(context->data_path))
+		return NULL;
+	return context->esp_spi_dev ? esp_priority_dequeue(context->rx_q) : NULL;
 }
 
 static int write_packet(struct esp_adapter *adapter, struct sk_buff *skb)
@@ -938,37 +942,35 @@ static int write_packet(struct esp_adapter *adapter, struct sk_buff *skb)
 	u32 max_pkt_size = SPI_BUF_SIZE - sizeof(struct esp_payload_header);
 	struct esp_payload_header *payload_header;
 	struct esp_skb_cb *cb = NULL;
+	struct esp_spi_context *context;
 	struct sk_buff_head *tx_q;
 	uint8_t prio;
 	bool raw_tp = false;
+	int ret;
 
-	if (!adapter || !adapter->if_context || !skb || !skb->data || !skb->len) {
-		esp_err("Invalid args\n");
+	if (!adapter || READ_ONCE(adapter->if_type) != ESP_IF_TYPE_SPI ||
+	    READ_ONCE(adapter->if_ops) != &if_ops) {
+		if (skb)
+			dev_kfree_skb_any(skb);
+		return -ENODEV;
+	}
+	context = esp_spi_adapter_context(adapter);
+	if (!context ||
+	    !skb || !skb->data || !skb->len) {
+		esp_err("Invalid SPI TX binding or skb\n");
 		if (skb)
 			dev_kfree_skb(skb);
 		return -EINVAL;
 	}
-
-	if (skb->len < sizeof(*payload_header)) {
-		dev_kfree_skb(skb);
-		return -EINVAL;
-	}
-	if (skb_is_nonlinear(skb) && skb_linearize(skb)) {
-		dev_kfree_skb(skb);
-		return -ENOMEM;
+	ret = esp_tx_prepare(skb, max_pkt_size);
+	if (ret) {
+		dev_kfree_skb_any(skb);
+		return ret == -EMSGSIZE ? -EPERM : ret;
 	}
 	payload_header = (struct esp_payload_header *)skb->data;
-	if (skb->len > max_pkt_size) {
-		esp_err("Drop pkt of len[%u] > max spi transport len[%u]\n", skb->len, max_pkt_size);
-		dev_kfree_skb(skb);
-		return -EPERM;
-	}
 
-	if (!data_path || atomic_read(&adapter->state) < ESP_CONTEXT_READY ||
-	    test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags) ||
-	    (test_bit(ESP_CLEANUP_IN_PROGRESS, &adapter->state_flags) &&
-	     !test_bit(ESP_ALLOW_DEINIT, &adapter->state_flags) &&
-	     !test_bit(ESP_ALLOW_RECONSTRUCT, &adapter->state_flags))) {
+	if (!READ_ONCE(context->data_path) || atomic_read(&adapter->state) < ESP_CONTEXT_READY ||
+	    !esp_tx_session_allowed(adapter)) {
 		esp_info("%u datapath closed\n", __LINE__);
 		dev_kfree_skb(skb);
 		return -EPERM;
@@ -976,118 +978,68 @@ static int write_packet(struct esp_adapter *adapter, struct sk_buff *skb)
 
 #if TEST_RAW_TP
 	raw_tp = payload_header->if_type == ESP_TEST_IF;
-	if (raw_tp && atomic_read(&tx_pending) >= TX_MAX_PENDING_COUNT) {
-		esp_raw_tp_queue_pause();
-		if (atomic_read(&tx_pending) < TX_RESUME_THRESHOLD)
-			esp_raw_tp_queue_resume();
+	if (raw_tp && atomic_read(&context->tx_pending) >= TX_MAX_PENDING_COUNT) {
+		esp_raw_tp_queue_pause(context->adapter);
+		if (atomic_read(&context->tx_pending) < TX_RESUME_THRESHOLD)
+			esp_raw_tp_queue_resume(context->adapter);
 		dev_kfree_skb(skb);
-		if (spi_accepting_work() && spi_context.spi_workqueue)
-			queue_work(spi_context.spi_workqueue, &spi_context.spi_work);
+		if (spi_accepting_work(context) && context->spi_workqueue)
+			queue_work(context->spi_workqueue, &context->spi_work);
 		return -EBUSY;
 	}
 #endif
 
 	cb = (struct esp_skb_cb *)skb->cb;
 	if ((payload_header->if_type == ESP_STA_IF || payload_header->if_type == ESP_AP_IF) &&
-	    cb->priv && atomic_read(&tx_pending) >= TX_MAX_PENDING_COUNT) {
+	    cb->priv && atomic_read(&context->tx_pending) >= TX_MAX_PENDING_COUNT) {
 		esp_tx_pause(cb->priv);
 		dev_kfree_skb(skb);
 		esp_verbose("TX Pause busy");
-		if (spi_accepting_work() && spi_context.spi_workqueue)
-			queue_work(spi_context.spi_workqueue, &spi_context.spi_work);
+		if (spi_accepting_work(context) && context->spi_workqueue)
+			queue_work(context->spi_workqueue, &context->spi_work);
 		return -EBUSY;
 	}
 
-	if (payload_header->if_type == ESP_INTERNAL_IF)
-		prio = PRIO_Q_HIGH;
-	else if (payload_header->if_type == ESP_HCI_IF ||
-		 payload_header->if_type == ESP_RCP_IF)
-		prio = PRIO_Q_MID;
-	else
-		prio = PRIO_Q_LOW;
-	tx_q = &spi_context.tx_q[prio];
+	prio = esp_tx_priority(payload_header->if_type);
+	tx_q = &context->tx_q[prio];
 
 	spin_lock_bh(&tx_q->lock);
-	if (!data_path || atomic_read(&adapter->state) < ESP_CONTEXT_READY ||
-	    test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags) ||
-	    (test_bit(ESP_CLEANUP_IN_PROGRESS, &adapter->state_flags) &&
-	     !test_bit(ESP_ALLOW_DEINIT, &adapter->state_flags) &&
-	     !test_bit(ESP_ALLOW_RECONSTRUCT, &adapter->state_flags))) {
+	if (!READ_ONCE(context->data_path) || atomic_read(&adapter->state) < ESP_CONTEXT_READY ||
+	    !esp_tx_session_allowed(adapter)) {
 		spin_unlock_bh(&tx_q->lock);
 		dev_kfree_skb(skb);
 		return -ESHUTDOWN;
 	}
-	atomic_inc(&tx_pending);
+	atomic_inc(&context->tx_pending);
 	__skb_queue_tail(tx_q, skb);
 	spin_unlock_bh(&tx_q->lock);
 
 #if TEST_RAW_TP
-	if (raw_tp && atomic_read(&tx_pending) >= TX_MAX_PENDING_COUNT) {
-		esp_raw_tp_queue_pause();
-		if (atomic_read(&tx_pending) < TX_RESUME_THRESHOLD)
-			esp_raw_tp_queue_resume();
+	if (raw_tp && atomic_read(&context->tx_pending) >= TX_MAX_PENDING_COUNT) {
+		esp_raw_tp_queue_pause(context->adapter);
+		if (atomic_read(&context->tx_pending) < TX_RESUME_THRESHOLD)
+			esp_raw_tp_queue_resume(context->adapter);
 	}
 #endif
 
-	if (spi_accepting_work() && spi_context.spi_workqueue)
-		queue_work(spi_context.spi_workqueue, &spi_context.spi_work);
+	if (spi_accepting_work(context) && context->spi_workqueue)
+		queue_work(context->spi_workqueue, &context->spi_work);
 	return 0;
 }
 
-int esp_validate_chipset(struct esp_adapter *adapter, u8 chipset)
-{
-	int ret = -ENODEV;
-
-	switch(chipset) {
-	case ESP_FIRMWARE_CHIP_ESP32:
-	case ESP_FIRMWARE_CHIP_ESP32S2:
-	case ESP_FIRMWARE_CHIP_ESP32S3:
-	case ESP_FIRMWARE_CHIP_ESP32C2:
-	case ESP_FIRMWARE_CHIP_ESP32C3:
-	case ESP_FIRMWARE_CHIP_ESP32C6:
-	case ESP_FIRMWARE_CHIP_ESP32C61:
-	case ESP_FIRMWARE_CHIP_ESP32C5:
-	case ESP_FIRMWARE_CHIP_ESP32S31:
-		adapter->chipset = chipset;
-		ret = 0;
-		esp_info("Chipset=%s ID=%02x detected over SPI\n", esp_chipname_from_id(chipset), chipset);
-		break;
-	default:
-		esp_err("Unrecognized chipset ID=%02x\n", chipset);
-		adapter->chipset = ESP_FIRMWARE_CHIP_UNRECOGNIZED;
-		break;
-	}
-	return ret;
-}
-
-int esp_deinit_module(struct esp_adapter *adapter)
-{
-	uint8_t prio_q_idx, iface_idx;
-
-	for (prio_q_idx = 0; prio_q_idx < MAX_PRIORITY_QUEUES; prio_q_idx++)
-		skb_queue_purge(&spi_context.tx_q[prio_q_idx]);
-	atomic_set(&tx_pending, 0);
-
-	for (iface_idx = 0; iface_idx < ESP_MAX_INTERFACE; iface_idx++) {
-		struct esp_wifi_device *priv = adapter->priv[iface_idx];
-		esp_mark_scan_done_and_disconnect(priv, true);
-	}
-
-	esp_remove_card(adapter, false);
-	for (prio_q_idx = 0; prio_q_idx < MAX_PRIORITY_QUEUES; prio_q_idx++)
-		skb_queue_head_init(&spi_context.tx_q[prio_q_idx]);
-	return 0;
-}
-
-
-
-static void spi_notify_tx_lost(bool is_cmd, bool is_stateful_pkt,
+static void spi_notify_tx_lost(struct esp_spi_context *context,
+		bool is_cmd, bool is_stateful_pkt,
 		u8 cmd_code, u16 cmd_seq, int err, bool recover)
 {
-	struct esp_adapter *adapter = spi_context.adapter;
+	struct esp_adapter *adapter = context ? context->adapter : NULL;
 
-	if (!adapter)
+	if (!esp_spi_binding_active(context)) {
+		/* Unload still sends DEINIT; fail its waiter without recovery. */
+		if (is_cmd && context && adapter &&
+		    esp_transport_context(adapter, ESP_IF_TYPE_SPI, &if_ops) == context)
+			esp_cmd_transport_failed(adapter, cmd_code, cmd_seq, err);
 		return;
+	}
 
 	if (recover || is_stateful_pkt) {
 		/* A failed full-duplex transaction cannot prove whether a control
@@ -1106,17 +1058,18 @@ static void spi_notify_tx_lost(bool is_cmd, bool is_stateful_pkt,
 		esp_cmd_transport_failed(adapter, cmd_code, cmd_seq, err);
 }
 
-static void esp_spi_fail_rcp_rx(const char *reason)
+static void esp_spi_fail_rcp_rx(struct esp_spi_context *context,
+		const char *reason)
 {
-	struct esp_adapter *adapter = spi_context.adapter;
+	struct esp_adapter *adapter = context ? context->adapter : NULL;
 
-	if (!adapter || !esp_rcp_fail_closed_required(adapter))
+	if (!esp_spi_binding_active(context) ||
+	    !esp_rcp_fail_closed_required(adapter))
 		return;
 
 	esp_err("RCP SPI RX stream may be truncated: %s; resetting session\n",
 		reason);
-	esp_schedule_fw_reset_recovery(adapter);
-	esp_request_firmware_restart(adapter);
+	esp_restart_firmware(adapter);
 }
 
 static bool spi_is_dummy_rx(const struct esp_payload_header *header)
@@ -1165,20 +1118,27 @@ static bool spi_is_unadvertised_idle_rx(const struct sk_buff *skb,
 	return true;
 }
 
-static int process_rx_buf(struct sk_buff *skb, bool rx_pending)
+static int process_rx_buf(struct esp_spi_context *context,
+				struct sk_buff *skb, bool rx_pending)
 {
 	struct esp_payload_header *header;
 	u16 len = 0;
 	u16 offset = 0;
 
-	if (!skb || !skb->data || skb->len < sizeof(*header))
+	if (!skb || !skb->data)
 		return -EINVAL;
+	/* A short transport result is not a dummy transaction. Its header
+	 * cannot be inspected or passed to the common RX dispatcher. */
+	if (unlikely(skb->len < sizeof(*header))) {
+		esp_spi_fail_rcp_rx(context, "truncated SPI RX header");
+		return -EINVAL;
+	}
 	header = (struct esp_payload_header *)skb->data;
 	if (spi_is_dummy_rx(header) ||
 	    spi_is_unadvertised_idle_rx(skb, rx_pending))
 		return -ENODATA;
 	if (header->if_type >= ESP_MAX_IF) {
-		esp_spi_fail_rcp_rx("invalid interface type");
+		esp_spi_fail_rcp_rx(context, "invalid interface type");
 		return -EINVAL;
 	}
 
@@ -1190,13 +1150,13 @@ static int process_rx_buf(struct sk_buff *skb, bool rx_pending)
 			header->if_type, header->if_num, header->packet_type,
 			header->flags, offset,
 			esp_wire_le16_to_cpu(header->checksum), rx_pending);
-		esp_spi_fail_rcp_rx("zero payload");
+		esp_spi_fail_rcp_rx(context, "zero payload");
 		return -EINVAL;
 	}
 	if (len > SPI_BUF_SIZE ||
 	    !esp_host_wire_span_valid(len, offset, skb->len, NULL)) {
 		esp_err("Drop invalid pkt: len=%d offset=%d skb_len=%u\n", len, offset, skb->len);
-		esp_spi_fail_rcp_rx("invalid length/offset");
+		esp_spi_fail_rcp_rx(context, "invalid length/offset");
 		return -EINVAL;
 	}
 	if (header->if_type == ESP_INTERNAL_IF) {
@@ -1208,58 +1168,46 @@ static int process_rx_buf(struct sk_buff *skb, bool rx_pending)
 		if (header->if_num != 0 || header->flags != 0 ||
 		    header->reserved1 != 0 || header->reserved2 != 0 ||
 		    header->reserved3 != 0) {
-			esp_err("Drop non-canonical internal SPI RX: if_num=%u type=%u flags=0x%02x\n",
-				header->if_num, header->packet_type,
-				header->flags);
-			esp_spi_fail_rcp_rx("non-canonical internal header");
+			esp_spi_fail_rcp_rx(context, "non-canonical internal header");
 			return -EINVAL;
 		}
 		if (is_boot_evt ||
 		    header->packet_type == PACKET_TYPE_EVENT ||
 		    header->packet_type == PACKET_TYPE_DATA) {
-			if (!esp_spi_bootstrap_frame_valid(spi_context.adapter,
-							   skb->data, true,
-							   &frame_len)) {
-				esp_err("Drop invalid SPI boot RX frame: type=%u len=%u off=%u\n",
-					header->packet_type, len, offset);
-				esp_spi_fail_rcp_rx("invalid boot frame");
+			if (!esp_spi_bootstrap_frame_valid(context->adapter,
+						   skb->data, true, &frame_len)) {
+				esp_spi_fail_rcp_rx(context, "invalid boot frame");
 				return -EINVAL;
 			}
-			/* The initial boot-first exception ends as soon as a
-			 * validated BOOT frame is consumed from the wire. If
-			 * reconstruction later fails, the ensuing explicit
-			 * hardware reset is authoritative and cannot be
-			 * cancelled by a stale/replayed BOOT frame. */
-			esp_spi_retire_boot_rescue();
+			clear_bit(ESP_SPI_BOOT_RESCUE, &context->spi_flags);
 		} else if (header->packet_type != PACKET_TYPE_COMMAND_RESPONSE ||
-			   !esp_spi_bootstrap_frame_valid(spi_context.adapter,
-							  skb->data, false,
-							  &frame_len)) {
-			esp_err("Drop invalid internal SPI RX frame: type=%u len=%u off=%u\n",
-				header->packet_type, len, offset);
-			esp_spi_fail_rcp_rx("invalid internal frame");
+			   !esp_spi_bootstrap_frame_valid(context->adapter,
+						   skb->data, false, &frame_len)) {
+			esp_spi_fail_rcp_rx(context, "invalid internal frame");
 			return -EINVAL;
 		}
 	}
 
 	len += offset;
 	skb_trim(skb, len);
-	if (!data_path) {
+	if (!READ_ONCE(context->data_path)) {
 		esp_verbose("%u datapath closed\n", __LINE__);
 		return -EPERM;
 	}
 	if (header->if_type == ESP_INTERNAL_IF)
-		skb_queue_tail(&spi_context.rx_q[PRIO_Q_HIGH], skb);
+		skb_queue_tail(&context->rx_q[PRIO_Q_HIGH], skb);
 	else if (header->if_type == ESP_HCI_IF || header->if_type == ESP_RCP_IF)
-		skb_queue_tail(&spi_context.rx_q[PRIO_Q_MID], skb);
+		skb_queue_tail(&context->rx_q[PRIO_Q_MID], skb);
 	else
-		skb_queue_tail(&spi_context.rx_q[PRIO_Q_LOW], skb);
-	esp_process_new_packet_intr(spi_context.adapter);
+		skb_queue_tail(&context->rx_q[PRIO_Q_LOW], skb);
+	esp_process_new_packet_intr(context->adapter);
 	return 0;
 }
 
 static void esp_spi_work(struct work_struct *work)
 {
+	struct esp_spi_context *context =
+		container_of(work, struct esp_spi_context, spi_work);
 	struct spi_transfer trans;
 	struct sk_buff *tx_skb = NULL, *rx_skb = NULL, *src_skb = NULL;
 	struct esp_skb_cb *cb = NULL;
@@ -1267,6 +1215,7 @@ static void esp_spi_work(struct work_struct *work)
 	u8 *rx_buf = NULL;
 	int ret = 0;
 	bool trans_ready, rx_pending;
+	u32 handshake_generation_before;
 	bool raw_tx = false;
 	u32 raw_run_id = 0;
 	u32 copy_len = 0;
@@ -1275,32 +1224,30 @@ static void esp_spi_work(struct work_struct *work)
 	bool is_cmd = false;
 	bool is_stateful_pkt = false;
 	bool has_tx = false;
-	u32 handshake_generation_before;
 
-	if (!spi_accepting_work())
+	if (!spi_accepting_work(context))
 		return;
-	ret = esp_spi_gpio_asserted(spi_context.handshake_gpio,
+	handshake_generation_before = (u32)atomic_read(&context->handshake_generation);
+	ret = esp_spi_gpio_asserted(context->handshake_gpio,
 				    "handshake", &trans_ready);
 	if (ret) {
-		esp_spi_pause_for_transport_recovery(spi_context.adapter);
+		esp_spi_pause_for_transport_recovery(context->adapter);
 		return;
 	}
-	ret = esp_spi_gpio_asserted(spi_context.data_ready_gpio,
+	ret = esp_spi_gpio_asserted(context->data_ready_gpio,
 				    "data-ready", &rx_pending);
 	if (ret) {
-		esp_spi_pause_for_transport_recovery(spi_context.adapter);
+		esp_spi_pause_for_transport_recovery(context->adapter);
 		return;
 	}
 	if (!trans_ready)
 		return;
-	handshake_generation_before =
-		(u32)atomic_read(&spi_handshake_generation);
 
-	if (data_path &&
-	    atomic_read(&spi_context.adapter->state) >= ESP_CONTEXT_READY) {
-		has_tx = !skb_queue_empty(&spi_context.tx_q[PRIO_Q_HIGH]) ||
-			 !skb_queue_empty(&spi_context.tx_q[PRIO_Q_MID]) ||
-			 !skb_queue_empty(&spi_context.tx_q[PRIO_Q_LOW]);
+	if (READ_ONCE(context->data_path) &&
+	    atomic_read(&context->adapter->state) >= ESP_CONTEXT_READY) {
+		has_tx = !skb_queue_empty(&context->tx_q[PRIO_Q_HIGH]) ||
+			 !skb_queue_empty(&context->tx_q[PRIO_Q_MID]) ||
+			 !skb_queue_empty(&context->tx_q[PRIO_Q_LOW]);
 	}
 
 	if (!rx_pending && !has_tx)
@@ -1309,7 +1256,7 @@ static void esp_spi_work(struct work_struct *work)
 	rx_skb = esp_spi_alloc_skb(SPI_BUF_SIZE);
 	if (!rx_skb) {
 		esp_err("Failed to alloc SPI RX skb; pausing for transport recovery\n");
-		esp_spi_pause_for_transport_recovery(spi_context.adapter);
+		esp_spi_pause_for_transport_recovery(context->adapter);
 		return;
 	}
 
@@ -1317,29 +1264,36 @@ static void esp_spi_work(struct work_struct *work)
 	if (!tx_skb) {
 		esp_err("Failed to alloc SPI TX skb; pausing for transport recovery\n");
 		dev_kfree_skb(rx_skb);
-		esp_spi_pause_for_transport_recovery(spi_context.adapter);
+		esp_spi_pause_for_transport_recovery(context->adapter);
 		return;
 	}
 
-	if (data_path &&
-	    atomic_read(&spi_context.adapter->state) >= ESP_CONTEXT_READY) {
-		src_skb = skb_dequeue(&spi_context.tx_q[PRIO_Q_HIGH]);
-		if (!src_skb)
-			src_skb = skb_dequeue(&spi_context.tx_q[PRIO_Q_MID]);
-		if (!src_skb)
-			src_skb = skb_dequeue(&spi_context.tx_q[PRIO_Q_LOW]);
+	if (READ_ONCE(context->data_path) &&
+	    atomic_read(&context->adapter->state) >= ESP_CONTEXT_READY) {
+		src_skb = esp_priority_dequeue(context->tx_q);
 		if (src_skb) {
-			if (atomic_read(&tx_pending))
-				atomic_dec(&tx_pending);
+			if (atomic_read(&context->tx_pending))
+				atomic_dec(&context->tx_pending);
+			/* Purge/recovery may leave a partially formed skb at the
+			 * dequeue boundary. Preserve advertised RX even if the
+			 * outgoing frame must be discarded. */
+			if (unlikely(src_skb->len < sizeof(*payload_header))) {
+				esp_err("Discard undersized queued SPI TX skb len=%u\n",
+					src_skb->len);
+				dev_kfree_skb(src_skb);
+				src_skb = NULL;
+			}
+		}
+		if (src_skb) {
 			cb = (struct esp_skb_cb *)src_skb->cb;
 			payload_header = (struct esp_payload_header *)src_skb->data;
 			if ((payload_header->if_type == ESP_STA_IF || payload_header->if_type == ESP_AP_IF) &&
-			    cb->priv && atomic_read(&tx_pending) < TX_RESUME_THRESHOLD)
+			    cb->priv && atomic_read(&context->tx_pending) < TX_RESUME_THRESHOLD)
 				esp_tx_resume(cb->priv);
 #if TEST_RAW_TP
-			if (raw_tp_mode == ESP_TEST_RAW_TP_HOST_TO_ESP &&
-			    atomic_read(&tx_pending) < TX_RESUME_THRESHOLD)
-				esp_raw_tp_queue_resume();
+			if ((esp_spi_raw_tp_mode(context) & ESP_TEST_RAW_TP_HOST_TO_ESP) &&
+			    atomic_read(&context->tx_pending) < TX_RESUME_THRESHOLD)
+				esp_raw_tp_queue_resume(context->adapter);
 #endif
 		}
 	}
@@ -1351,23 +1305,23 @@ static void esp_spi_work(struct work_struct *work)
 	}
 
 	memset(&trans, 0, sizeof(trans));
-	trans.speed_hz = spi_context.spi_clk_mhz * NUMBER_1M;
+	trans.speed_hz = context->spi_clk_mhz * NUMBER_1M;
 
 	if (src_skb) {
 		copy_len = min_t(u32, src_skb->len, (u32)SPI_BUF_SIZE);
 		payload_header = (struct esp_payload_header *)src_skb->data;
-		is_cmd = esp_spi_get_cmd_info(src_skb, &cmd_code, &cmd_seq);
-		is_stateful_pkt = esp_spi_is_stateful_packet(src_skb);
+		is_cmd = esp_tx_get_cmd_info(src_skb, &cmd_code, &cmd_seq);
+		is_stateful_pkt = esp_tx_is_stateful_packet(src_skb);
 #if TEST_RAW_TP
-		if (raw_tp_mode == ESP_TEST_RAW_TP_HOST_TO_ESP &&
+		if ((esp_spi_raw_tp_mode(context) & ESP_TEST_RAW_TP_HOST_TO_ESP) &&
 		    payload_header->if_type == ESP_TEST_IF) {
 			u16 offset = esp_wire_le16_to_cpu(payload_header->offset);
 			if (offset + sizeof(struct raw_tp_packet) <= src_skb->len) {
 				struct raw_tp_packet *tp_pkt = (struct raw_tp_packet *)(src_skb->data + offset);
 				raw_run_id = esp_wire_le32_to_cpu(tp_pkt->run_id);
 			}
-			esp_raw_tp_set_seq(payload_header, esp_raw_tp_tx_seq_get());
-			if (spi_context.adapter->capabilities & ESP_CHECKSUM_ENABLED) {
+			esp_raw_tp_set_seq(payload_header, esp_raw_tp_tx_seq_get(context->adapter));
+			if (context->adapter->capabilities & ESP_CHECKSUM_ENABLED) {
 				payload_header->checksum = 0;
 				payload_header->checksum = esp_wire_cpu_to_le16(compute_checksum(
 					src_skb->data,
@@ -1380,8 +1334,9 @@ static void esp_spi_work(struct work_struct *work)
 		skb_put_data(tx_skb, src_skb->data, copy_len);
 		if (copy_len < SPI_BUF_SIZE)
 			skb_put_zero(tx_skb, SPI_BUF_SIZE - copy_len);
-		dev_kfree_skb(src_skb);
-		src_skb = NULL;
+		/* Retain source skb ownership through the synchronous transfer.
+		 * In particular, the RCP skb destructor must not return its
+		 * userspace TX credit before the physical SPI handoff ends. */
 
 		trans.tx_buf = tx_skb->data;
 		esp_hex_dump_verbose("tx: ", trans.tx_buf, 32);
@@ -1396,7 +1351,7 @@ static void esp_spi_work(struct work_struct *work)
 	trans.len = SPI_BUF_SIZE;
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 15, 0))
-	if (spi_cs_change)
+	if (READ_ONCE(context->cs_change))
 		trans.cs_change = 1;
 #endif
 
@@ -1405,10 +1360,10 @@ static void esp_spi_work(struct work_struct *work)
 	 * before the controller transfer starts. Never send another packet once
 	 * that gate has closed.
 	 */
-	if (!spi_accepting_work()) {
+	if (!spi_accepting_work(context)) {
 #if TEST_RAW_TP
 		if (raw_tx)
-			esp_raw_tp_tx_failed(1);
+			esp_raw_tp_tx_failed(context->adapter, 1);
 #endif
 		/*
 		 * The skb has already been consumed from the host queue. Commands
@@ -1416,32 +1371,38 @@ static void esp_spi_work(struct work_struct *work)
 		 * must quarantine the firmware incarnation rather than disappear
 		 * across the reset boundary.
 		 */
-		spi_notify_tx_lost(is_cmd, is_stateful_pkt, cmd_code, cmd_seq,
+		spi_notify_tx_lost(context, is_cmd, is_stateful_pkt, cmd_code, cmd_seq,
 				   -ESHUTDOWN, false);
+		if (src_skb)
+			dev_kfree_skb(src_skb);
 		dev_kfree_skb(rx_skb);
 		dev_kfree_skb(tx_skb);
 		return;
 	}
 
-	ret = spi_sync_transfer(spi_context.esp_spi_dev, &trans, 1);
+	ret = spi_sync_transfer(context->esp_spi_dev, &trans, 1);
 	if (ret) {
 #if TEST_RAW_TP
 		if (raw_tx)
-			esp_raw_tp_tx_failed(1);
+			esp_raw_tp_tx_failed(context->adapter, 1);
 #endif
 		esp_err("SPI Transaction failed: %d", ret);
-		spi_notify_tx_lost(is_cmd, is_stateful_pkt, cmd_code, cmd_seq, ret, true);
+		spi_notify_tx_lost(context, is_cmd, is_stateful_pkt, cmd_code, cmd_seq, ret, true);
+		if (src_skb)
+			dev_kfree_skb(src_skb);
 		dev_kfree_skb(rx_skb);
 		dev_kfree_skb(tx_skb);
 	} else {
 #if TEST_RAW_TP
 		if (raw_tx)
-			esp_raw_tp_tx_complete(raw_run_id, 1);
+			esp_raw_tp_tx_complete(context->adapter, raw_run_id, 1);
 #endif
-		if (process_rx_buf(rx_skb, rx_pending))
+		if (process_rx_buf(context, rx_skb, rx_pending))
 			dev_kfree_skb(rx_skb);
+		if (src_skb)
+			dev_kfree_skb(src_skb);
 		dev_kfree_skb(tx_skb);
-		esp_spi_requeue_if_pending(handshake_generation_before);
+		esp_spi_requeue_if_pending(context, handshake_generation_before);
 	}
 }
 
@@ -1452,44 +1413,95 @@ static void spi_release_reset_gpio(void *data)
 	if (!context)
 		return;
 
-	mutex_lock(&spi_reset_lock);
-	if (context->reset_gpio) {
-		/*
-		 * Leave EN/reset electrically released after unbind only when this
-		 * driver actually changed the line to output. A deferred/failed
-		 * probe must not perturb firmware or bootloader GPIO direction.
-		 */
-		if (context->reset_gpio_driven &&
-		    gpiod_direction_input(context->reset_gpio))
-			esp_warn("Failed to release SPI reset GPIO as input\n");
-		context->reset_gpio_driven = false;
-		context->reset_gpio = NULL;
+	mutex_lock(&context->reset_lock);
+	esp_spi_release_reset_gpio(&context->reset_gpio, &context->reset_gpio_driven);
+	mutex_unlock(&context->reset_lock);
+}
+
+/* Probe rollback and physical removal share the published binding lifetime.
+ * Only a deliberate remove requests a fresh firmware session for the next bind.
+ */
+static void esp_spi_release_published_context(struct esp_spi_context *context,
+					      bool reset_peer)
+{
+	struct esp_adapter *adapter = context->adapter;
+	struct spi_device *spi = context->binding_spi;
+
+	esp_mark_transport_removing(adapter);
+	esp_stop_adapter_control_work(adapter);
+	WRITE_ONCE(context->data_path, CLOSE_DATAPATH);
+	cancel_work_sync(&context->reset_work);
+	WRITE_ONCE(context->reset_attempt_id, 0);
+	esp_spi_release_irqs(context, spi);
+	cancel_work_sync(&context->spi_work);
+	esp_spi_purge_queues(context);
+	esp_drain_adapter_work(adapter);
+	esp_remove_card(adapter, false);
+
+	if (reset_peer) {
+		mutex_lock(&context->reset_lock);
+		if (context->reset_gpio && adapter &&
+		    !test_bit(ESP_DUPLICATE_IDENTITY, &adapter->state_flags))
+			esp_spi_pulse_reset_gpio_locked(context, SPI_REMOVE_RESET_SETTLE_MS,
+						      "remove");
+		mutex_unlock(&context->reset_lock);
 	}
-	mutex_unlock(&spi_reset_lock);
+	spi_release_reset_gpio(context);
+	esp_spi_restore_config(spi, context->original_speed_hz,
+			       context->original_mode, context->original_bits_per_word,
+			       context->spi_setup_attempted);
+	context->esp_spi_dev = NULL;
+	spi_set_drvdata(spi, NULL);
+	esp_spi_release_context(context);
 }
 
 static int esp_spi_probe(struct spi_device *spi)
 {
+	struct esp_spi_context *context;
+	u8 q;
 	u32 requested_hz;
 	u32 dt_max_hz = 0;
 	u32 max_mhz;
-	u32 original_speed_hz;
-	typeof(spi->mode) original_mode;
-	u8 original_bits_per_word;
-	bool spi_setup_applied = false;
-	int restore_status;
 	int status;
 
-	if (!spi || !spi_context.adapter)
+	if (!spi)
 		return -ENODEV;
-	if (spi_context.esp_spi_dev)
-		return -EBUSY;
-
-	spi_context.esp_spi_dev = spi;
-	spi_set_drvdata(spi, &spi_context);
-	original_speed_hz = spi->max_speed_hz;
-	original_mode = spi->mode;
-	original_bits_per_word = spi->bits_per_word;
+	context = kzalloc(sizeof(*context), GFP_KERNEL);
+	if (!context)
+		return -ENOMEM;
+	INIT_LIST_HEAD(&context->binding_node);
+	context->esp_spi_dev = spi;
+	context->binding_spi = spi;
+	status = esp_spi_claim_binding(context);
+	if (status)
+		goto fail_binding;
+	context->requested_clk_mhz = READ_ONCE(spi_default_clk_mhz);
+	context->spi_clk_mhz = context->requested_clk_mhz ?
+		context->requested_clk_mhz : SPI_INITIAL_CLK_MHZ;
+	mutex_init(&context->reset_lock);
+	atomic_set(&context->tx_pending, 0);
+	atomic_set(&context->reboot_cmd_seq, 0);
+	atomic_set(&context->handshake_generation, 0);
+	INIT_WORK(&context->spi_work, esp_spi_work);
+	INIT_WORK(&context->reset_work, esp_spi_reset_work);
+	for (q = 0; q < MAX_PRIORITY_QUEUES; q++) {
+		skb_queue_head_init(&context->tx_q[q]);
+		skb_queue_head_init(&context->rx_q[q]);
+	}
+	context->spi_workqueue = alloc_ordered_workqueue("ESP_SPI_WORK_QUEUE_%d",
+					WQ_HIGHPRI | WQ_MEM_RECLAIM,
+					context->adapter->instance_id);
+	if (!context->spi_workqueue) {
+		status = -ENOMEM;
+		goto fail_binding;
+	}
+	/* Publish the complete binding before any recovery/event callback can
+	 * acquire if_context. The acquire load observes both bus and if_ops. */
+	esp_publish_transport(context->adapter, ESP_IF_TYPE_SPI, &if_ops, context);
+	spi_set_drvdata(spi, context);
+	context->original_speed_hz = spi->max_speed_hz;
+	context->original_mode = spi->mode;
+	context->original_bits_per_word = spi->bits_per_word;
 
 	/*
 	 * A previous unbind leaves the persistent adapter quarantined. Keep that
@@ -1512,9 +1524,9 @@ static int esp_spi_probe(struct spi_device *spi)
 	if (dt_max_hz > (u32)SPI_MAX_CLK_MHZ * NUMBER_1M)
 		esp_warn("Device Tree SPI cap %u Hz exceeds protocol maximum %u MHz; limiting it\n",
 			 dt_max_hz, SPI_MAX_CLK_MHZ);
-	spi_context.spi_max_hz = min_t(u32, dt_max_hz,
+	context->spi_max_hz = min_t(u32, dt_max_hz,
 				       (u32)SPI_MAX_CLK_MHZ * NUMBER_1M);
-	max_mhz = spi_context.spi_max_hz / NUMBER_1M;
+	max_mhz = context->spi_max_hz / NUMBER_1M;
 	if (!max_mhz) {
 		esp_err("spi-max-frequency is below 1 MHz\n");
 		status = -EINVAL;
@@ -1525,14 +1537,14 @@ static int esp_spi_probe(struct spi_device *spi)
 	 * a permanent ceiling on the firmware-advertised operating clock. Keep
 	 * the configured value only so a firmware that omits the optional clock
 	 * TLV can return from the 1 MHz boot-safe rate to the old startup rate. */
-	requested_hz = (u32)spi_context.requested_clk_mhz * NUMBER_1M;
-	if (spi_context.requested_clk_mhz &&
-	    requested_hz > spi_context.spi_max_hz)
+	requested_hz = (u32)context->requested_clk_mhz * NUMBER_1M;
+	if (context->requested_clk_mhz &&
+	    requested_hz > context->spi_max_hz)
 		esp_warn("Initial SPI clock %u MHz exceeds Device Tree cap %u Hz; fallback will be limited to %u MHz\n",
-			 spi_context.requested_clk_mhz, spi_context.spi_max_hz, max_mhz);
+			 context->requested_clk_mhz, context->spi_max_hz, max_mhz);
 	/* Clock the pending boot event at 1 MHz regardless of the requested
 	 * steady-state rate. The validated boot TLV triggers negotiation. */
-	spi_context.spi_clk_mhz = SPI_BOOTSTRAP_CLK_MHZ;
+	context->spi_clk_mhz = SPI_BOOTSTRAP_CLK_MHZ;
 
 	if (device_property_read_bool(&spi->dev, "spi-cs-high")) {
 		/*
@@ -1563,15 +1575,15 @@ static int esp_spi_probe(struct spi_device *spi)
 	 * Keep SPI_CPOL/SPI_CPHA exactly as parsed by the SPI core from Device
 	 * Tree. Board timing belongs in firmware description, not static C data.
 	 */
-	spi->max_speed_hz = (u32)spi_context.spi_clk_mhz * NUMBER_1M;
+	spi->max_speed_hz = (u32)context->spi_clk_mhz * NUMBER_1M;
 	spi->bits_per_word = 8;
 
+	context->spi_setup_attempted = true;
 	status = spi_setup(spi);
 	if (status) {
 		esp_err("Failed to setup SPI device: %d\n", status);
 		goto err_clear_dev;
 	}
-	spi_setup_applied = true;
 	if (spi->mode & ~(SPI_CPHA | SPI_CPOL | SPI_CS_HIGH)) {
 		esp_err("SPI controller restored unsupported mode flags 0x%x after setup\n",
 			spi->mode);
@@ -1580,71 +1592,67 @@ static int esp_spi_probe(struct spi_device *spi)
 	}
 
 	esp_info("Config - SPI clock[%uMHz] mode[%u] max[%uHz]\n",
-		 spi_context.spi_clk_mhz, spi->mode, spi_context.spi_max_hz);
-	set_bit(ESP_SPI_BUS_CLAIMED, &spi_context.spi_flags);
-	set_bit(ESP_SPI_BUS_SET, &spi_context.spi_flags);
+		 context->spi_clk_mhz, spi->mode, context->spi_max_hz);
 
 	/* EN is optional: an already-running ESP can publish its boot event
 	 * without ever being reset. Only reset if the bounded boot probe fails. */
-	spi_context.reset_gpio =
+	context->reset_gpio =
 		devm_gpiod_get_optional(&spi->dev, "reset", GPIOD_IN);
-	if (IS_ERR(spi_context.reset_gpio)) {
-		status = PTR_ERR(spi_context.reset_gpio);
-		spi_context.reset_gpio = NULL;
+	if (IS_ERR(context->reset_gpio)) {
+		status = PTR_ERR(context->reset_gpio);
+		context->reset_gpio = NULL;
 		esp_err("Failed to get reset GPIO: %d\n", status);
 		goto err_clear_dev;
 	}
-	spi_context.handshake_gpio =
+	context->handshake_gpio =
 		devm_gpiod_get(&spi->dev, "handshake", GPIOD_IN);
-	if (IS_ERR(spi_context.handshake_gpio)) {
-		status = PTR_ERR(spi_context.handshake_gpio);
-		spi_context.handshake_gpio = NULL;
+	if (IS_ERR(context->handshake_gpio)) {
+		status = PTR_ERR(context->handshake_gpio);
+		context->handshake_gpio = NULL;
 		esp_err("Failed to get handshake GPIO: %d\n", status);
 		goto err_clear_dev;
 	}
-	set_bit(ESP_SPI_GPIO_HS_REQUESTED, &spi_context.spi_flags);
 
-	spi_context.data_ready_gpio =
+	context->data_ready_gpio =
 		devm_gpiod_get(&spi->dev, "data-ready", GPIOD_IN);
-	if (IS_ERR(spi_context.data_ready_gpio)) {
-		status = PTR_ERR(spi_context.data_ready_gpio);
-		spi_context.data_ready_gpio = NULL;
+	if (IS_ERR(context->data_ready_gpio)) {
+		status = PTR_ERR(context->data_ready_gpio);
+		context->data_ready_gpio = NULL;
 		esp_err("Failed to get data-ready GPIO: %d\n", status);
 		goto err_clear_dev;
 	}
-	set_bit(ESP_SPI_GPIO_DR_REQUESTED, &spi_context.spi_flags);
 
-	spi_context.handshake_irq = gpiod_to_irq(spi_context.handshake_gpio);
-	if (spi_context.handshake_irq < 0) {
-		status = spi_context.handshake_irq;
+	context->handshake_irq = gpiod_to_irq(context->handshake_gpio);
+	if (context->handshake_irq < 0) {
+		status = context->handshake_irq;
 		esp_err("Failed to map handshake GPIO to IRQ: %d\n", status);
 		goto err_clear_dev;
 	}
-	status = devm_request_irq(&spi->dev, spi_context.handshake_irq,
+	status = devm_request_irq(&spi->dev, context->handshake_irq,
 				  spi_interrupt_handler,
-				  esp_spi_gpio_irq_flags(spi_context.handshake_gpio),
+				  esp_spi_gpio_irq_flags(context->handshake_gpio),
 				  "ESP_SPI_HANDSHAKE", spi);
 	if (status) {
 		esp_err("Failed to request handshake IRQ: %d\n", status);
 		goto err_clear_dev;
 	}
-	set_bit(ESP_SPI_GPIO_HS_IRQ_DONE, &spi_context.spi_flags);
+	set_bit(ESP_SPI_GPIO_HS_IRQ_DONE, &context->spi_flags);
 
-	spi_context.data_ready_irq = gpiod_to_irq(spi_context.data_ready_gpio);
-	if (spi_context.data_ready_irq < 0) {
-		status = spi_context.data_ready_irq;
+	context->data_ready_irq = gpiod_to_irq(context->data_ready_gpio);
+	if (context->data_ready_irq < 0) {
+		status = context->data_ready_irq;
 		esp_err("Failed to map data-ready GPIO to IRQ: %d\n", status);
 		goto err_clear_dev;
 	}
-	status = devm_request_irq(&spi->dev, spi_context.data_ready_irq,
+	status = devm_request_irq(&spi->dev, context->data_ready_irq,
 				  spi_data_ready_interrupt_handler,
-				  esp_spi_gpio_irq_flags(spi_context.data_ready_gpio),
+				  esp_spi_gpio_irq_flags(context->data_ready_gpio),
 				  "ESP_SPI_DATA_READY", spi);
 	if (status) {
 		esp_err("Failed to request data-ready IRQ: %d\n", status);
 		goto err_clear_dev;
 	}
-	set_bit(ESP_SPI_GPIO_DR_IRQ_DONE, &spi_context.spi_flags);
+	set_bit(ESP_SPI_GPIO_DR_IRQ_DONE, &context->spi_flags);
 
 	/*
 	 * Do not reset during probe: firmware may already have a valid boot
@@ -1652,166 +1660,50 @@ static int esp_spi_probe(struct spi_device *spi)
 	 * common watchdog requests hardware reset only if no boot event arrives.
 	 * A reset GPIO, when described in DT, remains available for that path.
 	 */
-	clear_bit(ESP_TRANSPORT_REMOVING, &spi_context.adapter->state_flags);
-	clear_bit(ESP_CLEANUP_IN_PROGRESS, &spi_context.adapter->state_flags);
+	clear_bit(ESP_TRANSPORT_REMOVING, &context->adapter->state_flags);
+	clear_bit(ESP_CLEANUP_IN_PROGRESS, &context->adapter->state_flags);
 	esp_info("SPI boot event probe at %u MHz (DT reset %s)\n",
 		 SPI_BOOTSTRAP_CLK_MHZ,
-		 spi_context.reset_gpio ? "available" : "absent");
+		 context->reset_gpio ? "available" : "absent");
 
-	/* A reprobe is a fresh host binding, not a continuation of an exhausted
-	 * recovery episode. Reset both common and SPI-local retry budgets before
-	 * granting the one initial boot-first rescue token. */
-	esp_reset_boot_recovery_for_binding(spi_context.adapter, false);
-	esp_spi_reset_binding_budget(spi_context.adapter);
-	esp_spi_arm_boot_rescue();
-	clear_bit(ESP_INIT_DONE, &spi_context.adapter->state_flags);
-	clear_bit(ESP_FW_RECOVERY_PENDING, &spi_context.adapter->state_flags);
-	clear_bit(ESP_FW_RESET_EXPECTED, &spi_context.adapter->state_flags);
-	clear_bit(ESP_FW_RESTART_NEEDED, &spi_context.adapter->state_flags);
-	spi_context.adapter->dev = &spi->dev;
-	atomic_set(&spi_context.adapter->state, ESP_CONTEXT_RX_READY);
-	open_data_path();
-	esp_spi_kick();
-	schedule_delayed_work(&spi_context.adapter->fw_recovery_work,
-			      msecs_to_jiffies(ESP_FW_RECOVERY_WATCHDOG_MS));
+	/* Initial probe alone may rescue a queued BOOT instead of resetting. */
+	set_bit(ESP_SPI_BOOT_RESCUE, &context->spi_flags);
+	clear_bit(ESP_INIT_DONE, &context->adapter->state_flags);
+	clear_bit(ESP_FW_RECOVERY_PENDING, &context->adapter->state_flags);
+	clear_bit(ESP_FW_RESET_EXPECTED, &context->adapter->state_flags);
+	clear_bit(ESP_FW_RESTART_NEEDED, &context->adapter->state_flags);
+	context->adapter->dev = &spi->dev;
+	status = esp_register_device_identity(context->adapter);
+	if (status) {
+		dev_err(&spi->dev,
+			"Unable to publish mandatory Hosted sysfs identity: %d\n",
+			status);
+		goto err_clear_dev;
+	}
+	atomic_set(&context->adapter->state, ESP_CONTEXT_RX_READY);
+	open_data_path(context);
+	esp_spi_kick(context);
+	esp_arm_fw_recovery_work(context->adapter, ESP_FW_RECOVERY_WATCHDOG_MS, false);
+	esp_binding_probe_complete(context->adapter);
 	return 0;
 
 err_clear_dev:
-	data_path = CLOSE_DATAPATH;
-	if (spi_context.adapter) {
-		set_bit(ESP_TRANSPORT_REMOVING, &spi_context.adapter->state_flags);
-		set_bit(ESP_CLEANUP_IN_PROGRESS, &spi_context.adapter->state_flags);
-		clear_bit(ESP_INIT_DONE, &spi_context.adapter->state_flags);
-		atomic_set(&spi_context.adapter->state, ESP_CONTEXT_DISABLED);
-	}
-	if (test_bit(ESP_SPI_GPIO_HS_IRQ_DONE, &spi_context.spi_flags)) {
-		devm_free_irq(&spi->dev, spi_context.handshake_irq, spi);
-		clear_bit(ESP_SPI_GPIO_HS_IRQ_DONE, &spi_context.spi_flags);
-	}
-	if (test_bit(ESP_SPI_GPIO_DR_IRQ_DONE, &spi_context.spi_flags)) {
-		devm_free_irq(&spi->dev, spi_context.data_ready_irq, spi);
-		clear_bit(ESP_SPI_GPIO_DR_IRQ_DONE, &spi_context.spi_flags);
-	}
-	if (spi_context.spi_workqueue)
-		cancel_work_sync(&spi_context.spi_work);
-	spi_release_reset_gpio(&spi_context);
-	clear_bit(ESP_SPI_GPIO_HS_REQUESTED, &spi_context.spi_flags);
-	clear_bit(ESP_SPI_GPIO_DR_REQUESTED, &spi_context.spi_flags);
-	clear_bit(ESP_SPI_BUS_SET, &spi_context.spi_flags);
-	clear_bit(ESP_SPI_BUS_CLAIMED, &spi_context.spi_flags);
-	spi_context.handshake_gpio = NULL;
-	spi_context.data_ready_gpio = NULL;
-	spi_context.handshake_irq = 0;
-	spi_context.data_ready_irq = 0;
-	spi_context.spi_max_hz = 0;
-	/*
-	 * Leave an unbound/deferred device exactly as the core presented it.
-	 * If the controller accepted our temporary setup, restore both the
-	 * spi_device fields and controller-side configuration. Preserve the
-	 * original probe error even if this best-effort restoration fails.
-	 * The next probe will also re-read spi-max-frequency from firmware.
-	 */
-	spi->max_speed_hz = original_speed_hz;
-	spi->mode = original_mode;
-	spi->bits_per_word = original_bits_per_word;
-	if (spi_setup_applied) {
-		restore_status = spi_setup(spi);
-		if (restore_status)
-			esp_warn("Failed to restore SPI device configuration after probe failure: %d\n",
-				 restore_status);
+	esp_spi_release_published_context(context, false);
+	return status;
 
-		/*
-		 * spi_setup() may normalize fields such as bits_per_word while
-		 * programming the controller. Keep the unbound device's software
-		 * snapshot exactly as it was before this probe.
-		 */
-		spi->max_speed_hz = original_speed_hz;
-		spi->mode = original_mode;
-		spi->bits_per_word = original_bits_per_word;
-	}
-	spi_set_drvdata(spi, NULL);
-	if (spi_context.adapter)
-		spi_context.adapter->dev = NULL;
-	spi_context.esp_spi_dev = NULL;
+fail_binding:
+	esp_spi_release_context(context);
 	return status;
 }
 
 static void esp_spi_remove_common(struct spi_device *spi)
 {
 	struct esp_spi_context *context = spi_get_drvdata(spi);
-	struct esp_adapter *adapter;
 
 	if (!context)
 		return;
-	adapter = context->adapter;
-
-	if (adapter) {
-		set_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags);
-		set_bit(ESP_CLEANUP_IN_PROGRESS, &adapter->state_flags);
-		clear_bit(ESP_INIT_DONE, &adapter->state_flags);
-		atomic_set(&adapter->state, ESP_CONTEXT_DISABLED);
-		cancel_delayed_work_sync(&adapter->fw_recovery_work);
-		if (adapter->events_wq)
-			cancel_work_sync(&adapter->events_work);
-		skb_queue_purge(&adapter->events_skb_q);
-	}
-
-	data_path = CLOSE_DATAPATH;
-	if (context->spi_workqueue)
-		cancel_work_sync(&context->reset_work);
-	clear_bit(ESP_SPI_RESETTING, &context->spi_flags);
-	if (test_bit(ESP_SPI_GPIO_HS_IRQ_DONE, &context->spi_flags)) {
-		devm_free_irq(&spi->dev, context->handshake_irq, spi);
-		clear_bit(ESP_SPI_GPIO_HS_IRQ_DONE, &context->spi_flags);
-	}
-	if (test_bit(ESP_SPI_GPIO_DR_IRQ_DONE, &context->spi_flags)) {
-		devm_free_irq(&spi->dev, context->data_ready_irq, spi);
-		clear_bit(ESP_SPI_GPIO_DR_IRQ_DONE, &context->spi_flags);
-	}
-	if (context->spi_workqueue)
-		cancel_work_sync(&context->spi_work);
-	esp_spi_purge_queues();
-	if (adapter && adapter->if_rx_workqueue)
-		cancel_work_sync(&adapter->if_rx_work);
-
-#if TEST_RAW_TP
-	if (raw_tp_mode != 0 &&
-	    (!adapter || !test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags)))
-		test_raw_tp_cleanup();
-#endif
-	if (adapter) {
-		/* esp_remove_card() already tears down Bluetooth when present. */
-		esp_remove_card(adapter, false);
-		adapter->dev = NULL;
-	}
-
-	/*
-	 * The ESP SPI slave queues its boot-up event only once at startup and
-	 * has no in-band close-datapath interrupt on SPI. When a hardware
-	 * reset line is described in DT, pulse it on module unload/unbind so
-	 * the target reboots and arms a fresh boot-up event before the next
-	 * insmod probes.
-	 */
-	mutex_lock(&spi_reset_lock);
-	if (context->reset_gpio)
-		esp_spi_pulse_reset_gpio_locked(context,
-						SPI_REMOVE_RESET_SETTLE_MS,
-						"remove");
-	mutex_unlock(&spi_reset_lock);
-
-	spi_release_reset_gpio(context);
-	clear_bit(ESP_SPI_GPIO_HS_REQUESTED, &context->spi_flags);
-	clear_bit(ESP_SPI_GPIO_DR_REQUESTED, &context->spi_flags);
-	clear_bit(ESP_SPI_BUS_SET, &context->spi_flags);
-	clear_bit(ESP_SPI_BUS_CLAIMED, &context->spi_flags);
-	context->handshake_gpio = NULL;
-	context->data_ready_gpio = NULL;
-	context->handshake_irq = 0;
-	context->data_ready_irq = 0;
-	context->spi_max_hz = 0;
-	context->spi_clk_mhz = context->requested_clk_mhz;
-	context->esp_spi_dev = NULL;
-	spi_set_drvdata(spi, NULL);
+	esp_prepare_adapter_for_remove(context->adapter);
+	esp_spi_release_published_context(context, true);
 }
 
 #if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 18, 0))
@@ -1849,131 +1741,62 @@ static struct spi_driver esp_spi_driver = {
 	.id_table = esp_spi_id,
 };
 
-static int spi_init(void)
-{
-	int status;
-	uint8_t prio_q_idx;
-
-	spi_context.spi_workqueue =
-		alloc_ordered_workqueue("ESP_SPI_WORK_QUEUE",
-					WQ_HIGHPRI | WQ_MEM_RECLAIM);
-	if (!spi_context.spi_workqueue) {
-		esp_err("spi workqueue failed to create\n");
-		return -ENOMEM;
-	}
-	INIT_WORK(&spi_context.spi_work, esp_spi_work);
-	INIT_WORK(&spi_context.reset_work, esp_spi_reset_work);
-	atomic_set(&spi_handshake_generation, 0);
-	atomic_set(&spi_soft_reboot_attempts, 0);
-	for (prio_q_idx = 0; prio_q_idx < MAX_PRIORITY_QUEUES; prio_q_idx++) {
-		skb_queue_head_init(&spi_context.tx_q[prio_q_idx]);
-		skb_queue_head_init(&spi_context.rx_q[prio_q_idx]);
-	}
-
-	status = spi_register_driver(&esp_spi_driver);
-	if (status) {
-		esp_err("Failed to register ESP SPI driver: %d\n", status);
-		destroy_workqueue(spi_context.spi_workqueue);
-		spi_context.spi_workqueue = NULL;
-		return status;
-	}
-	spi_driver_registered = true;
-
-	/*
-	 * Do not require a synchronous probe here. Device Tree population,
-	 * GPIO providers and the SPI controller may legitimately appear later
-	 * or return -EPROBE_DEFER; the driver core owns retry semantics.
-	 */
-	return 0;
-}
-
-static void spi_exit(void)
-{
-	data_path = CLOSE_DATAPATH;
-
-	if (spi_driver_registered) {
-		spi_unregister_driver(&esp_spi_driver);
-		spi_driver_registered = false;
-	}
-	if (spi_context.spi_workqueue) {
-		cancel_work_sync(&spi_context.reset_work);
-		cancel_work_sync(&spi_context.spi_work);
-		esp_spi_purge_queues();
-		destroy_workqueue(spi_context.spi_workqueue);
-		spi_context.spi_workqueue = NULL;
-	}
-	memset(&spi_context, 0, sizeof(spi_context));
-}
-
-static void adjust_spi_clock(u8 spi_clk_mhz)
+static void adjust_spi_clock(struct esp_spi_context *context,
+			      u8 spi_clk_mhz)
 {
 	u32 max_mhz;
 
-	if (!spi_clk_mhz || !spi_context.esp_spi_dev)
+	if (!spi_clk_mhz || !context->esp_spi_dev)
 		return;
 
-	max_mhz = spi_context.spi_max_hz / NUMBER_1M;
+	max_mhz = context->spi_max_hz / NUMBER_1M;
 	if (max_mhz && spi_clk_mhz > max_mhz) {
 		esp_warn("Requested SPI clock %u MHz exceeds Device Tree cap %u Hz; capping to %u MHz\n",
-			 spi_clk_mhz, spi_context.spi_max_hz, max_mhz);
+			 spi_clk_mhz, context->spi_max_hz, max_mhz);
 		spi_clk_mhz = min_t(u32, max_mhz, 255U);
 	}
 
 	/* Preserve master-compatible semantics: a valid firmware boot TLV owns
 	 * the steady-state rate. clockspeed= only selected the pre-negotiation
 	 * startup/fallback rate; Device Tree remains the board safety ceiling. */
-	if (spi_clk_mhz != spi_context.spi_clk_mhz) {
+	if (spi_clk_mhz != context->spi_clk_mhz) {
 		esp_info("ESP Reconfigure SPI CLK to %u MHz\n", spi_clk_mhz);
-		spi_context.spi_clk_mhz = spi_clk_mhz;
-		spi_context.esp_spi_dev->max_speed_hz =
+		context->spi_clk_mhz = spi_clk_mhz;
+		context->esp_spi_dev->max_speed_hz =
 			(u32)spi_clk_mhz * NUMBER_1M;
 	}
 }
 
-int esp_adjust_spi_clock(struct esp_adapter *adapter, u8 spi_clk_mhz)
+static int esp_spi_adjust_clock(struct esp_adapter *adapter, u8 spi_clk_mhz)
 {
-	if (!adapter || adapter != spi_context.adapter)
-		return -EINVAL;
+	struct esp_spi_context *context;
+
+	context = esp_spi_adapter_context(adapter);
+	if (!context)
+		return -ENODEV;
 
 	/* Internal zero means the optional BOOT clock TLV was absent. Restore the
 	 * historical initial host rate instead of leaving recovery/bootstrap at
 	 * 1 MHz forever. A real firmware TLV of zero is rejected by main.c. */
 	if (!spi_clk_mhz)
-		spi_clk_mhz = spi_context.requested_clk_mhz ?
-			spi_context.requested_clk_mhz : SPI_INITIAL_CLK_MHZ;
-	adjust_spi_clock(spi_clk_mhz);
+		spi_clk_mhz = context->requested_clk_mhz ?
+			context->requested_clk_mhz : SPI_INITIAL_CLK_MHZ;
+	adjust_spi_clock(context, spi_clk_mhz);
 	return 0;
 }
 
-int generate_slave_intr(void *context, u8 data)
+int esp_spi_init_interface_layer(u32 speed)
 {
-	return 0;
-}
-
-int esp_init_interface_layer(struct esp_adapter *adapter, u32 speed)
-{
-	if (!adapter)
-		return -EINVAL;
-
-	memset(&spi_context, 0, sizeof(spi_context));
-	adapter->if_context = &spi_context;
-	adapter->if_ops = &if_ops;
-	adapter->if_type = ESP_IF_TYPE_SPI;
-	spi_context.adapter = adapter;
 	if (speed > SPI_MAX_CLK_MHZ) {
 		esp_warn("Requested SPI clock %u MHz exceeds protocol maximum %u MHz; capping\n",
 			 speed, SPI_MAX_CLK_MHZ);
 		speed = SPI_MAX_CLK_MHZ;
 	}
-	/* Preserve master semantics: clockspeed= selects only the initial host
-	 * rate. The BOOT clock TLV may later select a higher operating rate.
-	 * Store zero as "use historical 10 MHz fallback" after boot-safe receive. */
-	spi_context.requested_clk_mhz = speed;
-	spi_context.spi_clk_mhz = speed ? speed : SPI_INITIAL_CLK_MHZ;
-	return spi_init();
+	WRITE_ONCE(spi_default_clk_mhz, speed);
+	return spi_register_driver(&esp_spi_driver);
 }
 
-void esp_deinit_interface_layer(void)
+void esp_spi_deinit_interface_layer(void)
 {
-	spi_exit();
+	spi_unregister_driver(&esp_spi_driver);
 }

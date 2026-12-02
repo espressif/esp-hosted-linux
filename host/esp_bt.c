@@ -46,15 +46,9 @@ void esp_hci_update_rx_counter(struct hci_dev *hdev, u8 pkt_type, size_t len)
 
 static bool esp_bt_session_ready(struct esp_adapter *adapter)
 {
-	return adapter &&
-		test_bit(ESP_INIT_DONE, &adapter->state_flags) &&
-		!test_bit(ESP_ALLOW_RECONSTRUCT, &adapter->state_flags) &&
-		!test_bit(ESP_CLEANUP_IN_PROGRESS, &adapter->state_flags) &&
-		!test_bit(ESP_FW_RECOVERY_PENDING, &adapter->state_flags) &&
-		!test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags) &&
-		!test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags) &&
-		!test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags) &&
-		atomic_read(&adapter->state) >= ESP_CONTEXT_READY;
+	return esp_data_session_ready(adapter) &&
+		READ_ONCE(adapter->registry_attached) &&
+		READ_ONCE(adapter->binding_active);
 }
 
 static int esp_bt_open(struct hci_dev *hdev)
@@ -76,8 +70,7 @@ static int esp_bt_flush(struct hci_dev *hdev)
 	if (!hdev)
 		return -EINVAL;
 	adapter = hci_get_drvdata(hdev);
-	if (adapter && adapter->if_ops && adapter->if_ops->flush_bt_traffic)
-		adapter->if_ops->flush_bt_traffic(adapter);
+	esp_if_flush_traffic(adapter, ESP_HCI_IF);
 	return 0;
 }
 
@@ -192,8 +185,7 @@ static ESP_BT_SEND_FRAME_PROTOTYPE()
 		 * return 0 to prevent double-free in HCI core, Linux believes this packet
 		 * committed. Reincarnate firmware to prevent silent loss of HCI commands
 		 * or ACL flow-control credits. */
-		esp_schedule_fw_reset_recovery(adapter);
-		esp_request_firmware_restart(adapter);
+		esp_restart_firmware(adapter);
 	} else {
 		esp_hci_update_tx_counter(hdev, pkt_type, total_len);
 	}
@@ -223,10 +215,22 @@ int esp_deinit_bt(struct esp_adapter *adapter)
 		return 0;
 
 	hdev = adapter->hcidev;
-	adapter->hcidev = NULL;
+	/* Withdraw RX visibility first, then drain any adapter RX work that
+	 * may have snapshotted hdev before this deactivation. Runtime BT disable
+	 * does not necessarily pass through esp_remove_card(), so the ordinary
+	 * physical-unbind RX flush cannot be the only lifetime barrier. */
+	WRITE_ONCE(adapter->hcidev, NULL);
+	if (adapter->if_rx_workqueue)
+		flush_workqueue(adapter->if_rx_workqueue);
 
+	/* Stop HCI producers before the final transport flush. A send callback
+	 * may already have captured drvdata when RX visibility is withdrawn.
+	 * Unregister joins HCI work; ->close() cannot flush after drvdata
+	 * is cleared, so explicitly drain accepted TX afterwards.
+	 */
 	hci_set_drvdata(hdev, NULL);
 	hci_unregister_dev(hdev);
+	esp_if_flush_traffic(adapter, ESP_HCI_IF);
 	hci_free_dev(hdev);
 
 	return 0;
@@ -252,7 +256,10 @@ int esp_init_bt(struct esp_adapter *adapter)
 		return -ENOMEM;
 	}
 
-	adapter->hcidev = hdev;
+	/* Publish HCI RX visibility only once hci_register_dev() succeeds.
+	 * An ESP HCI event may arrive on the adapter RX worker while this
+	 * registration is in progress; delivering it into an unregistered
+	 * hci_dev can corrupt the HCI core's startup/lifetime state. */
 	hci_set_drvdata(hdev, adapter);
 
 	hdev->bus = INVALID_HDEV_BUS;
@@ -275,10 +282,10 @@ int esp_init_bt(struct esp_adapter *adapter)
 		} else if (adapter->if_type == ESP_IF_TYPE_USB) {
 			esp_err("Kernel version does not support HCI over USB BUS\n");
 		} else {
-			esp_err("HCI over expected BUS[%u] is not supported\n", adapter->if_type);
+			esp_adapter_err(adapter, "HCI over expected BUS[%u] is not supported\n",
+				adapter->if_type);
 		}
 		hci_free_dev(hdev);
-		adapter->hcidev = NULL;
 		return -EINVAL;
 	}
 
@@ -306,10 +313,10 @@ int esp_init_bt(struct esp_adapter *adapter)
 	if (ret < 0) {
 		BT_ERR("Can not register HCI device");
 		hci_set_drvdata(hdev, NULL);
-		adapter->hcidev = NULL;
 		hci_free_dev(hdev);
 		return ret;
 	}
 
+	WRITE_ONCE(adapter->hcidev, hdev);
 	return 0;
 }

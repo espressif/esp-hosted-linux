@@ -1,7 +1,8 @@
-# Toolchain and kernel
-CROSS_COMPILE :=
-KERNEL := /lib/modules/$(shell uname -r)/build
-ARCH := $(shell uname -m)
+# Toolchain and kernel. Respect the caller's cross-build environment (or
+# explicit make arguments) rather than silently forcing the host toolchain.
+CROSS_COMPILE ?=
+KERNEL ?= /lib/modules/$(shell uname -r)/build
+ARCH ?= $(shell uname -m)
 
 # Normalize ARCH
 ifeq ($(ARCH), x86_64)
@@ -14,19 +15,25 @@ ifneq ($(filter armv%,$(ARCH)),)
     ARCH := arm
 endif
 
-# Module name (default: sdio)
+# Transport/module selection. "hosted" is the unified multi-adapter driver
+# including full-duplex SPI, SPI-HD/QSPI, SDIO and USB.
 target ?= sdio
-MODULE_NAME := esp32_$(target)
+ifneq ($(filter $(target),spi sdio usb spi_hd hosted),$(target))
+$(error Unsupported transport target=$(target); use spi/sdio/usb/spi_hd/hosted)
+endif
+ifeq ($(target),hosted)
+    MODULE_NAME := esp_hosted
+else
+    MODULE_NAME := esp32_$(target)
+endif
 
 # Device Tree overlay compiler and generated Raspberry Pi SPI overlays.
 DTC ?= dtc
 SPI_DTBOS := spidev_disabler.dtbo overlays/esp32-spi.dtbo overlays/esp32-spi-rpi3b-plus.dtbo overlays/esp32-spi-hd-rpi5.dtbo
 SDIO_DTBOS := overlays/esp32-sdio-pwrseq.dtbo
 
-# Debug and AP support
-# NOTE: use ccflags-y (not EXTRA_CFLAGS) for -D defines. Modern kbuild
-# (kernel 6.x, confirmed on 6.18) ignores EXTRA_CFLAGS, which silently
-# dropped these defines and compiled out the debug stats.
+# AP/debug feature defines belong in ccflags-y so every supported kbuild
+# version receives them consistently.
 CONFIG_DEBUG_LOGS ?= y
 ifeq ($(CONFIG_AP_SUPPORT), y)
     ccflags-y += -DCONFIG_AP_MODE
@@ -38,35 +45,33 @@ endif
 # Source and include paths
 PWD := $(shell pwd)
 ccflags-y += -I$(src) -I$(src)/include
-EXTRA_CFLAGS += -I$(M) -I$(M)/include
 
 # Interface-specific sources
-ifeq ($(target), sdio)
+ifneq ($(filter sdio hosted,$(target)),)
+    ccflags-y += -DESP_BUILD_SDIO
     ccflags-y += -I$(src)/sdio
-    EXTRA_CFLAGS += -I$(M)/sdio
     module_objects += sdio/esp_sdio.o sdio/esp_sdio_api.o
 endif
 
-ifeq ($(target), spi)
+ifneq ($(filter spi hosted,$(target)),)
+    ccflags-y += -DESP_BUILD_SPI
     ccflags-y += -I$(src)/spi
-    EXTRA_CFLAGS += -I$(M)/spi
     module_objects += spi/esp_spi.o
 endif
 
-ifeq ($(target), spi_hd)
-    ccflags-y += -I$(src)/spi_hd
-    EXTRA_CFLAGS += -I$(M)/spi_hd
-    module_objects += spi_hd/esp_spi_hd.o
-endif
-
-ifeq ($(target), usb)
+ifneq ($(filter usb hosted,$(target)),)
+    ccflags-y += -DESP_BUILD_USB
     ccflags-y += -I$(src)/usb
-    EXTRA_CFLAGS += -I$(M)/usb
     module_objects += usb/esp_usb.o
 endif
 
+ifneq ($(filter spi_hd hosted,$(target)),)
+    ccflags-y += -I$(src)/spi_hd -DESP_BUILD_SPI_HD
+    module_objects += spi_hd/esp_spi_hd.o
+endif
+
 # Common source files
-module_objects += esp_bt.o esp_rcp.o main.o esp_cmd.o esp_utils.o esp_cfg80211.o esp_stats.o esp_debugfs.o esp_log.o
+module_objects += esp_transport.o esp_boot.o esp_ota.o esp_bt.o esp_rcp.o main.o esp_cmd.o esp_utils.o esp_cfg80211.o esp_stats.o esp_debugfs.o esp_log.o
 CFLAGS_esp_log.o = -DDEBUG
 
 # Module build rules
@@ -75,13 +80,18 @@ $(MODULE_NAME)-y := $(module_objects)
 
 # Build targets
 .DELETE_ON_ERROR:
-.PHONY: all incremental clean check spi-dtbo sdio-dtbo
+.PHONY: all incremental clean check source-check spi-dtbo sdio-dtbo
 
-all: clean
+# Preserve kbuild's object cache and .cmd dependency signatures on rebuilds.
+# Run 'make clean' explicitly when changing kernel/toolchain or requiring a reset.
+all:
 	$(MAKE) ARCH=$(ARCH) CROSS_COMPILE=$(CROSS_COMPILE) -C $(KERNEL) M=$(PWD) modules
 
-incremental:
-	$(MAKE) ARCH=$(ARCH) CROSS_COMPILE=$(CROSS_COMPILE) -C $(KERNEL) M=$(PWD) modules
+incremental: all
+
+# Source-only check: does not build modules, start CI or modify kernel caches.
+source-check:
+	python3 scripts/multi-slave-source-check.py
 
 spi-dtbo: $(SPI_DTBOS)
 
@@ -93,13 +103,13 @@ spidev_disabler.dtbo: spidev_disabler.dts
 overlays/esp32-spi.dtbo: overlays/esp32-spi.dts
 	$(DTC) -@ -I dts -O dtb -o $@ $<
 
+overlays/esp32-spi-hd-rpi5.dtbo: overlays/esp32-spi-hd-rpi5.dts
+	$(DTC) -@ -I dts -O dtb -o $@ $<
+
 overlays/esp32-spi-rpi3b-plus.dtbo: overlays/esp32-spi-rpi3b-plus.dts
 	$(DTC) -@ -I dts -O dtb -o $@ $<
 
 overlays/esp32-sdio-pwrseq.dtbo: overlays/esp32-sdio-pwrseq.dts
-	$(DTC) -@ -I dts -O dtb -o $@ $<
-
-overlays/esp32-spi-hd-rpi5.dtbo: overlays/esp32-spi-hd-rpi5.dts
 	$(DTC) -@ -I dts -O dtb -o $@ $<
 
 clean:

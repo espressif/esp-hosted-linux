@@ -68,23 +68,30 @@ struct sk_buff_head {
     unsigned int count;
 };
 
-static struct {
+struct esp_spi_context {
     struct esp_adapter *adapter;
     struct sk_buff_head rx_q[MAX_PRIORITY_QUEUES];
-} spi_context;
-
-static u8 data_path = 1;
+    u8 data_path;
+    unsigned long spi_flags;
+};
+static struct esp_spi_context spi_context;
+#define ESP_SPI_BOOT_RESCUE 0
+#define READ_ONCE(v) (v)
+#define unlikely(v) (v)
+static size_t skb_headlen(const struct sk_buff *skb) { return skb->len; }
 static unsigned int g_boot_rescue_retired;
 static unsigned int g_rcp_fail_count;
 static unsigned int g_new_pkt_intr_count;
 
-static void esp_spi_retire_boot_rescue(void)
+static void clear_bit(unsigned int bit, unsigned long *flags)
 {
+    *flags &= ~(1UL << bit);
     g_boot_rescue_retired++;
 }
 
-static void esp_spi_fail_rcp_rx(const char *reason)
+static void esp_spi_fail_rcp_rx(struct esp_spi_context *context, const char *reason)
 {
+    assert(context == &spi_context);
     (void)reason;
     g_rcp_fail_count++;
 }
@@ -158,22 +165,26 @@ static void test_command_parser(void)
     u16 seq = 0;
     h->packet_type = PACKET_TYPE_COMMAND_REQUEST;
     h->offset = sizeof(*h);
+    h->len = sizeof(*cmd);
     cmd->cmd_code = CMD_SCAN_REQUEST;
     cmd->seq_num = 0x1234;
-    assert(esp_spi_get_cmd_info(&skb, &opcode, &seq));
+    assert(esp_tx_get_cmd_info(&skb, &opcode, &seq));
     assert(opcode == CMD_SCAN_REQUEST && seq == 0x1234);
-    assert(esp_spi_get_cmd_info(&skb, NULL, NULL));
+    assert(esp_tx_get_cmd_info(&skb, NULL, NULL));
     skb.len = sizeof(*h) - 1;
-    assert(!esp_spi_get_cmd_info(&skb, &opcode, &seq));
+    assert(!esp_tx_get_cmd_info(&skb, &opcode, &seq));
     skb.len = sizeof(*h) + sizeof(*cmd) - 1;
-    assert(!esp_spi_get_cmd_info(&skb, &opcode, &seq));
+    assert(!esp_tx_get_cmd_info(&skb, &opcode, &seq));
     skb.len = sizeof(*h) + sizeof(*cmd);
     h->packet_type = PACKET_TYPE_DATA;
-    assert(!esp_spi_get_cmd_info(&skb, &opcode, &seq));
+    assert(!esp_tx_get_cmd_info(&skb, &opcode, &seq));
     h->packet_type = PACKET_TYPE_COMMAND_REQUEST;
+    h->len = sizeof(*cmd) - 1;
+    assert(!esp_tx_get_cmd_info(&skb, &opcode, &seq));
+    h->len = sizeof(*cmd);
     h->offset = 65535;
-    assert(!esp_spi_get_cmd_info(&skb, &opcode, &seq));
-    assert(!esp_spi_get_cmd_info(NULL, &opcode, &seq));
+    assert(!esp_tx_get_cmd_info(&skb, &opcode, &seq));
+    assert(!esp_tx_get_cmd_info(NULL, &opcode, &seq));
 }
 
 static void test_stateful_classifier(void)
@@ -182,17 +193,17 @@ static void test_stateful_classifier(void)
     struct esp_payload_header *h = (struct esp_payload_header *)data;
     struct sk_buff skb = {.data = data, .len = sizeof(*h)};
     h->if_type = ESP_HCI_IF;
-    assert(esp_spi_is_stateful_packet(&skb));
+    assert(esp_tx_is_stateful_packet(&skb));
     h->if_type = ESP_RCP_IF;
-    assert(esp_spi_is_stateful_packet(&skb));
+    assert(esp_tx_is_stateful_packet(&skb));
     h->if_type = ESP_STA_IF;
-    assert(!esp_spi_is_stateful_packet(&skb));
+    assert(!esp_tx_is_stateful_packet(&skb));
     h->if_type = ESP_AP_IF;
-    assert(!esp_spi_is_stateful_packet(&skb));
+    assert(!esp_tx_is_stateful_packet(&skb));
     skb.len--;
     h->if_type = ESP_HCI_IF;
-    assert(!esp_spi_is_stateful_packet(&skb));
-    assert(!esp_spi_is_stateful_packet(NULL));
+    assert(!esp_tx_is_stateful_packet(&skb));
+    assert(!esp_tx_is_stateful_packet(NULL));
 }
 
 static void test_exact_dummy_rx_sentinel(void)
@@ -327,7 +338,8 @@ static void test_bootstrap_frame_valid_contracts(void)
 static void reset_rx_harness_state(void)
 {
     memset(&spi_context, 0, sizeof(spi_context));
-    data_path = 1;
+    spi_context.data_path = 1;
+    spi_context.spi_flags = 1UL << ESP_SPI_BOOT_RESCUE;
     g_boot_rescue_retired = 0;
     g_rcp_fail_count = 0;
     g_new_pkt_intr_count = 0;
@@ -347,7 +359,7 @@ static void test_process_rx_buf_boot_and_internal_validation(void)
     frame_len = build_bootup_frame(frame, PACKET_TYPE_EVENT, 4, cap_no_csum);
     skb.data = frame;
     skb.len = SPI_BUF_SIZE;
-    assert(process_rx_buf(&skb, true) == 0);
+    assert(process_rx_buf(&spi_context, &skb, true) == 0);
     assert(skb.len == frame_len);
     assert(g_boot_rescue_retired == 1);
     assert(g_rcp_fail_count == 0);
@@ -363,7 +375,7 @@ static void test_process_rx_buf_boot_and_internal_validation(void)
     assert(hdr->if_type == ESP_INTERNAL_IF && hdr->if_num == 8);
     skb.data = frame;
     skb.len = SPI_BUF_SIZE;
-    assert(process_rx_buf(&skb, true) == -EINVAL);
+    assert(process_rx_buf(&spi_context, &skb, true) == -EINVAL);
     assert(g_boot_rescue_retired == 0);
     assert(g_rcp_fail_count == 1);
     assert(spi_context.rx_q[PRIO_Q_HIGH].count == 0);
@@ -376,7 +388,7 @@ static void test_process_rx_buf_boot_and_internal_validation(void)
     hdr->packet_type = PACKET_TYPE_COMMAND_REQUEST;
     skb.data = frame;
     skb.len = SPI_BUF_SIZE;
-    assert(process_rx_buf(&skb, true) == -EINVAL);
+    assert(process_rx_buf(&spi_context, &skb, true) == -EINVAL);
     assert(g_boot_rescue_retired == 0);
     assert(g_rcp_fail_count == 1);
     assert(spi_context.rx_q[PRIO_Q_HIGH].count == 0);
@@ -387,7 +399,7 @@ static void test_process_rx_buf_boot_and_internal_validation(void)
     hdr->len += 1;
     skb.data = frame;
     skb.len = SPI_BUF_SIZE;
-    assert(process_rx_buf(&skb, true) == -EINVAL);
+    assert(process_rx_buf(&spi_context, &skb, true) == -EINVAL);
     assert(g_boot_rescue_retired == 0);
     assert(spi_context.rx_q[PRIO_Q_HIGH].count == 0);
 
@@ -397,7 +409,7 @@ static void test_process_rx_buf_boot_and_internal_validation(void)
     ((struct esp_internal_bootup_event *)(frame + sizeof(*hdr)))->header.len += 1;
     skb.data = frame;
     skb.len = SPI_BUF_SIZE;
-    assert(process_rx_buf(&skb, true) == -EINVAL);
+    assert(process_rx_buf(&spi_context, &skb, true) == -EINVAL);
     assert(g_boot_rescue_retired == 0);
     assert(spi_context.rx_q[PRIO_Q_HIGH].count == 0);
 
@@ -407,7 +419,7 @@ static void test_process_rx_buf_boot_and_internal_validation(void)
     frame[sizeof(*hdr)] ^= 0x01U;
     skb.data = frame;
     skb.len = SPI_BUF_SIZE;
-    assert(process_rx_buf(&skb, true) == -EINVAL);
+    assert(process_rx_buf(&spi_context, &skb, true) == -EINVAL);
     assert(g_boot_rescue_retired == 0);
     assert(spi_context.rx_q[PRIO_Q_HIGH].count == 0);
 
@@ -419,7 +431,7 @@ static void test_process_rx_buf_boot_and_internal_validation(void)
     hdr->len = 0;
     skb.data = frame;
     skb.len = SPI_BUF_SIZE;
-    assert(process_rx_buf(&skb, true) == -EINVAL);
+    assert(process_rx_buf(&spi_context, &skb, true) == -EINVAL);
     assert(g_rcp_fail_count == 1);
     assert(spi_context.rx_q[PRIO_Q_LOW].count == 0);
 
@@ -430,7 +442,7 @@ static void test_process_rx_buf_boot_and_internal_validation(void)
     hdr->if_num = 0xf;
     skb.data = frame;
     skb.len = SPI_BUF_SIZE;
-    assert(process_rx_buf(&skb, true) == -ENODATA);
+    assert(process_rx_buf(&spi_context, &skb, true) == -ENODATA);
     assert(g_rcp_fail_count == 0);
 }
 

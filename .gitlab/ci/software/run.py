@@ -10,7 +10,8 @@ import subprocess
 import sys
 import xml.etree.ElementTree as ET
 
-SUITES = ("source_contracts", "shared_wire_abi_native", "sdio_production_rx_counter",
+SUITES = ("source_contracts", "multi_slave_source_contracts",
+          "shared_wire_abi_native", "sdio_production_rx_counter",
           "usb_production_stream_parser", "spi_hd_production_ack", "spi_production_parser")
 
 BACKEND_SUITES = {"sdio": "sdio_production_rx_counter",
@@ -52,6 +53,7 @@ def main():
     exe = out / "wire-abi"
     commands = {
         "source_contracts": [sys.executable, "-m", "unittest", "discover", "-s", "tests/software", "-p", "test_*.py", "-v"],
+        "multi_slave_source_contracts": [sys.executable, "host/scripts/multi-slave-source-check.py"],
         "shared_wire_abi_native": compiler + flags + ["-I", "host/include", "tests/software/wire_abi.c", "-o", str(exe)],
         "sdio_production_rx_counter": [sys.executable, ".gitlab/ci/software/run_sdio_logic.py", "--out", str(out)],
         "usb_production_stream_parser": [sys.executable, ".gitlab/ci/software/run_usb_parser.py", "--out", str(out)],

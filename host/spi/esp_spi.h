@@ -8,30 +8,44 @@
 #define _ESP_SPI_H_
 
 #include "esp.h"
+#include <linux/mutex.h>
+#include <linux/atomic.h>
+#include <linux/list.h>
 
 #define SPI_BUF_SIZE            1600
 
 struct gpio_desc;
 
 enum spi_flags_e {
-	ESP_SPI_BUS_CLAIMED,
-	ESP_SPI_BUS_SET,
-	ESP_SPI_GPIO_HS_REQUESTED,
 	ESP_SPI_GPIO_HS_IRQ_DONE,
-	ESP_SPI_GPIO_DR_REQUESTED,
 	ESP_SPI_GPIO_DR_IRQ_DONE,
-	ESP_SPI_DATAPATH_OPEN,
-	ESP_SPI_RESETTING,
+	ESP_SPI_BOOT_RESCUE,
 };
 
 struct esp_spi_context {
+	struct list_head             binding_node;
+	struct spi_device           *binding_spi;
+	bool                         binding_claimed;
 	struct esp_adapter          *adapter;
+	/* Datapath and controller CS policy belong to this SPI binding. */
+	u8                           data_path;
+	bool                         cs_change;
+	/* Restore the controller's pre-bind settings on physical unbind. */
+	u32                          original_speed_hz;
+	u32                          original_mode;
+	u8                           original_bits_per_word;
+	bool                         spi_setup_attempted;
+	atomic_t                     tx_pending;
+	atomic_t                     handshake_generation;
+	struct mutex                 reset_lock;
+	atomic_t                     reboot_cmd_seq;
 	struct spi_device           *esp_spi_dev;
 	struct sk_buff_head         tx_q[MAX_PRIORITY_QUEUES];
 	struct sk_buff_head         rx_q[MAX_PRIORITY_QUEUES];
 	struct workqueue_struct     *spi_workqueue;
 	struct work_struct          spi_work;
 	struct work_struct          reset_work;
+	u32                         reset_attempt_id;
 	struct workqueue_struct     *nw_cmd_reinit_workqueue;
 	struct work_struct          nw_cmd_reinit_work;
 	struct gpio_desc            *reset_gpio;

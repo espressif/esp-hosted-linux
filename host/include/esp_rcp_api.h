@@ -4,6 +4,8 @@
 
 #include "esp.h"
 
+int esp_rcp_ref_init(struct esp_adapter *adapter);
+void esp_rcp_ref_destroy(struct esp_adapter *adapter);
 int esp_init_rcp(struct esp_adapter *adapter);
 void esp_rcp_note_boot_event(struct esp_adapter *adapter, bool active_on_boot);
 bool esp_rcp_fail_closed_required(struct esp_adapter *adapter);
