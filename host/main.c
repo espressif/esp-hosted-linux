@@ -1122,6 +1122,9 @@ module_param_cb(ota_file, &ota_file_param_ops, NULL, S_IWUSR);
 MODULE_PARM_DESC(ota_file,
 		 "Runtime OTA path; requires exactly one ready binding; use per-device sysfs for multiple adapters");
 
+module_param_string(fw_version, version_str, sizeof(version_str), 0444);
+MODULE_PARM_DESC(fw_version, "Firmware release reported by the ESP at boot-up");
+
 module_param_cb(radio_service, &radio_service_param_ops, NULL, 0644);
 MODULE_PARM_DESC(radio_service,
 		 "Secondary radio services: none, bt, 154, or bt+154 (runtime selectable)");
