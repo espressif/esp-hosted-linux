@@ -4,19 +4,7 @@ ESP-Hosted exposes Linux Wi-Fi monitor mode through cfg80211. Captured frames us
 
 ## Supported targets and transports
 
-Monitor RX is implemented in the common Wi-Fi firmware/host path and is available for the Wi-Fi-capable product configurations built by this repository:
-
-| ESP target | Monitor-capable hosted transports |
-|---|---|
-| ESP32 | SDIO, SPI |
-| ESP32-S2 | SPI |
-| ESP32-S3 | SPI |
-| ESP32-S31 | SPI, USB |
-| ESP32-C2 | SPI |
-| ESP32-C3 | SPI |
-| ESP32-C5 | SDIO, SPI |
-| ESP32-C6 | SDIO, SPI |
-| ESP32-C61 | SDIO, SPI |
+Monitor RX uses the common Wi-Fi firmware and host paths. It can use any of the four Hosted transports on a supported target. See [Supported hardware](../reference/supported-hardware.md) for available transports.
 
 A target advertises `NL80211_IFTYPE_MONITOR` only when the connected firmware reports the Hosted monitor capability.
 

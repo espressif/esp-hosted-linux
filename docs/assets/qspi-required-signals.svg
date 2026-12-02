@@ -1,0 +1,118 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="1222" viewBox="0 0 1120 1222" role="img" aria-labelledby="title desc">
+  <title id="title">SPI-HD / QSPI wiring including additional GPIOs</title>
+  <desc id="desc">Host and ESP bus wiring, required active-low EN, target-specific boot straps, ground, reset-time pin levels and electrical notes. Shared pins require reset-time ownership control.</desc>
+  <defs><marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse"><path d="M0 0 L7 3.5 L0 7 Z" fill="#334155"/></marker><marker id="bootarrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto-start-reverse"><path d="M0 0 L7 3.5 L0 7 Z" fill="#9a3412"/></marker></defs>
+  <style>.title{font:700 24px sans-serif;fill:#0f172a}.heading{font:700 18px sans-serif;fill:#0f172a}.body{font:16px sans-serif;fill:#1e293b}.small{font:14px sans-serif;fill:#334155}.boot{font:700 16px sans-serif;fill:#9a3412}.pin{font:15px monospace;fill:#1e293b}.wire{stroke:#334155;stroke-width:2;fill:none}.ctrl{stroke:#9a3412;stroke-width:2.5;fill:none}</style>
+  <rect width="1120" height="1222" fill="#fff"/>
+  <text x="24" y="36" class="title" text-anchor="start">SPI-HD / QSPI wiring — bus and additional GPIOs</text>
+  <rect x="24" y="60" width="234" height="446" rx="8" fill="#f1f5f9" stroke="#94a3b8"/>
+  <rect x="862" y="60" width="234" height="446" rx="8" fill="#f1f5f9" stroke="#94a3b8"/>
+  <text x="141" y="87" class="heading" text-anchor="middle">Linux host</text>
+  <text x="141" y="106" class="small" text-anchor="middle">Quad SPI + GPIOs</text>
+  <text x="979" y="87" class="heading" text-anchor="middle">ESP device</text>
+  <text x="979" y="106" class="small" text-anchor="middle">Use target pin table</text>
+  <path class="wire" d="M258 130 H862" marker-end="url(#arrow)"/>
+  <rect x="510" y="117" width="100" height="25" fill="#fff"/>
+  <text x="560" y="135" class="body" text-anchor="middle">SCLK</text>
+  <path class="wire" d="M258 166 H862" marker-end="url(#arrow)"/>
+  <rect x="490" y="153" width="140" height="25" fill="#fff"/>
+  <text x="560" y="171" class="body" text-anchor="middle">CS (active low)</text>
+  <path class="wire" d="M258 202 H862" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <rect x="510" y="189" width="100" height="25" fill="#fff"/>
+  <text x="560" y="207" class="body" text-anchor="middle">D0</text>
+  <path class="wire" d="M258 238 H862" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <rect x="510" y="225" width="100" height="25" fill="#fff"/>
+  <text x="560" y="243" class="body" text-anchor="middle">D1</text>
+  <path class="wire" d="M258 274 H862" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <rect x="510" y="261" width="100" height="25" fill="#fff"/>
+  <text x="560" y="279" class="body" text-anchor="middle">D2</text>
+  <path class="wire" d="M258 310 H862" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <rect x="510" y="297" width="100" height="25" fill="#fff"/>
+  <text x="560" y="315" class="body" text-anchor="middle">D3</text>
+  <path class="wire" d="M258 346 H862" marker-start="url(#arrow)"/>
+  <rect x="454" y="333" width="212" height="25" fill="#fff"/>
+  <text x="560" y="351" class="body" text-anchor="middle">Data Ready (active high)</text>
+  <path class="wire" d="M258 382 H862" marker-start="url(#arrow)" stroke-dasharray="6 4"/>
+  <rect x="430" y="369" width="260" height="25" fill="#fff"/>
+  <text x="560" y="387" class="body" text-anchor="middle">Handshake (SPI only)</text>
+  <g transform="translate(0 36)">
+  <path class="ctrl" d="M258 382 H862" marker-end="url(#bootarrow)"/>
+  <rect x="458" y="369" width="204" height="25" fill="#fff"/>
+  <text x="560" y="387" class="boot" text-anchor="middle">EN / reset (active low)</text>
+  <text x="141" y="387" class="boot" text-anchor="middle">Reset output</text>
+  <text x="979" y="387" class="boot" text-anchor="middle">EN / CHIP_PU</text>
+  <path class="ctrl" d="M258 414 H862" marker-end="url(#bootarrow)"/>
+  <path class="ctrl" d="M258 422 H862" marker-end="url(#bootarrow)"/>
+  <rect x="414" y="405" width="292" height="25" fill="#fff"/>
+  <text x="560" y="423" class="boot" text-anchor="middle">Additional GPIOs (see table)</text>
+  <text x="141" y="423" class="boot" text-anchor="middle">GPIO / strap circuit</text>
+  <text x="979" y="423" class="boot" text-anchor="middle">See pins below</text>
+  <path class="wire" d="M258 454 H862"/>
+  <rect x="510" y="441" width="100" height="25" fill="#fff"/>
+  <text x="560" y="459" class="body" text-anchor="middle">GND</text>
+  <text x="24" y="494" class="small" text-anchor="start">One net per ESP GPIO; shared straps reuse bus/sideband nets through pinctrl or isolation. Follow the module power circuit.</text>
+  <text x="24" y="515" class="small" text-anchor="start">Maintain strap setup/hold times at reset. Prevent contention on shared nets.</text>
+  <text x="24" y="541" class="heading" text-anchor="start">Additional GPIOs to route (EN is required for every target)</text>
+  <rect x="24" y="553" width="1072" height="30" fill="#e2e8f0"/>
+  <text x="36" y="573" class="small" text-anchor="start">ESP target</text>
+  <text x="312" y="573" class="small" text-anchor="start">GPIO connections</text>
+  <text x="907" y="573" class="small" text-anchor="start">Normal flash boot</text>
+  <rect x="24" y="586" width="1072" height="34" fill="#f8fafc"/>
+  <text x="36" y="608" class="body" text-anchor="start">ESP32-C2/C3</text>
+  <text x="312" y="608" class="pin" text-anchor="start">C2: GPIO8/9/3; C3: GPIO8/9/3/2</text>
+  <text x="907" y="608" class="pin" text-anchor="start">GPIO9=1</text>
+  <rect x="24" y="620" width="1072" height="34" fill="#f1f5f9"/>
+  <text x="36" y="642" class="body" text-anchor="start">ESP32-C5</text>
+  <text x="312" y="642" class="pin" text-anchor="start">GPIO26, GPIO27, GPIO28</text>
+  <text x="907" y="642" class="pin" text-anchor="start">GPIO28=1</text>
+  <rect x="24" y="654" width="1072" height="34" fill="#f8fafc"/>
+  <text x="36" y="676" class="body" text-anchor="start">ESP32-C6/C61</text>
+  <text x="312" y="676" class="pin" text-anchor="start">GPIO8, GPIO9</text>
+  <text x="907" y="676" class="pin" text-anchor="start">GPIO9=1</text>
+  <rect x="24" y="688" width="1072" height="34" fill="#f1f5f9"/>
+  <text x="36" y="710" class="body" text-anchor="start">ESP32-S2</text>
+  <text x="312" y="710" class="pin" text-anchor="start">GPIO0, GPIO46</text>
+  <text x="907" y="710" class="pin" text-anchor="start">GPIO0=1</text>
+  <rect x="24" y="722" width="1072" height="34" fill="#f8fafc"/>
+  <text x="36" y="744" class="body" text-anchor="start">ESP32-S3</text>
+  <text x="312" y="744" class="pin" text-anchor="start">GPIO0, GPIO46, GPIO1, GPIO2</text>
+  <text x="907" y="744" class="pin" text-anchor="start">GPIO0=1</text>
+  <rect x="24" y="756" width="1072" height="34" fill="#f1f5f9"/>
+  <text x="36" y="778" class="body" text-anchor="start">ESP32-S31</text>
+  <text x="312" y="778" class="pin" text-anchor="start">GPIO60, GPIO61</text>
+  <text x="907" y="778" class="pin" text-anchor="start">GPIO61=1</text>
+  <text x="24" y="812" class="heading" text-anchor="start">Pull-up footprints (10 kΩ to VDD_IO when populated)</text>
+  <path class="wire" d="M240 836 H880"/>
+  <text x="225" y="840" class="small" text-anchor="end">VDD_IO</text>
+  <path class="wire" d="M300 836 V850 M300 874 V888"/>
+  <rect x="294" y="850" width="12" height="24" fill="white" stroke="#334155" stroke-width="1.5"/>
+  <text x="312" y="866" class="small" text-anchor="start">10 kΩ</text>
+  <text x="300" y="903" class="small" text-anchor="middle">CS</text>
+  <path class="wire" d="M430 836 V850 M430 874 V888"/>
+  <rect x="424" y="850" width="12" height="24" fill="white" stroke="#334155" stroke-width="1.5"/>
+  <text x="442" y="866" class="small" text-anchor="start">10 kΩ</text>
+  <text x="430" y="903" class="small" text-anchor="middle">D0</text>
+  <path class="wire" d="M560 836 V850 M560 874 V888"/>
+  <rect x="554" y="850" width="12" height="24" fill="white" stroke="#334155" stroke-width="1.5"/>
+  <text x="572" y="866" class="small" text-anchor="start">10 kΩ</text>
+  <text x="560" y="903" class="small" text-anchor="middle">D1</text>
+  <path class="wire" d="M690 836 V850 M690 874 V888"/>
+  <rect x="684" y="850" width="12" height="24" fill="white" stroke="#334155" stroke-width="1.5"/>
+  <text x="702" y="866" class="small" text-anchor="start">10 kΩ</text>
+  <text x="690" y="903" class="small" text-anchor="middle">D2</text>
+  <path class="wire" d="M820 836 V850 M820 874 V888"/>
+  <rect x="814" y="850" width="12" height="24" fill="white" stroke="#334155" stroke-width="1.5"/>
+  <text x="832" y="866" class="small" text-anchor="start">10 kΩ</text>
+  <text x="820" y="903" class="small" text-anchor="middle">D3</text>
+  <text x="24" y="928" class="small" text-anchor="start">C5/C6/C61: populate all five. C2/C3: populate CS and D1. S2/S3/S31: populate CS only.</text>
+  <text x="24" y="949" class="small" text-anchor="start">Provide footprints for all five; leave other resistors unpopulated. No pull-ups on SCLK, Handshake or Data Ready.</text>
+  <text x="24" y="980" class="heading" text-anchor="start">Wiring notes</text>
+  <text x="24" y="1005" class="small" text-anchor="start">Handshake is SPI-only. C2/C3: pull GPIO2/D1 high; C3: provide reset-time control.</text>
+  <text x="24" y="1029" class="small" text-anchor="start">C5/C6/C61: fit SDIO pull-ups on CMD/DAT0–DAT3.</text>
+  <text x="24" y="1053" class="small" text-anchor="start">Preserve datasheet-specified reset-time bias on shared and strapping GPIOs.</text>
+  <text x="24" y="1077" class="small" text-anchor="start">C3 GPIO3/Data Ready and GPIO8/Handshake are straps; C2 GPIO3/Handshake is a strap.</text>
+  <text x="24" y="1101" class="small" text-anchor="start">C2 GPIO1/Data Ready may pulse low at power-up; wait for valid runtime readiness.</text>
+  <text x="24" y="1142" class="small" text-anchor="start">S31: check module pinout and IO supply voltage.</text>
+  <text x="24" y="1168" class="small" text-anchor="start">Preserve the module-defined normal-boot bias. See Hardware setup for GPIO tables and electrical constraints.</text>
+  </g>
+</svg>

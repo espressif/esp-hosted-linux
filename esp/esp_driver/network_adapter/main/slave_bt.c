@@ -21,6 +21,7 @@
 #include "soc/lldesc.h"
 #include "esp_bt.h"
 #include "esp_log.h"
+#include "esp_idf_version.h"
 #include "slave_bt.h"
 
 #if defined(CONFIG_IDF_TARGET_ESP32C3) || defined(CONFIG_IDF_TARGET_ESP32S3)
@@ -296,27 +297,42 @@ static void init_uart(void)
     gpio_config(&io_input_conf);
 
     ESP_ERROR_CHECK(uart_set_pin(BLUETOOTH_UART, BT_TX_PIN,
-                                 BT_RX_PIN, BT_RTS_PIN, BT_CTS_PIN));
+                                 BT_RX_PIN, BT_UART_RTS_ARG, BT_UART_CTS_ARG));
+#if BT_UART_FLOWCTRL
     ESP_LOGI(BT_TAG, "UART Pins: Tx:%u Rx:%u RTS:%u CTS:%u",
              BT_TX_PIN, BT_RX_PIN, BT_RTS_PIN, BT_CTS_PIN);
+#else
+    ESP_LOGI(BT_TAG, "UART Pins: Tx:%u Rx:%u (no flow control)",
+             BT_TX_PIN, BT_RX_PIN);
+#endif
 
     // configure UART1
     ESP_LOGI(BT_TAG, "baud rate for HCI uart :: %d\n",
-             CONFIG_EXAMPLE_HCI_UART_BAUDRATE);
+             CONFIG_ESP_HOSTED_BT_HCI_UART_BAUD);
 
     uart_config_t uart_config = {
-        .baud_rate = CONFIG_EXAMPLE_HCI_UART_BAUDRATE,
+        .baud_rate = CONFIG_ESP_HOSTED_BT_HCI_UART_BAUD,
 
         .data_bits = UART_DATA_8_BITS,
         .parity = UART_PARITY_DISABLE,
         .stop_bits = UART_STOP_BITS_1,
+#if BT_UART_FLOWCTRL
         .flow_ctrl = UART_HW_FLOWCTRL_CTS_RTS,
         .rx_flow_ctrl_thresh = UART_RX_THRS,
+#else
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+        .rx_flow_ctrl_thresh = 0,
+#endif
         .source_clk = UART_SCLK_APB,
     };
     ESP_ERROR_CHECK(uart_param_config(BLUETOOTH_UART, &uart_config));
 
     // install DMA driver
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)
+    gdma_channel_alloc_config_t channel_config = {0};
+    ESP_ERROR_CHECK(gdma_new_ahb_channel(&channel_config,
+                                         &s_tx_channel, &s_rx_channel));
+#else
     gdma_channel_alloc_config_t tx_channel_config = {
         .flags.reserve_sibling = 1,
         .direction = GDMA_CHANNEL_DIRECTION_TX,
@@ -327,6 +343,7 @@ static void init_uart(void)
         .sibling_chan = s_tx_channel,
     };
     ESP_ERROR_CHECK(gdma_new_ahb_channel(&rx_channel_config, &s_rx_channel));
+#endif
 
     gdma_connect(s_tx_channel, GDMA_MAKE_TRIGGER(GDMA_TRIG_PERIPH_UHCI, 0));
     gdma_connect(s_rx_channel, GDMA_MAKE_TRIGGER(GDMA_TRIG_PERIPH_UHCI, 0));
@@ -371,9 +388,14 @@ static void init_uart(void)
     periph_module_reset(PERIPH_UHCI0_MODULE);
 
     ESP_ERROR_CHECK(uart_set_pin(BLUETOOTH_UART, BT_TX_PIN,
-                                 BT_RX_PIN, BT_RTS_PIN, BT_CTS_PIN));
+                                 BT_RX_PIN, BT_UART_RTS_ARG, BT_UART_CTS_ARG));
+#if BT_UART_FLOWCTRL
     ESP_LOGI(BT_TAG, "UART Pins: Tx:%u Rx:%u RTS:%u CTS:%u",
              BT_TX_PIN, BT_RX_PIN, BT_RTS_PIN, BT_CTS_PIN);
+#else
+    ESP_LOGI(BT_TAG, "UART Pins: Tx:%u Rx:%u (no flow control)",
+             BT_TX_PIN, BT_RX_PIN);
+#endif
 
 }
 #elif defined(CONFIG_IDF_TARGET_ESP32C2) || defined(CONFIG_IDF_TARGET_ESP32C6) || defined(CONFIG_IDF_TARGET_ESP32C5) || defined(CONFIG_IDF_TARGET_ESP32C61)
@@ -381,13 +403,19 @@ static void init_uart(void)
 {
     ESP_LOGD(BT_TAG, "Set-up BLE for ESP32-C2/C5/C6/C61");
 
-    ESP_LOGI(BT_TAG, "UART Pins: Tx:%u Rx:%u", BT_TX_PIN, BT_RX_PIN);
+#if BT_UART_FLOWCTRL
+    ESP_LOGI(BT_TAG, "UART Pins: Tx:%u Rx:%u RTS:%u CTS:%u",
+             BT_TX_PIN, BT_RX_PIN, BT_RTS_PIN, BT_CTS_PIN);
+#else
+    ESP_LOGI(BT_TAG, "UART Pins: Tx:%u Rx:%u (no flow control)",
+             BT_TX_PIN, BT_RX_PIN);
+#endif
 }
 #elif defined(CONFIG_IDF_TARGET_ESP32S31)
 static void init_uart(void)
 {
     /* ESP-IDF owns the S31 HCI UART transport; Hosted only reports its wiring. */
-#ifdef CONFIG_BT_CTRL_HCI_UART_FLOWCTRL
+#if BT_UART_FLOWCTRL
     ESP_LOGI(BT_TAG, "HCI UART%d baud=%d Tx:%u Rx:%u RTS:%u CTS:%u",
              BLUETOOTH_UART, CONFIG_BT_CTRL_HCI_UART_BAUD,
              BT_TX_PIN, BT_RX_PIN, BT_RTS_PIN, BT_CTS_PIN);
@@ -417,6 +445,28 @@ esp_err_t initialise_bluetooth(void)
         ESP_LOGE(BT_TAG, "Bluetooth controller init failed: %s", esp_err_to_name(ret));
         return ret;
     }
+
+#if defined(BLUETOOTH_UART) && BT_UART_FLOWCTRL && \
+    (defined(CONFIG_IDF_TARGET_ESP32C2) || defined(CONFIG_IDF_TARGET_ESP32C5) || \
+     defined(CONFIG_IDF_TARGET_ESP32C6) || defined(CONFIG_IDF_TARGET_ESP32C61) || \
+     defined(CONFIG_IDF_TARGET_ESP32S31))
+    /*
+     * ESP-IDF v6.1's NimBLE-controller and generic BTDM HCI-UART drivers
+     * store hardware flow control as a boolean and assign it directly to
+     * uart_config_t::flow_ctrl. uart_hw_flowcontrol_t value 1 is RTS-only;
+     * full four-wire HCI requires UART_HW_FLOWCTRL_CTS_RTS (3). These IDF
+     * drivers finish UART configuration during esp_bt_controller_init(), so
+     * correct the hardware mode here before enabling the controller.
+     */
+    ret = uart_set_hw_flow_ctrl(BLUETOOTH_UART, UART_HW_FLOWCTRL_CTS_RTS,
+                                UART_HW_FIFO_LEN(BLUETOOTH_UART) - 1);
+    if (ret != ESP_OK) {
+        ESP_LOGE(BT_TAG, "Failed to enable HCI UART CTS/RTS flow control: %s",
+                 esp_err_to_name(ret));
+        esp_bt_controller_deinit();
+        return ret;
+    }
+#endif
 
 #if BLUETOOTH_BLE
     ret = esp_bt_controller_enable(ESP_BT_MODE_BLE);

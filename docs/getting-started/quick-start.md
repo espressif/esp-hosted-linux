@@ -1,17 +1,15 @@
 # Quick start
 
-This walkthrough is platform-neutral. ESP-Hosted-Linux needs a Linux host with the selected SDIO, SPI, or USB controller, required GPIOs, and a kernel build environment. Platform-specific bus, pinctrl, and device-tree integration is covered in [Porting](../porting.md).
+Use a Linux host with the selected SDIO, SPI, SPI-HD/QSPI or USB controller and the required GPIOs. See [Porting](../porting.md) for platform-specific bus, pinctrl and Device Tree setup.
 
 ## Before you start
 
 You need:
 
-- a supported ESP target and SDIO, SPI, or USB transport
+- a supported ESP target and transport
 - a Linux host with a compiler, `make`, and headers/build tree for its running kernel
-- for SDIO, the bus wiring and any platform-specific power-sequence/reset signal required before enumeration
-- for SPI, assigned and connected **Handshake** and **Data Ready** GPIOs
-- for USB, a standard USB connection between host and ESP
-- a serial connection for ESP flashing and logs
+- the bus, required sidebands, EN/reset and additional GPIO wiring from [Hardware setup](hardware-setup.md)
+- a supported ESP programming interface or a preprogrammed device
 - Git and the tools required by ESP-IDF
 - `iw` for Wi-Fi bring-up, BlueZ tools for Bluetooth, and OpenThread POSIX (`ot-daemon` and `ot-ctl`) for Thread RCP bring-up
 
@@ -37,17 +35,19 @@ idf.py menuconfig
 
 Replace `ESP_TARGET` with the selected target, such as `esp32c6` (use `idf.py --preview set-target esp32s31` for ESP32-S31).
 
-Under **Example Configuration → Transport layer**, choose SDIO, SPI, or USB. SDIO appears only on targets with an SDIO-slave peripheral, and USB appears on targets with native USB-slave support (such as ESP32-S31).
+Under **Example Configuration → Transport layer**, choose SDIO, SPI, SPI-HD/QSPI or USB. The available choices depend on the ESP target; USB runtime is currently available on ESP32-S31.
 
-For SPI, keep the configured Handshake and Data Ready GPIOs consistent with the Linux host integration and physical wiring.
+For SPI and SPI-HD/QSPI, keep the default pin assignment. Use custom GPIOs only if required by the board wiring. SDIO bus pins are fixed. See [Hardware setup](hardware-setup.md).
 
-Build, flash, and open the serial monitor:
+For Bluetooth, select **Bluetooth HCI interface** under **Example Configuration** after enabling Bluetooth in ESP-IDF. Keep **ESP-Hosted transport** to carry HCI over the selected bus, or choose **Dedicated UART (H4)** and configure its pins, baud rate and flow control. See [Bluetooth](../guides/bluetooth.md).
+
+Build and flash using a supported ESP programming port:
 
 ```sh
-idf.py -p SERIAL_PORT build flash monitor
+idf.py -p SERIAL_PORT build flash
 ```
 
-Replace `SERIAL_PORT` with the ESP console/flash port used on your development system.
+Replace `SERIAL_PORT` with the supported programming port. Skip flashing only if the device already has matching firmware. Run `idf.py -p SERIAL_PORT monitor` if the firmware console is available on that port.
 
 [Build, flash, and load](build-and-flash.md) covers setup options, Windows firmware setup, cross-builds, and module loading in more detail.
 
@@ -57,37 +57,28 @@ Configure the selected bus, pinctrl, reset GPIO, and any required sideband GPIOs
 
 - **SDIO:** Linux must enumerate the ESP SDIO function, with the required CMD/DAT pull-ups and interrupt path working.
 - **SPI:** Linux must own the intended SPI bus/chip select and receive Handshake and Data Ready GPIO interrupts.
-- **USB:** Connect the target's USB port to the Linux host; standard Linux USB host drivers will enumerate the device.
+- **SPI-HD/QSPI:** Configure the quad-capable controller and Data Ready interrupt; see [SPI-HD / QSPI Device Tree binding](../porting.md#spi-hd-qspi-device-tree-binding).
+- **USB:** Connect the target's native USB OTG port to the Linux host; standard Linux USB host drivers will enumerate the device.
 
 Use [Hardware setup](hardware-setup.md) for signal requirements and [Porting](../porting.md) for platform integration.
 
 ## 3. Build and load the host driver
 
-From `host/`:
+From `host/`, set `transport` to `sdio`, `spi`, `spi_hd` or `usb` to match the firmware. For example:
 
 ```sh
-make target=sdio
-# or
-make target=spi
-# or
-make target=usb
-```
-
-Load the required Linux subsystems and one ESP-Hosted transport module:
-
-```sh
+transport=sdio
+make target="$transport"
 sudo modprobe bluetooth
 sudo modprobe cfg80211
-
-# Choose one:
-sudo insmod ./esp32_sdio.ko
-sudo insmod ./esp32_spi.ko
-sudo insmod ./esp32_usb.ko
+sudo insmod "./esp32_${transport}.ko"
 ```
 
-The commands above select the default secondary-radio service (`none`). If Bluetooth or Thread is needed immediately, add `radio_service=` to the one module command you use instead of inserting the module a second time.
+Load only the module for the selected transport.
 
-ESP-Hosted kernel drivers do not take a `resetpin=` module argument. USB recovery is in-band. SDIO always has an acknowledged in-band reboot fallback and may additionally use a boot-time MMC pwrseq for full-chip ESP EN reset when the controller is explicitly marked `espressif,full-chip-reset`. For SPI, reset, Handshake, and Data Ready GPIOs are defined in Device Tree under the `espressif,esp32-spi` node (see [SPI Device Tree](../architecture/spi.md#device-tree-integration) and [Raspberry Pi reference](../reference/raspberry-pi.md)).
+The default secondary-radio selection is `none`. To enable Bluetooth or Thread at load time, specify `radio_service` in the `insmod` command.
+
+ESP-Hosted kernel drivers do not take a `resetpin=` module argument. Connect EN and the additional GPIOs according to Hardware setup. For SDIO, configure MMC power sequencing; use `espressif,full-chip-reset` only when the power-sequence provider actually toggles ESP EN. For SPI and SPI-HD/QSPI, define the control GPIOs in Device Tree. See [Porting](../porting.md) for the respective bindings.
 
 Wi-Fi is independent of the secondary-radio selection. Current firmware keeps hosted Bluetooth and Thread off until requested with `radio_service`:
 
@@ -104,7 +95,7 @@ For example, use this as the USB module-load command when both hosted Bluetooth 
 sudo insmod ./esp32_usb.ko radio_service=bt+154
 ```
 
-The same parameter is available on the SDIO and SPI modules when firmware advertises the requested service. On an already loaded module, change it through `/sys/module/<module>/parameters/radio_service`.
+The same parameter is available on all four transport modules when firmware advertises the requested service. On an already loaded module, change it through `/sys/module/<module>/parameters/radio_service`.
 
 ## 4. Check bring-up
 

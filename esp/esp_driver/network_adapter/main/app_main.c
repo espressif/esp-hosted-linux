@@ -56,6 +56,7 @@
 #include "thread_rcp_uart.h"
 #endif
 
+#include "esp_hosted_pin_validate.h"
 #include "slave_bt.c"
 #include "stats.h"
 #include "esp_mac.h"

@@ -5,7 +5,7 @@ ESP-Hosted-Linux has two build products:
 1. ESP firmware in `esp/esp_driver/network_adapter/`
 2. Linux host driver in `host/`
 
-The ESP firmware flow is independent of the Linux host. The host driver can run on any Linux platform with the required SDIO/SPI/USB, GPIO, and kernel integration.
+The ESP firmware flow is independent of the Linux host. The host driver can run on any Linux platform with the required transport controller, GPIO, and kernel integration.
 
 ## 1. Prepare ESP-IDF
 
@@ -59,19 +59,21 @@ idf.py menuconfig
 
 Replace `ESP_TARGET` with the selected target, such as `esp32c6` (use `idf.py --preview set-target esp32s31` for ESP32-S31 in ESP-IDF v6.1).
 
-Under **Example Configuration → Transport layer**, choose **SDIO interface**, **SPI interface**, or **USB interface**. SDIO appears only when the target has SDIO-slave support, and USB appears on ESP32-S31.
+Under **Example Configuration → Transport layer**, choose **SDIO interface**, **SPI interface**, **SPI half-duplex/QIO interface**, or **USB interface**. SDIO appears only when the target has SDIO-slave support, and USB appears on ESP32-S31.
 
-For SPI, keep the configured **Handshake** and **Data Ready** GPIOs consistent with the Linux host configuration and physical wiring.
+For SPI and SPI-HD/QSPI, use the default GPIO assignment in menuconfig. Change it only if required by the board wiring. SDIO bus pins are fixed. Follow [Hardware setup](hardware-setup.md) for the pin assignments, EN/reset and additional GPIOs.
 
-Build and flash:
+Bluetooth normally shares the selected Hosted transport. After enabling Bluetooth in ESP-IDF, select **Example Configuration → Bluetooth HCI interface**. For a separate UART, select **Dedicated UART (H4)** and configure **Bluetooth dedicated UART**. The GPIO assignments are listed in [Hardware setup](hardware-setup.md#bluetooth-hci-over-uart).
+
+Build and flash using a supported programming port:
 
 ```sh
 idf.py -p SERIAL_PORT build flash
 ```
 
-Replace `SERIAL_PORT` with the ESP console/flash port used on your development system.
+Replace `SERIAL_PORT` with the ESP programming port. Boards without an accessible programming port must be programmed before assembly or using a suitable fixture.
 
-Open the serial monitor:
+If the firmware console is available on that port, open the monitor:
 
 ```sh
 idf.py -p SERIAL_PORT monitor
@@ -89,14 +91,10 @@ Build against the kernel that will load the module. For a native build, the norm
 
 Install matching kernel headers or prepare the kernel build tree first.
 
-From `host/`:
+From `host/`, choose one build target (`sdio`, `spi`, `spi_hd` or `usb`) to match the firmware. For example:
 
 ```sh
 make target=sdio
-# or
-make target=spi
-# or
-make target=usb
 ```
 
 For cross-builds, pass `ARCH`, `CROSS_COMPILE`, and `KERNEL`:
@@ -108,13 +106,20 @@ make target=sdio \
   KERNEL=/path/to/kernel/build
 ```
 
-Use `target=spi` for SPI or `target=usb` for USB. [Porting](../porting.md) covers bus, GPIO, pinctrl, and device-tree integration on another Linux platform.
+Choose `target=sdio`, `spi`, `spi_hd` or `usb` to match the firmware. [Porting](../porting.md) covers bus, GPIO, pinctrl, and device-tree integration on another Linux platform.
 
 ## 4. Load the Linux driver
 
-ESP-Hosted kernel drivers do not take a `resetpin=` module argument. Reset and control GPIOs are owned by Device Tree or handled in-band:
+Configure the selected controller and control GPIOs before inserting the module. See [Hardware setup](hardware-setup.md) and [Porting](../porting.md).
 
-- **SDIO:** The generation-ACKed in-band reboot path is always available. Boards whose MMC pwrseq actually toggles ESP EN may opt into full-chip hardware reset with the `espressif,full-chip-reset` controller marker. Insert the module directly:
+| Transport | Module | Host integration |
+|---|---|---|
+| SDIO | `esp32_sdio.ko` | MMC/SDIO controller, pinctrl, MMC power sequence for EN reset |
+| SPI | `esp32_spi.ko` | `espressif,esp32-spi` Device Tree node, Handshake, Data Ready and EN |
+| SPI-HD/QSPI | `esp32_spi_hd.ko` | `espressif,esp32-spi-hd` Device Tree node, Data Ready and EN |
+| USB | `esp32_usb.ko` | Standard USB enumeration; native OTG connection |
+
+From `host/`, load the common dependencies and the module for the selected transport:
 
 ```sh
 sudo modprobe bluetooth
@@ -122,23 +127,9 @@ sudo modprobe cfg80211
 sudo insmod ./esp32_sdio.ko
 ```
 
-- **SPI:** Reset, Handshake, and Data Ready GPIOs are described in Device Tree (`reset-gpios`, `handshake-gpios`, `data-ready-gpios`). The driver binds to the `espressif,esp32-spi` node:
+Replace the module filename with the appropriate one from the table. Do not load multiple standalone transport modules for the same ESP device. The kernel driver does not take a `resetpin=` argument.
 
-```sh
-sudo modprobe bluetooth
-sudo modprobe cfg80211
-sudo insmod ./esp32_spi.ko
-```
-
-On Raspberry Pi, `./rpi_init.sh spi` compiles and applies the Device Tree overlay (`overlays/esp32-spi.dtbo` and `spidev_disabler.dtbo`) automatically. See [Raspberry Pi reference](../reference/raspberry-pi.md) and [SPI Device Tree integration](../architecture/spi.md#device-tree-integration).
-
-- **USB:** Reset and recovery are handled via in-band USB vendor control requests:
-
-```sh
-sudo modprobe bluetooth
-sudo modprobe cfg80211
-sudo insmod ./esp32_usb.ko
-```
+On Raspberry Pi, see [Raspberry Pi reference](../reference/raspberry-pi.md) for controller setup and the `rpi_init.sh` helper.
 
 ### Select Bluetooth and IEEE 802.15.4 services
 
@@ -164,7 +155,7 @@ echo bt+154 | sudo tee /sys/module/esp32_usb/parameters/radio_service
 cat /sys/module/esp32_usb/parameters/radio_service_active
 ```
 
-Use `esp32_sdio` or `esp32_spi` in the sysfs path for those transports. Adding a service is applied in place. Removing any active hosted secondary service requires a controlled ESP firmware restart.
+Use the module name from the table in the sysfs path. Dedicated UART HCI and RCP are configured separately and do not use `radio_service`. Adding a service is applied in place. Removing any active hosted secondary service requires a controlled ESP firmware restart.
 
 Unload with:
 
@@ -172,6 +163,8 @@ Unload with:
 sudo rmmod esp32_sdio
 # or
 sudo rmmod esp32_spi
+# or
+sudo rmmod esp32_spi_hd
 # or
 sudo rmmod esp32_usb
 ```

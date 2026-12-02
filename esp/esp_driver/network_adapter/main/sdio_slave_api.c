@@ -563,7 +563,7 @@ static interface_handle_t * sdio_init(void)
     gpio_config_t io_conf = {
         .intr_type = GPIO_INTR_DISABLE,
         .mode = GPIO_MODE_OUTPUT,
-        .pin_bit_mask = (1 << gpio_oob)
+        .pin_bit_mask = (1U << gpio_oob)
     };
 
     s_sdio_ctrl_stop = false;
@@ -696,7 +696,7 @@ static interface_handle_t * sdio_init(void)
 void oobTimerCallback(TimerHandle_t xTimer)
 {
     xTimerDelete(xTimer, 0);
-    WRITE_PERI_REG(GPIO_OUT_W1TC_REG, (1 << gpio_oob));
+    WRITE_PERI_REG(GPIO_OUT_W1TC_REG, (1U << gpio_oob));
 }
 
 void wake_host()
@@ -708,7 +708,7 @@ void wake_host()
     ESP_LOGI(TAG, "WAKE UP Host!!!!!\n");
 
     while (retry) {
-        WRITE_PERI_REG(GPIO_OUT_W1TS_REG, (1 << gpio_oob));
+        WRITE_PERI_REG(GPIO_OUT_W1TS_REG, (1U << gpio_oob));
         xTimer = xTimerCreate("Timer", pdMS_TO_TICKS(10), pdFALSE, 0, oobTimerCallback);
         if (xTimer == NULL) {
             ESP_LOGE(TAG, "Failed to create timer for SDIO OOB");

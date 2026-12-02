@@ -2,7 +2,7 @@
 
 For hosted Bluetooth, ESP-Hosted-Linux registers a standard Linux HCI controller after firmware advertises Bluetooth support and the host activates the Bluetooth service. ESP32 and ESP32-S31 support BR/EDR and BLE; the other Bluetooth-capable targets in this repository use BLE. [Supported hardware](../reference/supported-hardware.md) has the target summary.
 
-## HCI over SDIO, SPI, or USB
+## HCI over ESP-Hosted
 
 Hosted Bluetooth is a runtime-selectable secondary service. Wi-Fi remains available regardless of the Bluetooth selection.
 
@@ -20,7 +20,7 @@ echo bt | sudo tee /sys/module/esp32_usb/parameters/radio_service
 cat /sys/module/esp32_usb/parameters/radio_service_active
 ```
 
-Replace `esp32_usb` with `esp32_sdio` or `esp32_spi` for the selected transport. Once firmware confirms the service, the driver registers an HCI controller with the Linux Bluetooth stack.
+Use the module for the selected transport: `esp32_sdio`, `esp32_spi`, `esp32_spi_hd` or `esp32_usb`. Once firmware confirms the service, the driver registers an HCI controller with the Linux Bluetooth stack.
 
 ESP32 and ESP32-S31 provide BR/EDR + BLE dual-mode HCI. The other Bluetooth-capable targets in the supported-hardware table provide BLE HCI.
 
@@ -39,14 +39,14 @@ sudo btmon
 
 ## HCI over UART
 
-Some setups keep Wi-Fi on SDIO/SPI/USB and route Bluetooth HCI over UART. UART HCI is a separate physical path and is not controlled by the hosted `radio_service` parameter. It needs matching configuration on both sides:
+Bluetooth HCI can use a dedicated UART independently of the Wi-Fi transport. UART HCI is a separate physical path and is not controlled by the hosted `radio_service` parameter. It needs matching configuration on both sides:
 
-1. build ESP firmware with HCI UART enabled
-2. choose the UART baud rate and flow-control mode in ESP firmware
-3. wire the ESP UART as shown in [Hardware setup](../getting-started/hardware-setup.md#bluetooth-hci-over-uart)
-4. configure the selected Linux UART and pinctrl
-5. make sure no serial console or other service owns that UART
-6. attach the serial device to the Linux Bluetooth stack
+1. Run `idf.py menuconfig` and enable Bluetooth in ESP-IDF. Under **Example Configuration → Bluetooth HCI interface**, select **Dedicated UART (H4)**.
+2. Under **Bluetooth dedicated UART**, select the baud rate, pins and flow control, and the UART port where configurable. Rebuild and flash the firmware.
+3. Wire the ESP UART as shown in [Hardware setup](../getting-started/hardware-setup.md#bluetooth-hci-over-uart)
+4. Configure the selected Linux UART and pinctrl
+5. Make sure no serial console or other service owns that UART
+6. Attach the serial device to the Linux Bluetooth stack
 
 On systems that provide `hciattach`, use hardware flow control for a 4-wire setup:
 

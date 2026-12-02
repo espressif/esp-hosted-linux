@@ -1,16 +1,16 @@
 # Porting to another Linux host
 
-ESP-Hosted-Linux is designed to integrate with Linux platforms that provide the required SDIO, SPI, or USB controller, Device Tree/pinctrl support, and kernel build environment.
+ESP-Hosted-Linux is designed to integrate with Linux platforms that provide the selected transport controller, Device Tree/pinctrl support, and kernel build environment.
 
 ## Porting checklist
 
-1. Pick SDIO, SPI, or USB and make sure Linux exposes that controller.
-2. For SPI, create an `espressif,esp32-spi` Device Tree node defining the required `handshake-gpios` and `data-ready-gpios`; add `reset-gpios` when the board exposes host-controlled ESP EN/reset.
-3. For SDIO, configure the MMC controller in Device Tree; add platform power-sequence reset (`mmc-pwrseq`) if required for enumeration.
-4. For USB, connect to a standard USB host controller; no Device Tree description is needed.
+1. Pick the transport and confirm Linux supports the controller. Follow [Hardware setup](getting-started/hardware-setup.md) for ESP-side pins, EN/reset, boot straps and electrical requirements.
+2. For SPI, create an `espressif,esp32-spi` Device Tree node defining the required `handshake-gpios` and `data-ready-gpios`; connect `reset-gpios` to ESP EN/reset. For SPI-HD/QSPI, use the [SPI-HD Device Tree binding](#spi-hd-qspi-device-tree-binding).
+3. For SDIO, configure the MMC controller in Device Tree; configure platform power-sequence reset (`mmc-pwrseq`) to control ESP EN.
+4. For USB, connect native USB OTG to the host controller. The runtime driver uses USB enumeration; route EN and additional GPIOs as specified in Hardware setup.
 5. Build the module against the target kernel tree.
 6. Check basic bus operation and enumeration before debugging Wi-Fi.
-7. Start with a conservative bus clock.
+7. For clock-configurable buses, start at a conservative clock rate.
 8. Confirm the ESP boot/capability exchange.
 9. Raise performance settings only after transfers are stable.
 
@@ -18,7 +18,7 @@ ESP-Hosted-Linux is designed to integrate with Linux platforms that provide the 
 
 Use a stable power supply. Marginal host or ESP power often looks like random transport failure.
 
-For SPI, provide the chip-select pull-up plus the required Handshake and Data Ready GPIOs.
+Provide the required sidebands and populate pull-ups according to the [SPI](getting-started/hardware-setup.md#spi-pull-ups) or [QSPI](getting-started/hardware-setup.md#qspi-pull-ups) table for the selected target. For USB, follow the target USB routing and VBUS requirements.
 
 For SDIO, follow CMD/DAT pull-up requirements for the ESP target. Avoid long jumper wires; use a controlled interconnect for high-speed operation.
 
@@ -26,7 +26,7 @@ For SDIO, follow CMD/DAT pull-up requirements for the ESP target. Avoid long jum
 
 ## Device tree and pinctrl
 
-ESP-Hosted kernel drivers do not use a host `resetpin=` module argument. SPI GPIO mappings belong in Device Tree, and SDIO pin/reset sequencing belongs in the platform MMC/pinctrl description. USB uses normal USB enumeration and does not need an ESP-Hosted Device Tree node.
+ESP-Hosted kernel drivers do not use a host `resetpin=` module argument. SPI and SPI-HD GPIO mappings belong in Device Tree, and SDIO pin/reset sequencing belongs in the platform MMC/pinctrl description. USB uses normal USB enumeration and does not need an ESP-Hosted Device Tree node.
 
 ### SPI Device Tree binding
 
@@ -38,7 +38,7 @@ Required and optional properties:
 - `reg`: The chip-select index on the SPI bus.
 - `spi-max-frequency`: The maximum bus clock rate in Hz (capped at 40 MHz by protocol).
 - `spi-cpol`: Present to select SPI mode 2 (CPOL=1, CPHA=0).
-- `reset-gpios` (optional): GPIO descriptor connected to ESP reset/enable (active-low). When present, it is the preferred authoritative recovery path.
+- `reset-gpios`: GPIO descriptor connected to ESP EN (active-low). Recommended for board-level reset and recovery; optional for runtime operation with matching firmware.
 - `handshake-gpios` (required): Interrupt-capable input GPIO descriptor for ESP Handshake (active-high).
 - `data-ready-gpios` (required): Interrupt-capable input GPIO descriptor for ESP Data Ready (active-high).
 
@@ -67,6 +67,33 @@ Example Device Tree snippet:
 ```
 
 Ensure the pin controller (pinctrl) configures the SCLK, MOSI, MISO, and CS lines appropriately, and that `spidev` or another driver does not claim the same chip select.
+
+### SPI-HD / QSPI Device Tree binding
+
+Use a controller driver supporting the required command, address, dummy and data phases. Configure the SPI bus pins for quad operation and connect the active-high Data Ready interrupt and active-low EN/reset. The default firmware SPI-HD mode is 3; Handshake is not used by SPI-HD. Route it on new boards that may also use full-duplex SPI, with the same Data Ready GPIO in both modes.
+
+```dts
+&spi0 {
+    status = "okay";
+
+    #address-cells = <1>;
+    #size-cells = <0>;
+
+    esp_spi_hd: esp-spi-hd@0 {
+        compatible = "espressif,esp32-spi-hd";
+        reg = <0>;
+        spi-max-frequency = <20000000>;
+        spi-rx-bus-width = <4>;
+        spi-tx-bus-width = <4>;
+        spi-cpol;
+        spi-cpha;
+        reset-gpios = <&gpio 6 GPIO_ACTIVE_LOW>;
+        data-ready-gpios = <&gpio 12 GPIO_ACTIVE_HIGH>;
+    };
+};
+```
+
+The GPIO numbers and maximum frequency are examples; use the actual board wiring and controller limits. Configure the host pinctrl and ensure no other driver owns the chip select. See [SPI-HD/QSPI transport](architecture/spi-hd.md) and [Raspberry Pi 5 setup](rpi5-spi-hd-qio.md).
 
 ### SDIO platform integration
 
@@ -100,7 +127,7 @@ wifi_pwrseq: wifi-pwrseq {
 
 ### USB integration
 
-The USB transport uses standard Linux USB subsystem enumeration. When ESP32-S31 is connected to any standard USB host port, Linux detects device `303a:4002` and the `esp32_usb` driver binds directly. No Device Tree or platform GPIO configuration is required.
+The USB transport uses standard Linux USB subsystem enumeration. When ESP32-S31 is connected to any standard USB host port, Linux detects device `303a:4002` and the `esp32_usb` driver binds directly. No ESP-Hosted Device Tree node is needed for USB runtime. Provide the EN and additional GPIO connections in Hardware setup.
 
 ### Bluetooth HCI UART
 
@@ -123,7 +150,7 @@ make -C host target=sdio \
   KERNEL=/path/to/kernel/build
 ```
 
-Use `target=spi` for SPI or `target=usb` for USB.
+Set `target` to `sdio`, `spi`, `spi_hd` or `usb`.
 
 The kernel build directory must be prepared for external modules and match the module ABI used on the target. [Supported hardware](reference/supported-hardware.md#kernel-compatibility) lists the source-compatibility range.
 
@@ -131,9 +158,9 @@ The kernel build directory must be prepared for external modules and match the m
 
 Choose the ESP transport under **Example Configuration → Transport layer**.
 
-SPI options include SPI CPOL/CPHA mode (`CONFIG_ESP_SPI_MODE`, default 2), Handshake/Data Ready GPIOs, queue sizes, checksum, controller choice where available, and `ESP_SPI_DEASSERT_HS_ON_CS`.
+SPI and SPI-HD/QSPI use the default GPIO assignments shown in menuconfig and [Hardware setup](getting-started/hardware-setup.md). Select custom GPIOs only if required by the board wiring. Match the configured SPI mode on the host.
 
-SDIO appears only on targets with SDIO-slave support. Checksum, speed, card-detect, and host-wakeup settings are also in project Kconfig.
+SDIO appears only on targets with SDIO-slave support. Its bus pins are fixed. Configure host wakeup only when required for suspend/resume. The optional firmware-ready GPIO is not required by the standard Linux SDIO driver.
 
 USB appears on ESP32-S31 and configures TinyUSB vendor bulk endpoints, buffer sizes, and in-band control.
 
@@ -155,6 +182,10 @@ Before raising clock speed:
 
 The host uses the 1 MHz boot-safe clock for the initial/recovery exchange, then switches to the firmware-advertised operating clock. Compatible firmware without the optional clock TLV falls back to the configured initial rate or the historical 10 MHz default.
 
+## SPI-HD/QSPI bring-up
+
+Confirm the SPI-HD node binds, Data Ready interrupts arrive, and the controller advertises the required quad capabilities. Check that both ends use the same SPI mode (default 3) and that CS stays asserted through each required transfer phase. Start at a conservative clock and verify the boot exchange before raising it.
+
 ## SDIO bring-up
 
 Check enumeration first:
@@ -165,7 +196,7 @@ ls /sys/bus/sdio/devices
 
 Then inspect `dmesg` for probe, interrupt, or CMD53 errors.
 
-If no SDIO function appears, fix power, pinmux, pull-ups, card-detect/controller setup, or wiring before changing ESP-Hosted command code.
+If no SDIO function appears, check power, pinmux, pull-ups, the MMC controller's non-removable/card-detection configuration and wiring before changing ESP-Hosted command code. Do not confuse MMC card detection with the optional ESP firmware-ready GPIO.
 
 [SDIO transport](architecture/sdio.md) describes the counters and register interface.
 
@@ -191,7 +222,7 @@ Inspect `dmesg` for bulk endpoint discovery and boot event reception. If the dev
 
 Once transport is stable:
 
-- raise bus clock in steps
+- for clock-configurable buses, raise the clock in steps
 - watch for errors or retries
 - test traffic in both directions
 - test reset/reload cycles

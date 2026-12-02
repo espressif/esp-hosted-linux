@@ -61,43 +61,6 @@ _Static_assert((SPI_HD_RX_SEGMENT_SIZE % 4) == 0,
 #define GPIO_D3                        CONFIG_ESP_SPI_HD_GPIO_D3
 #define GPIO_DATA_READY                CONFIG_ESP_SPI_HD_GPIO_DATA_READY
 
-/* GPIO matrix selection is board policy, but bus pins must be usable and distinct. */
-_Static_assert(GPIO_IS_VALID_GPIO(GPIO_CS),
-               "SPI-HD CS pin is invalid");
-_Static_assert(GPIO_IS_VALID_GPIO(GPIO_SCLK),
-               "SPI-HD SCLK pin is invalid");
-_Static_assert(GPIO_IS_VALID_OUTPUT_GPIO(GPIO_D0),
-               "SPI-HD D0 pin is invalid");
-_Static_assert(GPIO_IS_VALID_OUTPUT_GPIO(GPIO_D1),
-               "SPI-HD D1 pin is invalid");
-_Static_assert(GPIO_IS_VALID_OUTPUT_GPIO(GPIO_D2),
-               "SPI-HD D2 pin is invalid");
-_Static_assert(GPIO_IS_VALID_OUTPUT_GPIO(GPIO_D3),
-               "SPI-HD D3 pin is invalid");
-_Static_assert(GPIO_IS_VALID_OUTPUT_GPIO(GPIO_DATA_READY),
-               "SPI-HD DATA_READY pin is invalid");
-_Static_assert(GPIO_CS != GPIO_SCLK &&
-               GPIO_CS != GPIO_D0 &&
-               GPIO_CS != GPIO_D1 &&
-               GPIO_CS != GPIO_D2 &&
-               GPIO_CS != GPIO_D3 &&
-               GPIO_CS != GPIO_DATA_READY &&
-               GPIO_SCLK != GPIO_D0 &&
-               GPIO_SCLK != GPIO_D1 &&
-               GPIO_SCLK != GPIO_D2 &&
-               GPIO_SCLK != GPIO_D3 &&
-               GPIO_SCLK != GPIO_DATA_READY &&
-               GPIO_D0 != GPIO_D1 &&
-               GPIO_D0 != GPIO_D2 &&
-               GPIO_D0 != GPIO_D3 &&
-               GPIO_D0 != GPIO_DATA_READY &&
-               GPIO_D1 != GPIO_D2 &&
-               GPIO_D1 != GPIO_D3 &&
-               GPIO_D1 != GPIO_DATA_READY &&
-               GPIO_D2 != GPIO_D3 &&
-               GPIO_D2 != GPIO_DATA_READY &&
-               GPIO_D3 != GPIO_DATA_READY,
-               "SPI-HD GPIOs must be distinct");
 
 static const char TAG[] = "FW_SPI_HD";
 static uint32_t s_host_rx_max;

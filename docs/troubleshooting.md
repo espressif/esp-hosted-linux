@@ -16,7 +16,7 @@ lsmod | grep -E 'esp32|cfg80211|bluetooth'
 dmesg
 ```
 
-Also save the ESP serial log. Record ESP target, transport, firmware revision, Linux kernel, host board, and steps to reproduce.
+Save the ESP firmware log if a console is available. Record ESP target, transport, firmware revision, Linux kernel, host board, and steps to reproduce.
 
 For Wi-Fi protocol failures, capture traffic over the air when possible. For Bluetooth, use `btmon`. For Thread/RCP failures, save the `ot-daemon` log and the requested/active radio-service values.
 
@@ -53,6 +53,10 @@ Check:
 The host starts SPI in the Device Tree-configured mode (default mode 2) at 1 MHz for bootstrap/recovery, then switches to the operating clock advertised by firmware (or configured initial rate / 10 MHz fallback).
 
 If the controller keeps CS asserted longer than ESP expects, check firmware option `ESP_SPI_DEASSERT_HS_ON_CS`.
+
+## SPI-HD/QSPI does not receive the boot event
+
+Check that the firmware uses SPI-HD, the `espressif,esp32-spi-hd` node binds to the driver, the host controller supports the required quad phases, and the mode matches the firmware (default 3). Verify CS, CLK, D0–D3, Data Ready and EN against [Hardware setup](getting-started/hardware-setup.md#spi-hd-qspi). Check pinctrl and chip-select ownership, then lower the clock for bring-up. See [SPI-HD/QSPI transport](architecture/spi-hd.md).
 
 ## USB device is not detected
 
@@ -114,7 +118,7 @@ Check that AP security, PMF settings, band/channel, and firmware capability matc
 
 ## Bluetooth controller is missing
 
-For HCI over SDIO/SPI/USB:
+For HCI over the Hosted transport:
 
 ```sh
 bluetoothctl list
@@ -128,7 +132,7 @@ cat /sys/module/<esp32-module>/parameters/radio_service
 cat /sys/module/<esp32-module>/parameters/radio_service_active
 ```
 
-Replace `<esp32-module>` with `esp32_sdio`, `esp32_spi`, or `esp32_usb`.
+Replace `<esp32-module>` with `esp32_sdio`, `esp32_spi`, `esp32_spi_hd` or `esp32_usb`.
 
 For UART HCI also check:
 

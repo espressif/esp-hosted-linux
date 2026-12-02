@@ -21,8 +21,8 @@ Project Kconfig currently provides these SDIO defaults:
 | ESP target | Default `HOST_WAKEUP_GPIO` |
 |---|---:|
 | ESP32 | IO22 |
-| ESP32-C5 | IO5 |
-| ESP32-C6 | IO4 |
+| ESP32-C5 | IO6 |
+| ESP32-C6 | IO6 |
 | ESP32-C61 | IO5 |
 
 The value is configurable in firmware. Check the active `HOST_WAKEUP_GPIO` setting instead of assuming the default matches your board wiring.
