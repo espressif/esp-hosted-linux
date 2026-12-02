@@ -70,7 +70,7 @@ echo 154 | sudo tee /sys/module/esp32_usb/parameters/radio_service
 cat /sys/module/esp32_usb/parameters/radio_service_active
 ```
 
-Use `esp32_sdio` or `esp32_spi` in the sysfs path for those transports.
+Use `esp32_sdio` or `esp32_spi` in the sysfs path for those transports. The runtime module parameter requires an unambiguous single binding. For multiple devices use per-device `esp_hosted_radio_service` and verify `esp_hosted_radio_service_active`; see [Multi-adapter operation](multi-adapter.md).
 
 Adding a service is applied in place. Removing an active Bluetooth or RCP service requires a controlled firmware restart; the driver reapplies the requested service set after recovery.
 

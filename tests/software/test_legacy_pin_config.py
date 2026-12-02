@@ -33,8 +33,10 @@ class LegacyPinConfigTest(unittest.TestCase):
     def assert_fails(self, *lines, expect=()):
         result = self.run_check(*lines)
         self.assertNotEqual(result.returncode, 0)
+        # CMake wraps diagnostic prose according to the path and terminal width.
+        diagnostic = " ".join(result.stderr.split())
         for text in expect:
-            self.assertIn(text, result.stderr)
+            self.assertIn(text, diagnostic)
         return result.stderr
 
     def test_missing_sdkconfig_passes(self):

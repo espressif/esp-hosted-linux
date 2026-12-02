@@ -1,5 +1,7 @@
 # Architecture overview
 
+> **Multi-adapter architecture:** [Multi-adapter transport design](multi-slave-mixed-transport-design.md). The unified `esp_hosted.ko` supports independent SPI, SPI-HD/QSPI, SDIO and USB bindings.
+
 Linux keeps standard networking and Bluetooth interfaces. The hosted IEEE 802.15.4 RCP is exposed separately as the `/dev/esp_rcp0` character device. The firmware backend uses ESP-IDF OpenThread RCP/Spinel, while Thread or Zigbee policy stays in the host stack. ESP firmware owns the radio/controller side, and ESP-Hosted-Linux moves control messages and data between Linux and the ESP over SDIO, SPI, SPI-HD/QSPI or USB.
 
 ![ESP-Hosted-Linux system architecture](../assets/system-architecture.svg)
@@ -53,7 +55,7 @@ Radio Spinel host stack
 
 Wi-Fi is the primary service and is independent of the secondary-radio selector. On firmware that advertises runtime radio-service control, the host module parameter `radio_service` selects hosted Bluetooth and IEEE 802.15.4: `none`, `bt`, `154`, or `bt+154`. The read-only `radio_service_active` parameter reports the active selection.
 
-Normal Wi-Fi, Bluetooth, and Thread applications do not need a private ESP-Hosted user-space API. Module parameters and debugfs entries are used for setup, diagnostics, raw transport testing, OTA, and similar maintenance functions.
+Normal Wi-Fi, Bluetooth, and Thread applications do not need a private ESP-Hosted user-space API. For multi-adapter systems, each bound SPI, SPI-HD/QSPI, SDIO or USB parent exposes targeted `esp_hosted_*` sysfs identity/state controls, including instance, transport, bus path, firmware state, radio policy, raw-throughput test mode, OTA and reset. Debugfs remains optional diagnostics; destructive/test operations are explicitly adapter-targeted and privilege checked. Existing module parameters remain compatibility defaults and reject operations that would be ambiguous across multiple live adapters.
 
 When Bluetooth HCI is routed over UART instead, Linux attaches the UART HCI device through its normal Bluetooth UART path rather than sending HCI through the ESP-Hosted driver. Similarly, firmware can optionally route OpenThread RCP to a dedicated UART interface if physical separation is required.
 

@@ -25,6 +25,7 @@ struct esp_usb_context {
     size_t rx_stream_len;
     u16 bulk_in_mps;
     bool rx_pad_expected;
+    unsigned long rx_overflow_drops;
     unsigned frames;
     u8 ids[32];
     size_t lengths[32];
@@ -64,6 +65,7 @@ static size_t frame(u8 *dst, size_t payload, u8 id, u8 iface)
     struct esp_payload_header h = {0};
     assert(payload && sizeof(h) + payload <= ESP_USB_MAX_XFER);
     h.if_type = iface;
+    h.packet_type = PACKET_TYPE_DATA;
     h.offset = (u16)sizeof(h);
     h.len = (u16)payload;
     h.reserved1 = id;
@@ -107,15 +109,20 @@ static void test_short_urb_slices(void)
         assert(ctx.ids[id] == id);
 }
 
-static void test_invalid_prefix_resync(void)
+static void test_invalid_prefix_fails_closed(void)
 {
     struct esp_usb_context ctx = {0};
     u8 bytes[128];
     memset(bytes, 0xff, 7);
     size_t len = frame(bytes + 7, 11, 9, ESP_STA_IF);
     bool loss = false;
-    assert(append_and_parse(&ctx, bytes, 7 + len, &loss));
-    assert(loss && ctx.frames == 1 && ctx.ids[0] == 9);
+    assert(!append_and_parse(&ctx, bytes, 7 + len, &loss));
+    assert(loss && ctx.frames == 0 && ctx.rx_stream_len == 7 + len);
+    /* The parser must not scan for plausible stateful headers at shifted
+     * offsets; the kernel ingest path quarantines this stream on loss. */
+    loss = false;
+    assert(!esp_usb_parse_stream_locked(&ctx, &loss));
+    assert(loss && ctx.frames == 0);
 }
 
 static void test_padding_exact_mps(void)
@@ -138,10 +145,48 @@ static void test_queue_failure_requests_loss(void)
     struct esp_usb_context ctx = {0};
     u8 bytes[64];
     bool loss = false;
-    size_t n = frame(bytes, 19, 7, ESP_STA_IF);
+    size_t n = frame(bytes, 19, 7, ESP_HCI_IF);
     ctx.fail_next_queue = true;
     assert(!append_and_parse(&ctx, bytes, n, &loss));
-    assert(loss && ctx.frames == 0 && ctx.rx_stream_len == 0);
+    assert(loss && ctx.frames == 0 && ctx.rx_stream_len == n);
+}
+
+static void test_queue_failure_drops_wifi_data(void)
+{
+    struct esp_usb_context ctx = {0};
+    u8 bytes[128];
+    bool loss = false;
+    size_t a = frame(bytes, 19, 7, ESP_STA_IF);
+    size_t b = frame(bytes + a, 9, 8, ESP_AP_IF);
+    ctx.fail_next_queue = true;
+    assert(append_and_parse(&ctx, bytes, a + b, &loss));
+    assert(!loss && ctx.rx_overflow_drops == 1 && ctx.rx_stream_len == 0);
+    assert(ctx.frames == 1 && ctx.ids[0] == 8);
+}
+
+static void test_wifi_control_overflow_fails_closed(void)
+{
+    const u8 interfaces[] = { ESP_STA_IF, ESP_AP_IF };
+    const u8 types[] = { PACKET_TYPE_COMMAND_REQUEST, PACKET_TYPE_COMMAND_RESPONSE,
+                         PACKET_TYPE_EVENT, PACKET_TYPE_EAPOL, PACKET_TYPE_RCP_SESSION,
+                         PACKET_TYPE_MONITOR };
+    for (size_t i = 0; i < sizeof(interfaces); i++) {
+        for (size_t j = 0; j < sizeof(types); j++) {
+            struct esp_usb_context ctx = {0};
+            u8 bytes[64];
+            struct esp_payload_header h;
+            bool loss = false;
+            size_t n = frame(bytes, 19, 7, interfaces[i]);
+
+            memcpy(&h, bytes, sizeof(h));
+            h.packet_type = types[j];
+            memcpy(bytes, &h, sizeof(h));
+            ctx.fail_next_queue = true;
+            assert(!append_and_parse(&ctx, bytes, n, &loss));
+            assert(loss && ctx.frames == 0 && ctx.rx_overflow_drops == 0);
+            assert(ctx.rx_stream_len == n);
+        }
+    }
 }
 
 static void test_truncated_body_waits(void)
@@ -186,11 +231,13 @@ int main(void)
 {
     test_fragmentation_and_coalescing();
     test_short_urb_slices();
-    test_invalid_prefix_resync();
+    test_invalid_prefix_fails_closed();
     test_padding_exact_mps();
     test_queue_failure_requests_loss();
+    test_queue_failure_drops_wifi_data();
+    test_wifi_control_overflow_fails_closed();
     test_truncated_body_waits();
     test_invalid_header_bounds();
-    puts("PASS: production USB stream parser fragment/coalesce/resync/MPS/error");
+    puts("PASS: production USB stream parser fragment/coalesce/fail-closed/MPS/error");
     return 0;
 }

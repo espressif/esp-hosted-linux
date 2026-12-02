@@ -13,7 +13,15 @@
 #include <linux/igmp.h>
 #include <linux/jiffies.h>
 #include <linux/mutex.h>
+#include <linux/idr.h>
+#include <linux/list.h>
+#include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/limits.h>
+#include <linux/device.h>
+#include <linux/if_ether.h>
+#include <linux/capability.h>
+#include <linux/wait.h>
 
 #include "esp.h"
 #include "esp_if.h"
@@ -23,32 +31,742 @@
 #include "esp_cmd.h"
 #include "esp_kernel_port.h"
 #include "esp_fw_version.h"
+#include "esp_boot.h"
 
 #include "esp_cfg80211.h"
 #include "esp_stats.h"
 
 #define CONFIG_ALLOW_MULTICAST_WAKEUP 1
+/* Per physical adapter: internal BOOT/control work must not grow without bound. */
+#define ESP_INTERNAL_EVENT_QUEUE_MAX 128U
 
 #define STRINGIFY_HELPER(x) #x
 #define STRINGIFY(x) STRINGIFY_HELPER(x)
 
 #define RELEASE_VERSION PROJECT_NAME "-" STRINGIFY(PROJECT_VERSION_MAJOR_1) "." STRINGIFY(PROJECT_VERSION_MAJOR_2) "." STRINGIFY(PROJECT_VERSION_MINOR) "." STRINGIFY(PROJECT_REVISION_PATCH_1) "." STRINGIFY(PROJECT_REVISION_PATCH_2)
 
-static char *ota_file = NULL;
 static u32 clockspeed = 0;
-u32 raw_tp_mode = 0;
+static u32 raw_tp_mode = 0;
 int log_level = ESP_INFO;
-char version_str[ESP_VERSION_BUFFER_SIZE];
 
-static struct esp_adapter adapter;
-static DEFINE_MUTEX(radio_service_lock);
-static u8 radio_service_desired = ESP_RADIO_SERVICE_NONE;
+static struct esp_adapter *esp_alloc_adapter(void);
+static void esp_free_adapter(struct esp_adapter *adapter);
+static int esp_add_card(struct esp_adapter *adapter);
+static int esp_radio_service_set_adapter(struct esp_adapter *adapter, const char *value);
+static int esp_raw_tp_mode_set_adapter(struct esp_adapter *adapter, unsigned int mode);
+static int esp_queue_adapter_ota(struct esp_adapter *adapter, const char *path);
+static void esp_request_firmware_restart_pinned(struct esp_adapter *adapter, u32 generation);
+static int esp_admit_manual_reset(struct esp_adapter *adapter, u32 *generation);
+/* Only probe admission and short-lived re-enumeration records are global. */
+static DEFINE_MUTEX(esp_binding_lock);
+static bool esp_module_started;
 
-static const char *esp_radio_service_name(u8 service)
+#define ESP_REPROBE_GRACE_MS 60000U
+
+/* No adapter, endpoint or transport pointer survives physical removal.
+ * Only an outstanding counted reset can transfer to the same bus slot.
+ * A matching device identity also permits replay of the requested radio policy
+ * and of an OTA image path queued for that reset (USB re-enumerates on reset).
+ */
+struct esp_reprobe_state {
+	struct list_head node;
+	unsigned long deadline;
+	unsigned long expires;
+	unsigned long flags;
+	unsigned int attempts;
+	unsigned int backoff_ms;
+	u32 attempt_id;
+	u8 transport_type;
+	bool identity_known;
+	u8 radio_service_desired;
+	u64 radio_service_request_generation;
+	char *ota_path;
+	char key[];
+};
+static LIST_HEAD(esp_reprobe_states);
+#define ESP_REPROBE_FLAGS (BIT(ESP_FW_RECOVERY_PENDING) | \
+			   BIT(ESP_FW_RESET_EXPECTED) | BIT(ESP_FW_RESTART_NEEDED))
+
+/* Reject probe admission once module teardown starts, across all buses. */
+static bool esp_binding_shutdown;
+static atomic_t esp_binding_probe_inflight = ATOMIC_INIT(0);
+static DECLARE_WAIT_QUEUE_HEAD(esp_binding_probe_waitq);
+/* This lock serializes all 0/1/N device policy decisions. Registry lookup
+ * is management-only; TX and RX never touch these data structures. */
+static DEFINE_MUTEX(esp_management_lock);
+static LIST_HEAD(esp_adapter_registry);
+static DEFINE_IDA(esp_adapter_ids);
+/* Count live bindings under esp_management_lock, not allocations in progress. */
+static unsigned int esp_bound_count;
+
+/* The registry mutex pins membership; targeted controls additionally
+ * require the physical probe to have completed.
+ */
+static bool esp_management_bound_locked(const struct esp_adapter *adapter)
 {
-	if (service & ~ESP_RADIO_SERVICE_MASK)
-		return "invalid";
+	return adapter && adapter->registry_attached && adapter->binding_active &&
+		!test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags) &&
+		!test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags);
+}
 
+static bool esp_management_ready_locked(const struct esp_adapter *adapter)
+{
+	return esp_management_bound_locked(adapter) &&
+		READ_ONCE(adapter->management_ready);
+}
+
+static bool esp_base_mac_ranges_overlap(const u8 a[MAC_ADDR_LEN], u8 a_count,
+					const u8 b[MAC_ADDR_LEN], u8 b_count)
+{
+	u8 a_first, b_first;
+
+	if (!a_count || !b_count || memcmp(a, b, MAC_ADDR_LEN - 1))
+		return false;
+	/* Ranges are derived by 8-bit addition and may wrap past 0xff.
+	 * Two ranges overlap when either start lies inside the other range,
+	 * measured modulo 256. */
+	a_first = a[MAC_ADDR_LEN - 1];
+	b_first = b[MAC_ADDR_LEN - 1];
+	return (u8)(b_first - a_first) < a_count ||
+	       (u8)(a_first - b_first) < b_count;
+}
+
+static struct esp_adapter *esp_sole_bound_adapter_locked(void)
+{
+	struct esp_adapter *entry;
+
+	if (esp_bound_count != 1)
+		return NULL;
+	list_for_each_entry(entry, &esp_adapter_registry, registry_node) {
+		if (entry->binding_active)
+			return entry;
+	}
+	return NULL;
+}
+
+static u8 radio_service_desired = ESP_RADIO_SERVICE_NONE;
+/* Adapter registry, binding policy and compatibility controls serialize here. */
+static u64 radio_service_policy_generation = 1;
+
+bool esp_snapshot_base_mac(struct esp_adapter *adapter, u8 mac[MAC_ADDR_LEN],
+			   u8 *count)
+{
+	unsigned long flags;
+	bool present;
+
+	if (!adapter || !mac)
+		return false;
+	spin_lock_irqsave(&adapter->identity_lock, flags);
+	present = adapter->base_mac_present;
+	if (present) {
+		ether_addr_copy(mac, adapter->base_mac);
+		if (count)
+			*count = adapter->base_mac_count;
+	}
+	spin_unlock_irqrestore(&adapter->identity_lock, flags);
+	return present;
+}
+
+static int esp_publish_base_mac_identity(struct esp_adapter *adapter,
+					 const u8 base_mac[MAC_ADDR_LEN],
+					 u8 base_mac_count, bool present)
+{
+	struct esp_adapter *entry;
+	unsigned long identity_flags;
+	u8 peer[MAC_ADDR_LEN];
+	u8 peer_count;
+	int ret = 0;
+
+	/*
+	 * Check and publish under one registry critical section. Otherwise two
+	 * simultaneous BOOT handlers could both observe "no conflict" before
+	 * either made its identity visible. The previous accepted identity stays
+	 * reserved until this replacement BOOT has passed every metadata and
+	 * transport-reinitialization check.
+	 */
+	mutex_lock(&esp_management_lock);
+	if (present) {
+		list_for_each_entry(entry, &esp_adapter_registry, registry_node) {
+			if (entry == adapter || !entry->registry_attached ||
+			    !entry->binding_active)
+				continue;
+			if (!esp_snapshot_base_mac(entry, peer, &peer_count) ||
+			    !esp_base_mac_ranges_overlap(base_mac, base_mac_count,
+						 peer, peer_count))
+				continue;
+			esp_adapter_err(adapter,
+				"Base MAC range %pM+%u conflicts with esp%d transport=%u range %pM+%u; refusing overlapping physical identity\n",
+				base_mac, base_mac_count, entry->instance_id,
+				READ_ONCE(entry->if_type), peer, peer_count);
+			ret = -EEXIST;
+			goto out;
+		}
+	}
+
+	spin_lock_irqsave(&adapter->identity_lock, identity_flags);
+	if (present) {
+		ether_addr_copy(adapter->base_mac, base_mac);
+		adapter->base_mac_count = base_mac_count;
+		adapter->base_mac_present = true;
+	} else {
+		eth_zero_addr(adapter->base_mac);
+		adapter->base_mac_count = 0;
+		adapter->base_mac_present = false;
+	}
+	spin_unlock_irqrestore(&adapter->identity_lock, identity_flags);
+out:
+	mutex_unlock(&esp_management_lock);
+	return ret;
+}
+
+static int esp_registry_add(struct esp_adapter *adapter)
+{
+	int id;
+
+	if (!adapter)
+		return -EINVAL;
+	id = esp_ida_alloc(&esp_adapter_ids, GFP_KERNEL);
+	if (id < 0)
+		return id;
+
+	mutex_lock(&esp_management_lock);
+	INIT_LIST_HEAD(&adapter->registry_node);
+	adapter->instance_id = id;
+	adapter->radio_service_desired = radio_service_desired;
+	adapter->radio_service_request_generation = radio_service_policy_generation;
+	adapter->raw_tp_mode = raw_tp_mode;
+	adapter->registry_attached = true;
+	adapter->binding_active = false;
+	list_add_tail(&adapter->registry_node, &esp_adapter_registry);
+	mutex_unlock(&esp_management_lock);
+	return 0;
+}
+
+/*
+ * Each physical bus exposes the same udev-readable identity without relying
+ * on backend-specific drvdata. The registry lock pins an adapter while the
+ * value is copied into the sysfs response. Device removal unregisters these
+ * files before freeing the adapter or releasing an IDA identifier.
+ */
+static void esp_snapshot_firmware_version(struct esp_adapter *adapter,
+					 char *buf, size_t size)
+{
+	unsigned long flags;
+	size_t len = min_t(size_t, size - 1, sizeof(adapter->firmware_version));
+
+	spin_lock_irqsave(&adapter->firmware_version_lock, flags);
+	memcpy(buf, adapter->firmware_version, len);
+	spin_unlock_irqrestore(&adapter->firmware_version_lock, flags);
+	buf[len] = '\0';
+}
+
+int esp_get_single_adapter_firmware_version(char *buf, size_t size)
+{
+	struct esp_adapter *adapter;
+	int ret = 0;
+
+	if (!buf || !size)
+		return -EINVAL;
+	mutex_lock(&esp_management_lock);
+	if (!esp_bound_count) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (esp_bound_count > 1) {
+		ret = -EBUSY;
+		goto out;
+	}
+	adapter = esp_sole_bound_adapter_locked();
+	if (!adapter || !adapter->registry_attached || !adapter->binding_active) {
+		ret = -ENODEV;
+		goto out;
+	}
+	esp_snapshot_firmware_version(adapter, buf, size);
+out:
+	mutex_unlock(&esp_management_lock);
+	return ret;
+}
+
+/* Sysfs group removal drains active callbacks before adapter release. */
+static struct esp_adapter *esp_hosted_sysfs_adapter(struct device *dev)
+{
+	struct esp_adapter *entry, *found = NULL;
+
+	mutex_lock(&esp_management_lock);
+	list_for_each_entry(entry, &esp_adapter_registry, registry_node) {
+		if (entry->sysfs_identity_dev != dev)
+			continue;
+		if (esp_management_bound_locked(entry))
+			found = entry;
+		break;
+	}
+	mutex_unlock(&esp_management_lock);
+	return found;
+}
+
+static ssize_t esp_hosted_instance_show(struct device *dev,
+					struct device_attribute *attr, char *buf)
+{
+	struct esp_adapter *adapter = esp_hosted_sysfs_adapter(dev);
+
+	return adapter ? scnprintf(buf, PAGE_SIZE, "%d\n", adapter->instance_id) : -ENODEV;
+}
+static DEVICE_ATTR_RO(esp_hosted_instance);
+
+static ssize_t esp_hosted_transport_show(struct device *dev,
+					 struct device_attribute *attr, char *buf)
+{
+	struct esp_adapter *adapter = esp_hosted_sysfs_adapter(dev);
+
+	if (!adapter || !adapter->if_ops)
+		return -ENODEV;
+	return scnprintf(buf, PAGE_SIZE, "%s\n", adapter->if_ops->name);
+}
+static DEVICE_ATTR_RO(esp_hosted_transport);
+
+static ssize_t esp_hosted_bus_path_show(struct device *dev,
+					struct device_attribute *attr, char *buf)
+{
+	return esp_hosted_sysfs_adapter(dev) ?
+		scnprintf(buf, PAGE_SIZE, "%s\n", dev_name(dev)) : -ENODEV;
+}
+static DEVICE_ATTR_RO(esp_hosted_bus_path);
+
+static ssize_t esp_hosted_radio_service_show(struct device *dev,
+					     struct device_attribute *attr,
+					     char *buf)
+{
+	struct esp_adapter *adapter = esp_hosted_sysfs_adapter(dev);
+
+	(void)attr;
+	if (!adapter)
+		return -ENODEV;
+	return scnprintf(buf, PAGE_SIZE, "%s\n",
+			esp_radio_service_name(READ_ONCE(adapter->radio_service_desired)));
+}
+
+static ssize_t esp_hosted_radio_service_store(struct device *dev,
+					      struct device_attribute *attr,
+					      const char *buf, size_t count)
+{
+	struct esp_adapter *adapter;
+	char value[32];
+	int ret;
+
+	(void)attr;
+	if (!capable(CAP_NET_ADMIN))
+		return -EPERM;
+	if (!count || count >= sizeof(value))
+		return -EINVAL;
+	memcpy(value, buf, count);
+	value[count] = '\0';
+	adapter = esp_hosted_sysfs_adapter(dev);
+	if (!adapter)
+		return -ENODEV;
+	ret = esp_radio_service_set_adapter(adapter, value);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR(esp_hosted_radio_service, 0600,
+		   esp_hosted_radio_service_show, esp_hosted_radio_service_store);
+
+static ssize_t esp_hosted_radio_service_active_show(struct device *dev,
+						    struct device_attribute *attr,
+						    char *buf)
+{
+	struct esp_adapter *adapter = esp_hosted_sysfs_adapter(dev);
+	const char *state;
+
+	(void)attr;
+	if (!adapter)
+		return -ENODEV;
+	state = esp_radio_service_name(READ_ONCE(adapter->radio_service_active));
+	return scnprintf(buf, PAGE_SIZE, "%s\n", state);
+}
+static DEVICE_ATTR_RO(esp_hosted_radio_service_active);
+
+static ssize_t esp_hosted_raw_tp_mode_show(struct device *dev,
+					   struct device_attribute *attr, char *buf)
+{
+	struct esp_adapter *adapter = esp_hosted_sysfs_adapter(dev);
+
+	(void)attr;
+	if (!adapter)
+		return -ENODEV;
+	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(adapter->raw_tp_mode));
+}
+
+static ssize_t esp_hosted_raw_tp_mode_store(struct device *dev,
+					    struct device_attribute *attr,
+					    const char *buf, size_t count)
+{
+	struct esp_adapter *adapter;
+	char value[16];
+	unsigned int mode;
+	int ret;
+
+	(void)attr;
+	if (!capable(CAP_SYS_RAWIO))
+		return -EPERM;
+	if (!count || count >= sizeof(value))
+		return -EINVAL;
+	memcpy(value, buf, count);
+	value[count] = '\0';
+	ret = kstrtouint(value, 0, &mode);
+	if (ret)
+		return ret;
+	adapter = esp_hosted_sysfs_adapter(dev);
+	if (!adapter)
+		return -ENODEV;
+	ret = esp_raw_tp_mode_set_adapter(adapter, mode);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR(esp_hosted_raw_tp_mode, 0600,
+		   esp_hosted_raw_tp_mode_show, esp_hosted_raw_tp_mode_store);
+
+/* OTA is intentionally write-only: do not leak firmware image paths into
+ * nonprivileged device inventory or through a globally shared module knob. */
+static ssize_t esp_hosted_ota_path_store(struct device *dev,
+					struct device_attribute *attr,
+					const char *buf, size_t count)
+{
+	struct esp_adapter *adapter;
+	char *value, *path;
+	int ret;
+
+	(void)attr;
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (!count || count >= PATH_MAX)
+		return -EINVAL;
+	value = kmemdup_nul(buf, count, GFP_KERNEL);
+	if (!value)
+		return -ENOMEM;
+	if (memchr(value, '\0', count)) {
+		kfree(value);
+		return -EINVAL;
+	}
+	path = strim(value);
+	adapter = esp_hosted_sysfs_adapter(dev);
+	ret = adapter ? esp_queue_adapter_ota(adapter, path) : -ENODEV;
+	kfree(value);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_WO(esp_hosted_ota_path);
+
+static int esp_reset_adapter(struct esp_adapter *adapter)
+{
+	u32 generation = 0;
+	int ret = 0;
+
+	if (!adapter)
+		return -ENODEV;
+
+	/*
+	 * A manual reset is a physical transport operation. Pin the exact binding
+	 * from validation through reset_target() so hot-unplug cannot destroy the
+	 * backend after the admission checks but before the reset is queued.
+	 */
+	down_read(&adapter->binding_sem);
+
+	mutex_lock(&esp_management_lock);
+	if (!esp_management_ready_locked(adapter))
+		ret = -ENODEV;
+	else
+		ret = esp_admit_manual_reset(adapter, &generation);
+	mutex_unlock(&esp_management_lock);
+	if (ret)
+		goto out_unlock_binding;
+
+	esp_request_firmware_restart_pinned(adapter, generation);
+
+out_unlock_binding:
+	up_read(&adapter->binding_sem);
+	return ret;
+}
+
+
+static ssize_t esp_hosted_reset_store(struct device *dev,
+				      struct device_attribute *attr,
+				      const char *buf, size_t count)
+{
+	struct esp_adapter *adapter;
+	bool request;
+	int ret;
+
+	(void)attr;
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	ret = kstrtobool(buf, &request);
+	if (ret)
+		return ret;
+	if (!request)
+		return -EINVAL;
+	adapter = esp_hosted_sysfs_adapter(dev);
+	if (!adapter)
+		return -ENODEV;
+	ret = esp_reset_adapter(adapter);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_WO(esp_hosted_reset);
+
+static ssize_t esp_hosted_firmware_version_show(struct device *dev,
+						  struct device_attribute *attr,
+						  char *buf)
+{
+	struct esp_adapter *adapter = esp_hosted_sysfs_adapter(dev);
+	char version[ESP_VERSION_BUFFER_SIZE + 1];
+
+	(void)attr;
+	if (!adapter)
+		return -ENODEV;
+	esp_snapshot_firmware_version(adapter, version, sizeof(version));
+	return scnprintf(buf, PAGE_SIZE, "%s\n",
+			 version[0] ? version : "unknown");
+}
+static DEVICE_ATTR_RO(esp_hosted_firmware_version);
+
+static ssize_t esp_hosted_capabilities_show(struct device *dev,
+					    struct device_attribute *attr,
+					    char *buf)
+{
+	struct esp_adapter *adapter = esp_hosted_sysfs_adapter(dev);
+
+	(void)attr;
+	if (!adapter)
+		return -ENODEV;
+	return scnprintf(buf, PAGE_SIZE, "0x%08x 0x%08x\n",
+			 READ_ONCE(adapter->capabilities),
+			 READ_ONCE(adapter->ext_capabilities));
+}
+static DEVICE_ATTR_RO(esp_hosted_capabilities);
+
+static ssize_t esp_hosted_state_show(struct device *dev,
+				     struct device_attribute *attr,
+				     char *buf)
+{
+	struct esp_adapter *adapter = esp_hosted_sysfs_adapter(dev);
+	const char *state;
+
+	(void)attr;
+	if (!adapter)
+		return -ENODEV;
+	if (test_bit(ESP_FW_RECOVERY_EXHAUSTED, &adapter->state_flags))
+		state = "failed";
+	else if (test_bit(ESP_FW_RECOVERY_PENDING, &adapter->state_flags) ||
+		 test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags))
+		state = "recovering";
+	else if (atomic_read(&adapter->state) >= ESP_CONTEXT_READY &&
+		 test_bit(ESP_INIT_DONE, &adapter->state_flags))
+		state = "ready";
+	else
+		state = "initializing";
+	return scnprintf(buf, PAGE_SIZE, "%s\n", state);
+}
+static DEVICE_ATTR_RO(esp_hosted_state);
+
+static ssize_t esp_hosted_radio_service_status_show(struct device *dev,
+						      struct device_attribute *attr,
+						      char *buf)
+{
+	struct esp_adapter *adapter = esp_hosted_sysfs_adapter(dev);
+	const char *status;
+	u64 requested, applied, canceled, failed;
+	u8 desired, active;
+	int error;
+
+	(void)attr;
+	if (!adapter)
+		return -ENODEV;
+	mutex_lock(&esp_management_lock);
+	requested = adapter->radio_service_request_generation;
+	applied = adapter->radio_service_applied_generation;
+	canceled = adapter->radio_service_canceled_generation;
+	failed = adapter->radio_service_failed_generation;
+	error = adapter->radio_service_last_error;
+	desired = adapter->radio_service_desired;
+	active = adapter->radio_service_active;
+	if (!adapter->binding_active)
+		status = "canceled";
+	else if (test_bit(ESP_INIT_DONE, &adapter->state_flags) &&
+		 !(READ_ONCE(adapter->ext_capabilities) &
+		   ESP_EXT_CAP_RADIO_SERVICE_CTRL))
+		status = "firmware-fixed";
+	else if (requested == applied)
+		status = desired == active ? "applied" : "partial";
+	else if (requested == failed)
+		status = "failed";
+	else if (requested == canceled)
+		status = "canceled";
+	else
+		status = "pending";
+	mutex_unlock(&esp_management_lock);
+	return scnprintf(buf, PAGE_SIZE,
+			 "status=%s requested=%llu applied=%llu canceled=%llu failed=%llu error=%d desired=%s active=%s\n",
+			 status, (unsigned long long)requested,
+			 (unsigned long long)applied,
+			 (unsigned long long)canceled,
+			 (unsigned long long)failed, error,
+			 esp_radio_service_name(desired),
+			 esp_radio_service_name(active));
+}
+static DEVICE_ATTR_RO(esp_hosted_radio_service_status);
+
+/* The log override belongs to the binding, not the module default. */
+static int esp_adapter_log_level_set(struct esp_adapter *adapter, int level)
+{
+	int ret = 0;
+
+	if (!adapter || (level != -1 &&
+	    (level < ESP_ERR || level > ESP_VERBOSE)))
+		return -EINVAL;
+	mutex_lock(&esp_management_lock);
+	if (!esp_management_ready_locked(adapter))
+		ret = -ENODEV;
+	else
+		WRITE_ONCE(adapter->log_level_override, level);
+	mutex_unlock(&esp_management_lock);
+	return ret;
+}
+
+static ssize_t esp_hosted_log_level_show(struct device *dev,
+					  struct device_attribute *attr, char *buf)
+{
+	struct esp_adapter *adapter = esp_hosted_sysfs_adapter(dev);
+
+	(void)attr;
+	if (!adapter)
+		return -ENODEV;
+	return scnprintf(buf, PAGE_SIZE, "%d\n",
+			 READ_ONCE(adapter->log_level_override));
+}
+
+static ssize_t esp_hosted_log_level_store(struct device *dev,
+					   struct device_attribute *attr,
+					   const char *buf, size_t count)
+{
+	struct esp_adapter *adapter;
+	char value[16];
+	int level;
+	int ret;
+
+	(void)attr;
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+	if (!count || count >= sizeof(value))
+		return -EINVAL;
+	memcpy(value, buf, count);
+	value[count] = '\0';
+	ret = kstrtoint(value, 0, &level);
+	if (ret)
+		return ret;
+	if (level != -1 && (level < ESP_ERR || level > ESP_VERBOSE))
+		return -EINVAL;
+	adapter = esp_hosted_sysfs_adapter(dev);
+	if (!adapter)
+		return -ENODEV;
+	ret = esp_adapter_log_level_set(adapter, level);
+	return ret ? ret : count;
+}
+/* -1 restores inheritance from the historic module-wide log_level default. */
+static DEVICE_ATTR(esp_hosted_log_level, 0600,
+		   esp_hosted_log_level_show, esp_hosted_log_level_store);
+
+static struct attribute *esp_hosted_device_attrs[] = {
+	&dev_attr_esp_hosted_instance.attr,
+	&dev_attr_esp_hosted_transport.attr,
+	&dev_attr_esp_hosted_bus_path.attr,
+	&dev_attr_esp_hosted_radio_service.attr,
+	&dev_attr_esp_hosted_radio_service_active.attr,
+	&dev_attr_esp_hosted_raw_tp_mode.attr,
+	&dev_attr_esp_hosted_ota_path.attr,
+	&dev_attr_esp_hosted_reset.attr,
+	&dev_attr_esp_hosted_firmware_version.attr,
+	&dev_attr_esp_hosted_capabilities.attr,
+	&dev_attr_esp_hosted_state.attr,
+	&dev_attr_esp_hosted_radio_service_status.attr,
+	&dev_attr_esp_hosted_log_level.attr,
+	NULL,
+};
+
+static const struct attribute_group esp_hosted_device_group = {
+	.attrs = esp_hosted_device_attrs,
+};
+
+int esp_register_device_identity(struct esp_adapter *adapter)
+{
+	struct device *dev;
+	int ret;
+
+	if (!adapter || !adapter->registry_attached)
+		return -ENODEV;
+	dev = READ_ONCE(adapter->dev);
+	if (!dev)
+		return -ENODEV;
+	if (adapter->sysfs_identity_registered)
+		return 0;
+
+	/* Publish the lookup before creating files; roll it back on failure. */
+	mutex_lock(&esp_management_lock);
+	adapter->sysfs_identity_dev = get_device(dev);
+	mutex_unlock(&esp_management_lock);
+	ret = sysfs_create_group(&dev->kobj, &esp_hosted_device_group);
+	if (ret) {
+		mutex_lock(&esp_management_lock);
+		adapter->sysfs_identity_dev = NULL;
+		mutex_unlock(&esp_management_lock);
+		put_device(dev);
+		return ret;
+	}
+	adapter->sysfs_identity_registered = true;
+	return 0;
+}
+
+static void esp_unregister_device_identity(struct esp_adapter *adapter)
+{
+	struct device *dev;
+
+	if (!adapter || !adapter->sysfs_identity_registered)
+		return;
+	dev = adapter->sysfs_identity_dev;
+	sysfs_remove_group(&dev->kobj, &esp_hosted_device_group);
+	mutex_lock(&esp_management_lock);
+	adapter->sysfs_identity_dev = NULL;
+	adapter->sysfs_identity_registered = false;
+	mutex_unlock(&esp_management_lock);
+	put_device(dev);
+}
+
+/* Caller owns esp_management_lock. Retire the binding exactly once. */
+static void esp_binding_deactivate_locked(struct esp_adapter *adapter)
+{
+	if (!adapter->binding_active)
+		return;
+
+	if (adapter->radio_service_request_generation != adapter->radio_service_applied_generation)
+		adapter->radio_service_canceled_generation = adapter->radio_service_request_generation;
+	WRITE_ONCE(adapter->log_level_override, -1);
+	adapter->binding_active = false;
+	if (!WARN_ON_ONCE(!esp_bound_count))
+		esp_bound_count--;
+}
+
+static void esp_registry_remove(struct esp_adapter *adapter)
+{
+	if (!adapter)
+		return;
+	mutex_lock(&esp_management_lock);
+	if (adapter->registry_attached) {
+		adapter->registry_attached = false;
+		list_del_init(&adapter->registry_node);
+		esp_binding_deactivate_locked(adapter);
+		esp_ida_free(&esp_adapter_ids, adapter->instance_id);
+	}
+	mutex_unlock(&esp_management_lock);
+}
+
+
+const char *esp_radio_service_name(u8 service)
+{
 	switch (service) {
 	case ESP_RADIO_SERVICE_NONE:
 		return "none";
@@ -63,36 +781,105 @@ static const char *esp_radio_service_name(u8 service)
 	}
 }
 
-static int radio_service_param_set(const char *val,
-				   const struct kernel_param *kp)
+static int esp_radio_service_parse(const char *val, u8 *requested)
 {
-	u8 requested;
-
-	(void)kp;
+	if (!val || !requested)
+		return -EINVAL;
 	if (sysfs_streq(val, "none"))
-		requested = ESP_RADIO_SERVICE_NONE;
+		*requested = ESP_RADIO_SERVICE_NONE;
 	else if (sysfs_streq(val, "bt") || sysfs_streq(val, "bluetooth"))
-		requested = ESP_RADIO_SERVICE_BT;
+		*requested = ESP_RADIO_SERVICE_BT;
 	else if (sysfs_streq(val, "154") || sysfs_streq(val, "802154") ||
 		 sysfs_streq(val, "ieee802154") || sysfs_streq(val, "rcp"))
-		requested = ESP_RADIO_SERVICE_IEEE802154;
+		*requested = ESP_RADIO_SERVICE_IEEE802154;
 	else if (sysfs_streq(val, "both") || sysfs_streq(val, "all") ||
 		 sysfs_streq(val, "bt+154") || sysfs_streq(val, "154+bt") ||
 		 sysfs_streq(val, "bt,154") || sysfs_streq(val, "154,bt"))
-		requested = ESP_RADIO_SERVICE_ALL;
+		*requested = ESP_RADIO_SERVICE_ALL;
 	else
 		return -EINVAL;
-
-	mutex_lock(&radio_service_lock);
-	radio_service_desired = requested;
-	mutex_unlock(&radio_service_lock);
-
-	if (test_bit(ESP_INIT_DONE, &adapter.state_flags) &&
-	    !test_bit(ESP_DRIVER_UNLOADING, &adapter.state_flags) &&
-	    !test_bit(ESP_TRANSPORT_REMOVING, &adapter.state_flags))
-		schedule_work(&adapter.radio_service_work);
-
 	return 0;
+}
+
+/* A targeted device operation remains valid even when the compatibility global
+ * module parameter is ambiguous because multiple adapters are attached. */
+/* Serialize control-work enqueue with removal and recovery admission. */
+static void esp_queue_control_work_locked(struct esp_adapter *adapter,
+					  struct work_struct *work)
+{
+	if (esp_data_session_ready(adapter) &&
+	    (work != &adapter->radio_service_work ||
+	     adapter->fw_publication != ESP_BOOT_WLAN))
+		schedule_work(work);
+}
+
+void esp_queue_control_work(struct esp_adapter *adapter,
+				   struct work_struct *work)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
+	esp_queue_control_work_locked(adapter, work);
+	spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
+}
+
+/* The caller selects the target and owns esp_management_lock. */
+static int esp_radio_service_set_locked(struct esp_adapter *adapter, u8 requested)
+{
+	if (test_bit(ESP_INIT_DONE, &adapter->state_flags) &&
+	    !(READ_ONCE(adapter->ext_capabilities) & ESP_EXT_CAP_RADIO_SERVICE_CTRL))
+		return -EOPNOTSUPP;
+
+	adapter->radio_service_desired = requested;
+	adapter->radio_service_request_generation = ++radio_service_policy_generation;
+	adapter->radio_service_failed_generation = 0;
+	adapter->radio_service_last_error = 0;
+	esp_queue_control_work(adapter, &adapter->radio_service_work);
+	return 0;
+}
+
+static int esp_radio_service_set_adapter(struct esp_adapter *adapter, const char *val)
+{
+	u8 requested;
+	int ret;
+
+	ret = esp_radio_service_parse(val, &requested);
+	if (ret)
+		return ret;
+	mutex_lock(&esp_management_lock);
+	ret = esp_management_ready_locked(adapter) ?
+		esp_radio_service_set_locked(adapter, requested) : -ENODEV;
+	mutex_unlock(&esp_management_lock);
+	return ret;
+}
+
+static int radio_service_param_set(const char *val,
+				   const struct kernel_param *kp)
+{
+	struct esp_adapter *sole;
+	u8 requested;
+	int ret;
+
+	(void)kp;
+	ret = esp_radio_service_parse(val, &requested);
+	if (ret)
+		return ret;
+
+	mutex_lock(&esp_management_lock);
+	if (esp_bound_count > 1) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+	sole = esp_sole_bound_adapter_locked();
+	if (sole)
+		ret = esp_radio_service_set_locked(sole, requested);
+	else
+		++radio_service_policy_generation;
+	if (!ret)
+		radio_service_desired = requested;
+unlock:
+	mutex_unlock(&esp_management_lock);
+	return ret;
 }
 
 static int radio_service_param_get(char *buf, const struct kernel_param *kp)
@@ -100,9 +887,9 @@ static int radio_service_param_get(char *buf, const struct kernel_param *kp)
 	u8 desired;
 
 	(void)kp;
-	mutex_lock(&radio_service_lock);
+	mutex_lock(&esp_management_lock);
 	desired = radio_service_desired;
-	mutex_unlock(&radio_service_lock);
+	mutex_unlock(&esp_management_lock);
 	return scnprintf(buf, PAGE_SIZE, "%s\n", esp_radio_service_name(desired));
 }
 
@@ -114,16 +901,20 @@ static const struct kernel_param_ops radio_service_param_ops = {
 static int radio_service_active_param_get(char *buf,
 					  const struct kernel_param *kp)
 {
-	u8 active;
+	struct esp_adapter *sole;
+	const char *name = "none";
 
 	(void)kp;
-	if (test_bit(ESP_INIT_DONE, &adapter.state_flags) &&
-	    !(adapter.ext_capabilities & ESP_EXT_CAP_RADIO_SERVICE_CTRL))
-		return scnprintf(buf, PAGE_SIZE, "legacy\n");
-
-	active = READ_ONCE(adapter.radio_service_active);
-	return scnprintf(buf, PAGE_SIZE, "%s\n",
-			 esp_radio_service_name(active));
+	mutex_lock(&esp_management_lock);
+	if (esp_bound_count > 1) {
+		name = "multiple";
+	} else if (esp_bound_count == 1) {
+		sole = esp_sole_bound_adapter_locked();
+		if (sole)
+			name = esp_radio_service_name(READ_ONCE(sole->radio_service_active));
+	}
+	mutex_unlock(&esp_management_lock);
+	return scnprintf(buf, PAGE_SIZE, "%s\n", name);
 }
 
 static const struct kernel_param_ops radio_service_active_param_ops = {
@@ -132,13 +923,204 @@ static const struct kernel_param_ops radio_service_active_param_ops = {
 
 
 module_param(clockspeed, uint, S_IRUSR | S_IRGRP | S_IROTH);
-MODULE_PARM_DESC(clockspeed, "Hosts clock speed in MHz");
+MODULE_PARM_DESC(clockspeed, "Host clock speed in MHz");
 
-module_param(raw_tp_mode, uint, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
+/* The compatibility module parameter is unambiguous for zero/one adapter.
+ * With multiple slaves, a global write must not change an arbitrary device. */
+static bool esp_raw_tp_mode_valid(unsigned int mode)
+{
+	const unsigned int mask = ESP_TEST_RAW_TP_HOST_TO_ESP |
+				  ESP_TEST_RAW_TP_ESP_TO_HOST;
+
+	return !(mode & ~mask);
+}
+
+/* Select the synthetic-throughput test for a specific firmware session.
+ * The bitmask accepts H2E, E2H or both. The value is latched by the next
+ * BOOT reconstruction. Changing an active nonzero test would corrupt
+ * in-flight producer/statistics accounting. */
+static int esp_raw_tp_mode_set_locked(struct esp_adapter *adapter, unsigned int mode)
+{
+	unsigned int current_mode = READ_ONCE(adapter->raw_tp_mode);
+	unsigned long flags;
+	int ret = 0;
+
+	/*
+	 * A reconstruction reads the mode several times (firmware start command,
+	 * E2H/H2E producers). Latch it for the whole BOOT publication: checking
+	 * and writing under fw_recovery_lock orders this against BOOT admission.
+	 */
+	spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
+	if (adapter->fw_publication != ESP_BOOT_IDLE ||
+	    (test_bit(ESP_INIT_DONE, &adapter->state_flags) &&
+	     current_mode && current_mode != mode))
+		ret = -EBUSY;
+	else
+		WRITE_ONCE(adapter->raw_tp_mode, mode);
+	spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
+	return ret;
+}
+
+static int esp_raw_tp_mode_set_adapter(struct esp_adapter *adapter, unsigned int mode)
+{
+	int ret;
+
+	if (!esp_raw_tp_mode_valid(mode))
+		return -EINVAL;
+	mutex_lock(&esp_management_lock);
+	ret = esp_management_ready_locked(adapter) ?
+		esp_raw_tp_mode_set_locked(adapter, mode) : -ENODEV;
+	mutex_unlock(&esp_management_lock);
+	return ret;
+}
+
+/* Exchange ownership of the one-shot image with a BOOT consumer.
+ * The caller frees the displaced path outside the management lock.
+ */
+static int esp_queue_ota_locked(struct esp_adapter *adapter, char **path)
+{
+	if (!esp_management_bound_locked(adapter) ||
+	    test_bit(ESP_CLEANUP_IN_PROGRESS, &adapter->state_flags) ||
+	    test_bit(ESP_OTA_IN_PROGRESS, &adapter->state_flags))
+		return -ENODEV;
+
+	*path = xchg(&adapter->ota_path, *path);
+	return 0;
+}
+
+static int esp_queue_adapter_ota(struct esp_adapter *adapter, const char *path)
+{
+	char *new_path;
+	size_t len;
+	int ret;
+
+	if (!adapter || !path || path[0] != '/')
+		return -EINVAL;
+	len = strnlen(path, PATH_MAX);
+	if (!len || len >= PATH_MAX)
+		return -ENAMETOOLONG;
+	new_path = kstrdup(path, GFP_KERNEL);
+	if (!new_path)
+		return -ENOMEM;
+
+	mutex_lock(&esp_management_lock);
+	ret = esp_management_ready_locked(adapter) ?
+		esp_queue_ota_locked(adapter, &new_path) : -ENODEV;
+	mutex_unlock(&esp_management_lock);
+	kfree(new_path);
+	return ret;
+}
+
+static int raw_tp_mode_param_set(const char *val, const struct kernel_param *kp)
+{
+	struct esp_adapter *sole;
+	unsigned int mode;
+	int ret;
+
+	(void)kp;
+	ret = kstrtouint(val, 0, &mode);
+	if (ret)
+		return ret;
+	if (!esp_raw_tp_mode_valid(mode))
+		return -EINVAL;
+
+	mutex_lock(&esp_management_lock);
+	if (esp_bound_count > 1) {
+		ret = -EBUSY;
+	} else if (esp_bound_count == 1) {
+		sole = esp_sole_bound_adapter_locked();
+		ret = sole ? esp_raw_tp_mode_set_locked(sole, mode) : -ENODEV;
+	}
+	if (!ret)
+		WRITE_ONCE(raw_tp_mode, mode);
+	mutex_unlock(&esp_management_lock);
+	return ret;
+}
+
+static int raw_tp_mode_param_get(char *buf, const struct kernel_param *kp)
+{
+	unsigned int mode;
+
+	(void)kp;
+	mutex_lock(&esp_management_lock);
+	mode = raw_tp_mode;
+	mutex_unlock(&esp_management_lock);
+	return scnprintf(buf, PAGE_SIZE, "%u\n", mode);
+}
+
+static const struct kernel_param_ops raw_tp_mode_param_ops = {
+	.set = raw_tp_mode_param_set,
+	.get = raw_tp_mode_param_get,
+};
+
+module_param_cb(raw_tp_mode, &raw_tp_mode_param_ops, NULL,
+		S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
 MODULE_PARM_DESC(raw_tp_mode, "Mode chosen to test raw throughput");
 
-module_param(ota_file, charp, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
-MODULE_PARM_DESC(ota_file, "Ota file to update ESP firmware");
+/* A standalone module can also bind multiple devices. Insertion-time OTA
+ * cannot identify the target; allow a runtime compatibility write only
+ * for exactly one ready binding, or use the explicit per-device attribute.
+ */
+static int ota_file_param_set(const char *val, const struct kernel_param *kp)
+{
+	struct esp_adapter *sole;
+	char *new_path;
+	size_t len;
+	int ret = 0;
+
+	(void)kp;
+	if (!val || val[0] != '/')
+		return -EINVAL;
+	new_path = kstrdup(val, GFP_KERNEL);
+	if (!new_path)
+		return -ENOMEM;
+	strim(new_path);
+	len = strnlen(new_path, PATH_MAX);
+	if (!len || len >= PATH_MAX) {
+		kfree(new_path);
+		return -ENAMETOOLONG;
+	}
+
+	if (!READ_ONCE(esp_module_started)) {
+		kfree(new_path);
+		pr_err("ota_file= at insertion is ambiguous; use the device's esp_hosted_ota_path sysfs attribute\n");
+		return -EINVAL;
+	}
+	if (!capable(CAP_SYS_ADMIN)) {
+		kfree(new_path);
+		return -EPERM;
+	}
+
+	mutex_lock(&esp_management_lock);
+	if (!esp_bound_count) {
+		ret = -ENODEV;
+	} else if (esp_bound_count > 1) {
+		ret = -EBUSY;
+	} else {
+		sole = esp_sole_bound_adapter_locked();
+		ret = esp_management_ready_locked(sole) ?
+			esp_queue_ota_locked(sole, &new_path) : -ENODEV;
+	}
+	mutex_unlock(&esp_management_lock);
+	kfree(new_path);
+	return ret;
+}
+
+static int ota_file_param_get(char *buf, const struct kernel_param *kp)
+{
+	(void)kp;
+	/* Do not expose a host filesystem firmware path through a global ABI. */
+	return scnprintf(buf, PAGE_SIZE, "write-only\n");
+}
+
+static const struct kernel_param_ops ota_file_param_ops = {
+	.set = ota_file_param_set,
+	.get = ota_file_param_get,
+};
+
+module_param_cb(ota_file, &ota_file_param_ops, NULL, S_IWUSR);
+MODULE_PARM_DESC(ota_file,
+		 "Runtime OTA path; requires exactly one ready binding; use per-device sysfs for multiple adapters");
 
 module_param_cb(radio_service, &radio_service_param_ops, NULL, 0644);
 MODULE_PARM_DESC(radio_service,
@@ -148,32 +1130,53 @@ module_param_cb(radio_service_active, &radio_service_active_param_ops, NULL, 044
 MODULE_PARM_DESC(radio_service_active,
 		 "Currently active secondary-radio service bitmask");
 
-static void deinit_adapter(void);
 static int esp_publish_network_ifaces(struct esp_adapter *adapter);
-static void esp_finish_reconstruction(struct esp_adapter *adapter);
+static bool esp_finish_reconstruction(struct esp_adapter *adapter,
+				      u32 generation, enum esp_boot_publication phase);
 
 
-static struct multicast_list mcast_list = {0};
-/*struct esp_device esp_dev;*/
-
-struct esp_adapter *esp_get_adapter(void)
+/* Removal stops new RX reads as well as interrupt-driven work admission.
+ * Module exit may temporarily admit the last firmware deinit response.
+ */
+static bool esp_rx_work_allowed(struct esp_adapter *adapter)
 {
-	return &adapter;
+	return !test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags) &&
+		(!test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags) ||
+		 test_bit(ESP_ALLOW_DEINIT, &adapter->state_flags));
 }
 
 void esp_process_new_packet_intr(struct esp_adapter *adapter)
 {
-	if (!adapter || !adapter->if_rx_workqueue)
-		return;
-	if (test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags) ||
-	    (test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags) &&
-	     !test_bit(ESP_ALLOW_DEINIT, &adapter->state_flags)))
+	if (!adapter || !adapter->if_rx_workqueue || !esp_rx_work_allowed(adapter))
 		return;
 
 	queue_work(adapter->if_rx_workqueue, &adapter->if_rx_work);
 }
 
-static void esp_recovery_drop_tx_unlocked(struct esp_adapter *adapter)
+/* Recovery admission is distinct from normal data admission and manual
+ * retry of an exhausted episode. Call under fw_recovery_lock.
+ */
+static bool esp_recovery_bound(struct esp_adapter *adapter)
+{
+	return READ_ONCE(adapter->if_context) &&
+		!test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags) &&
+		!test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags);
+}
+
+static bool esp_recovery_allowed(struct esp_adapter *adapter)
+{
+	return esp_recovery_bound(adapter) &&
+		!test_bit(ESP_FW_RECOVERY_EXHAUSTED, &adapter->state_flags);
+}
+
+static bool esp_boot_generation_current_locked(struct esp_adapter *adapter,
+					      u32 generation)
+{
+	return esp_recovery_allowed(adapter) &&
+		generation == atomic_read(&adapter->fw_recovery_gen);
+}
+
+static void esp_recovery_drop_tx_locked(struct esp_adapter *adapter)
 {
 	/* Only clamp READY → RX_READY. Never raise DISABLED: reconstruct fail
 	 * quiesces to DISABLED, and a later schedule_recovery must not revive
@@ -182,23 +1185,26 @@ static void esp_recovery_drop_tx_unlocked(struct esp_adapter *adapter)
 		atomic_set(&adapter->state, ESP_CONTEXT_RX_READY);
 }
 
-void esp_schedule_recovery(struct esp_adapter *adapter,
+/* All delayed recovery enqueue paths share removal serialization. */
+static void esp_queue_recovery_locked(struct esp_adapter *adapter,
+				      unsigned int delay_ms, bool restart_timer)
+{
+	if (restart_timer)
+		mod_delayed_work(system_wq, &adapter->fw_recovery_work,
+				 msecs_to_jiffies(delay_ms));
+	else
+		schedule_delayed_work(&adapter->fw_recovery_work,
+				      msecs_to_jiffies(delay_ms));
+}
+
+/* Caller holds fw_recovery_lock and has checked removal admission. */
+static void esp_schedule_recovery_locked(struct esp_adapter *adapter,
 		unsigned int delay_ms, bool restart_timer, bool fw_reset)
 {
-	unsigned long flags;
-
-	if (!adapter)
-		return;
-
-	spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
-	if (test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags) ||
-	    test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags)) {
-		spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
-		return;
-	}
-
 	if (fw_reset) {
 		set_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags);
+		/* Firmware state is being discarded: fence in-flight commands. */
+		atomic_inc(&adapter->cmd_incarnation);
 		if (adapter->if_ops && adapter->if_ops->note_fw_reset)
 			adapter->if_ops->note_fw_reset(adapter);
 	}
@@ -209,278 +1215,474 @@ void esp_schedule_recovery(struct esp_adapter *adapter,
 	/* Reconstruction owns READY. Remember the request via PENDING/gen, but
 	 * do not drop Host→ESP TX here: the worker returns without recovering
 	 * until commit. */
-	if (!test_bit(ESP_ALLOW_RECONSTRUCT, &adapter->state_flags))
-		esp_recovery_drop_tx_unlocked(adapter);
+	if (!esp_boot_reconstructing(adapter))
+		esp_recovery_drop_tx_locked(adapter);
+
+	/* The queue operation is non-sleeping and must stay under the same
+	 * admission lock as the removal flag. Without this, remove can set
+	 * REMOVING and finish cancel_delayed_work_sync() in the gap between
+	 * our test and our delayed-work enqueue, leaving a use-after-free. */
+	esp_queue_recovery_locked(adapter, delay_ms, restart_timer);
+}
+
+static void esp_schedule_recovery(struct esp_adapter *adapter, bool fw_reset)
+{
+	unsigned long flags;
+
+	if (!adapter)
+		return;
+
+	spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
+	if (esp_recovery_allowed(adapter))
+		esp_schedule_recovery_locked(adapter, ESP_FW_RECOVERY_QUIET_MS,
+					     false, fw_reset);
 	spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
+}
 
+void esp_mark_transport_removing(struct esp_adapter *adapter)
+{
+	unsigned long flags;
 
+	if (!adapter)
+		return;
+	WRITE_ONCE(adapter->management_ready, false);
+	/* Removal closes recovery admission under exactly the same lock as
+	 * queueing. The caller can now cancel_delayed_work_sync() without a
+	 * late rearm. */
+	spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
+	set_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags);
+	set_bit(ESP_CLEANUP_IN_PROGRESS, &adapter->state_flags);
+	clear_bit(ESP_INIT_DONE, &adapter->state_flags);
+	WRITE_ONCE(adapter->fw_publication, ESP_BOOT_IDLE);
+	atomic_set(&adapter->state, ESP_CONTEXT_DISABLED);
+	spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
+	esp_cmd_abort_waiters(adapter);
+
+	/*
+	 * Low-rate reset/configuration controls pin binding_sem while touching
+	 * backend state. Publish REMOVING first so new readers fail admission,
+	 * then drain every operation that was already admitted before any bus
+	 * resource, workqueue or transport context is destroyed.
+	 */
+	down_write(&adapter->binding_sem);
+	up_write(&adapter->binding_sem);
+}
+
+/* Endpoint controls can be joined during either BOOT reconstruction or
+ * physical teardown; the BOOT and recovery workers have separate owners. */
+static void esp_cancel_endpoint_control_work(struct esp_adapter *adapter)
+{
+	esp_regulatory_cancel(adapter);
+	cancel_work_sync(&adapter->radio_service_work);
+	cancel_work_sync(&adapter->mac_filter_work);
+}
+
+/* Physical removal/probe rollback only, never from the BOOT worker itself. */
+void esp_stop_adapter_control_work(struct esp_adapter *adapter)
+{
+	if (!adapter)
+		return;
+	cancel_delayed_work_sync(&adapter->fw_recovery_work);
+	if (adapter->events_wq)
+		cancel_work_sync(&adapter->events_work);
+	esp_cancel_endpoint_control_work(adapter);
+}
+
+/* Call after the bus has stopped all producers (IRQ, URB, worker/thread).
+ * RX is drained before BOOT events because RX can publish an event. */
+void esp_drain_adapter_work(struct esp_adapter *adapter)
+{
+	if (!adapter)
+		return;
+	esp_cmd_abort_waiters(adapter);
+	cancel_delayed_work_sync(&adapter->fw_recovery_work);
+	if (adapter->if_rx_workqueue)
+		cancel_work_sync(&adapter->if_rx_work);
+	if (adapter->events_wq)
+		cancel_work_sync(&adapter->events_work);
+	skb_queue_purge(&adapter->events_skb_q);
+	test_raw_tp_cleanup(adapter);
+}
+
+/* Standalone watchdog/recovery re-arms share teardown admission. They do not
+ * request a new reset generation and therefore must not call
+ * esp_schedule_recovery(), which does increment fw_recovery_gen. */
+void esp_arm_fw_recovery_work(struct esp_adapter *adapter,
+			     unsigned int delay_ms, bool restart_timer)
+{
+	unsigned long flags;
+
+	if (!adapter)
+		return;
 	if (!delay_ms)
 		delay_ms = ESP_FW_RECOVERY_QUIET_MS;
 
-	/* Bus errors can fire continuously during a flash. Do not reset the
-	 * timer on every error or recovery never runs. OTA/watchdog may. */
-	if (restart_timer)
-		mod_delayed_work(system_wq, &adapter->fw_recovery_work,
-				 msecs_to_jiffies(delay_ms));
-	else
-		schedule_delayed_work(&adapter->fw_recovery_work,
-				      msecs_to_jiffies(delay_ms));
+	spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
+	if (esp_recovery_allowed(adapter))
+		esp_queue_recovery_locked(adapter, delay_ms, restart_timer);
+	spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
+}
+
+/* Complete only the attempt that the asynchronous reset worker executed.
+ * A stale completion must not clear newer intent or move its watchdog.
+ */
+bool esp_complete_reset_attempt(struct esp_adapter *adapter, u32 attempt_id, int ret)
+{
+	unsigned long flags;
+	bool admitted;
+
+	spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
+	admitted = esp_reset_attempt_current_locked(adapter, attempt_id);
+	if (admitted) {
+		if (ret >= 0)
+			clear_bit(ESP_FW_RESTART_NEEDED, &adapter->state_flags);
+		esp_queue_recovery_locked(adapter, ESP_FW_RECOVERY_QUIET_MS, true);
+	}
+	spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
+	return admitted;
 }
 
 void esp_schedule_transport_recovery(struct esp_adapter *adapter)
 {
-	esp_schedule_recovery(adapter, ESP_FW_RECOVERY_QUIET_MS, false, false);
+	esp_schedule_recovery(adapter, false);
 }
 
 void esp_schedule_fw_reset_recovery(struct esp_adapter *adapter)
 {
-	esp_schedule_recovery(adapter, ESP_FW_RECOVERY_QUIET_MS, false, true);
+	esp_schedule_recovery(adapter, true);
 }
 
-/* A physical driver binding is a new host-side recovery episode. SPI never
- * re-enumerates as part of its own reset, so it always starts clean. SDIO may
- * disappear/reprobe while mmc_hw_reset() is still the active counted attempt;
- * preserve that episode only while its deadline is armed and it is not already
- * terminal. */
-void esp_reset_boot_recovery_for_binding(struct esp_adapter *adapter,
-		bool preserve_active_reset)
+/* Clear a completed or abandoned request, not the independent boot budget. */
+static void esp_clear_recovery_request_locked(struct esp_adapter *adapter)
+{
+	clear_bit(ESP_FW_RECOVERY_PENDING, &adapter->state_flags);
+	clear_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags);
+	clear_bit(ESP_FW_RESTART_NEEDED, &adapter->state_flags);
+}
+
+/* Caller holds fw_recovery_lock; manual reset starts a fresh episode. */
+static void esp_reset_boot_recovery_locked(struct esp_adapter *adapter)
+{
+	WRITE_ONCE(adapter->fw_publication, ESP_BOOT_IDLE);
+	adapter->fw_boot_reset_attempts = 0;
+	adapter->fw_boot_deadline = 0;
+	adapter->fw_recovery_backoff_ms = ESP_FW_RECOVERY_QUIET_MS;
+	clear_bit(ESP_FW_RECOVERY_EXHAUSTED, &adapter->state_flags);
+	esp_clear_recovery_request_locked(adapter);
+	clear_bit(ESP_CLEANUP_IN_PROGRESS, &adapter->state_flags);
+}
+
+/* Restart intent without a deadline means dispatch is still pending.
+ * Do not revive an already acknowledged attempt on a duplicate request.
+ */
+static bool esp_restart_pending_locked(struct esp_adapter *adapter)
+{
+	return !adapter->fw_boot_deadline &&
+		test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags) &&
+		test_bit(ESP_FW_RESTART_NEEDED, &adapter->state_flags);
+}
+
+static u32 esp_mark_restart_locked(struct esp_adapter *adapter)
+{
+	if (!adapter->fw_boot_deadline)
+		set_bit(ESP_FW_RESTART_NEEDED, &adapter->state_flags);
+	return atomic_read(&adapter->fw_recovery_gen);
+}
+
+/* Reserve a fresh episode atomically with the busy check. In particular,
+ * concurrent operator requests must not clear each other's reset budget.
+ * Exhaustion is terminal for automatic recovery, but an operator may retry
+ * once cleanup/reconstruction has finished. Duplicate-identity quarantine
+ * remains inaccessible through the removal admission check.
+ */
+static int esp_admit_manual_reset(struct esp_adapter *adapter, u32 *generation)
 {
 	unsigned long flags;
-	bool active_reset;
-
-	if (!adapter)
-		return;
+	int ret = 0;
 
 	spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
-	active_reset = adapter->fw_boot_deadline &&
-		test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags) &&
-		!test_bit(ESP_FW_RECOVERY_EXHAUSTED, &adapter->state_flags);
-	if (!preserve_active_reset || !active_reset) {
-		adapter->fw_boot_reset_attempts = 0;
-		adapter->fw_boot_deadline = 0;
-		adapter->fw_recovery_backoff_ms = ESP_FW_RECOVERY_QUIET_MS;
-		clear_bit(ESP_FW_RECOVERY_EXHAUSTED, &adapter->state_flags);
-		clear_bit(ESP_FW_RECOVERY_PENDING, &adapter->state_flags);
-		clear_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags);
-		clear_bit(ESP_FW_RESTART_NEEDED, &adapter->state_flags);
-		clear_bit(ESP_ALLOW_RECONSTRUCT, &adapter->state_flags);
-		clear_bit(ESP_CLEANUP_IN_PROGRESS, &adapter->state_flags);
+	if (!esp_recovery_bound(adapter)) {
+		ret = -ENODEV;
+	} else if (test_bit(ESP_OTA_IN_PROGRESS, &adapter->state_flags) ||
+		   test_bit(ESP_CLEANUP_IN_PROGRESS, &adapter->state_flags) ||
+		   adapter->fw_publication != ESP_BOOT_IDLE ||
+		   (!test_bit(ESP_FW_RECOVERY_EXHAUSTED, &adapter->state_flags) &&
+		    (test_bit(ESP_FW_RECOVERY_PENDING, &adapter->state_flags) ||
+		     test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags) ||
+		     adapter->fw_boot_deadline))) {
+		ret = -EBUSY;
+	} else {
+		esp_reset_boot_recovery_locked(adapter);
+		esp_schedule_recovery_locked(adapter, ESP_FW_RECOVERY_QUIET_MS,
+					     false, true);
+		*generation = esp_mark_restart_locked(adapter);
 	}
 	spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
+	return ret;
 }
 
-void esp_request_firmware_restart(struct esp_adapter *adapter)
+static void esp_request_firmware_restart_pinned(struct esp_adapter *adapter, u32 generation)
 {
 	unsigned long flags;
-	int ret = -ENODEV;
+	int ret;
 	unsigned int attempt;
-
-	if (!adapter)
-		return;
+	u32 attempt_id;
 
 	/* A reset already queued/ACKed keeps its deadline armed until commit
-	 * or the watchdog explicitly expires it. Transport/RCP error storms
-	 * must not turn one physical reset into three global attempts. The
-	 * watchdog clears the deadline before dispatching a real retry. */
+	 * or the watchdog explicitly expires it. A late dispatcher must not
+	 * charge a recovered session that has retired its reset intent.
+	 */
 	spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
-	if (adapter->fw_boot_deadline) {
+	if (!esp_boot_generation_current_locked(adapter, generation) ||
+	    !esp_restart_pending_locked(adapter)) {
 		spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
-		esp_info("Coalescing duplicate reboot request into active attempt\n");
 		return;
 	}
 	/* Only fully published firmware reconstruction replenishes the budget,
 	 * never the transport ACK or duplicate caller. */
-	if (test_bit(ESP_FW_RECOVERY_EXHAUSTED, &adapter->state_flags) ||
-	    adapter->fw_boot_reset_attempts >= ESP_FW_BOOT_MAX_ATTEMPTS) {
+	if (adapter->fw_boot_reset_attempts >= ESP_FW_BOOT_MAX_ATTEMPTS) {
 		set_bit(ESP_FW_RECOVERY_EXHAUSTED, &adapter->state_flags);
 		adapter->fw_boot_deadline = 0;
+		/* A committed session failing in radio publication has no worker
+		 * left to retire the phase. Retire it here so manual reset (which
+		 * requires IDLE) remains available after exhaustion. Earlier
+		 * phases are retired by their aborting reconstruction worker. */
+		if (adapter->fw_publication == ESP_BOOT_RADIO)
+			WRITE_ONCE(adapter->fw_publication, ESP_BOOT_IDLE);
 		spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
-		esp_err("Firmware recovery exhausted %u resets; terminal failure\n",
+		esp_adapter_err(adapter, "Firmware recovery exhausted %u resets; terminal failure\n",
 			ESP_FW_BOOT_MAX_ATTEMPTS);
 		return;
 	}
 	attempt = ++adapter->fw_boot_reset_attempts;
+	if (!++adapter->fw_boot_attempt_id)
+		++adapter->fw_boot_attempt_id;
+	attempt_id = adapter->fw_boot_attempt_id;
 	adapter->fw_boot_deadline =
 		jiffies + msecs_to_jiffies(ESP_FW_BOOT_ACK_TIMEOUT_MS);
-	set_bit(ESP_FW_RESTART_NEEDED, &adapter->state_flags);
+	esp_queue_recovery_locked(adapter, ESP_FW_RECOVERY_WATCHDOG_MS, false);
 	spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
-	esp_info("Firmware reboot attempt %u/%u; new boot deadline %u ms\n",
+	esp_adapter_info(adapter, "Firmware reboot attempt %u/%u; new boot deadline %u ms\n",
 		 attempt, ESP_FW_BOOT_MAX_ATTEMPTS, ESP_FW_BOOT_ACK_TIMEOUT_MS);
 
-	/* SPI and SDIO transport backends own both choices:
-	 * (a) DT-controlled ESP EN, and (b) generation/sequence-ACKed firmware
-	 * reboot when no hardware reset exists. Never bypass their ACK by
-	 * issuing an unacknowledged CLOSE_DATA_PATH interrupt on failure.
-	 * The accepted request is asynchronous; a new boot TLV completes it. */
-	if (adapter->if_type == ESP_IF_TYPE_SPI ||
-	    adapter->if_type == ESP_IF_TYPE_SDIO) {
-		if (!adapter->if_ops || !adapter->if_ops->reset_target) {
-			esp_err("Transport has no physical/software reset provider\n");
-			return;
-		}
-		ret = adapter->if_ops->reset_target(adapter);
-		if (ret)
-			esp_err("Transport reset request rejected: %d\n", ret);
+	/* The backend owns the reset mechanism and acknowledgement. A new
+	 * validated BOOT, not transport acceptance, completes the attempt. */
+	ret = adapter->if_ops && adapter->if_ops->reset_target ?
+		adapter->if_ops->reset_target(adapter, attempt_id) : -EOPNOTSUPP;
+	if (ret)
+		esp_adapter_warn(adapter, "Transport reset request rejected: %d\n", ret);
+}
+
+/* Never block behind removal while a backend worker owns other resources. */
+static void esp_dispatch_restart(struct esp_adapter *adapter, u32 generation)
+{
+	unsigned long flags;
+
+	if (!down_read_trylock(&adapter->binding_sem)) {
+		spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
+		if (esp_recovery_allowed(adapter) &&
+		    esp_restart_pending_locked(adapter))
+			esp_queue_recovery_locked(adapter, ESP_FW_RECOVERY_QUIET_MS, false);
+		spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
 		return;
 	}
-
-	/* USB already acknowledges the SOFT_RESET vendor control request.
-	 * The firmware later calls esp_restart(); the new boot TLV is still
-	 * authoritative for completion. */
-	ret = adapter->if_context ?
-		generate_slave_intr(adapter->if_context,
-					 BIT(ESP_CLOSE_DATA_PATH)) : -ENODEV;
-	if (!ret)
-		clear_bit(ESP_FW_RESTART_NEEDED, &adapter->state_flags);
-	else
-		esp_warn("Firmware reboot control request failed %d\n", ret);
+	if (READ_ONCE(adapter->binding_active))
+		esp_request_firmware_restart_pinned(adapter, generation);
+	up_read(&adapter->binding_sem);
 }
 
-static void esp_bootup_request_retry(struct esp_adapter *adapter)
+static void esp_restart_request(struct esp_adapter *adapter, bool quarantine)
 {
+	unsigned long flags;
+	u32 generation;
+
 	if (!adapter)
 		return;
-	if (test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags) ||
-	    test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags))
+	spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
+	if (!esp_recovery_allowed(adapter) ||
+	    (!quarantine && !test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags))) {
+		spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
 		return;
-
-	/*
-	 * The boot TLV was already consumed. Publish reset quarantine and bump
-	 * the recovery generation before asking the transport to reincarnate the
-	 * firmware. SPI reset_target() is asynchronous, so doing this afterwards
-	 * would leave a window where an old queued boot event could reconstruct
-	 * the incarnation that is about to be reset.
-	 */
-	clear_bit(ESP_CLEANUP_IN_PROGRESS, &adapter->state_flags);
-	esp_schedule_recovery(adapter, ESP_FW_RECOVERY_WATCHDOG_MS, true, true);
-	esp_request_firmware_restart(adapter);
+	}
+	if (quarantine)
+		esp_schedule_recovery_locked(adapter, ESP_FW_RECOVERY_QUIET_MS, false, true);
+	generation = esp_mark_restart_locked(adapter);
+	spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
+	esp_dispatch_restart(adapter, generation);
 }
+
+/* Dispatch only after a caller's intermediate cleanup. */
+void esp_request_firmware_restart(struct esp_adapter *adapter)
+{
+	esp_restart_request(adapter, false);
+}
+
+/* Normal fault path: quarantine and publish restart intent together. */
+void esp_restart_firmware(struct esp_adapter *adapter)
+{
+	esp_restart_request(adapter, true);
+}
+
+/* A timeout from an older firmware incarnation must not reset a newer one.
+ * Transport-only recovery keeps the incarnation, so an ambiguous command that
+ * timed out across it still forces the restart. */
+void esp_restart_firmware_generation(struct esp_adapter *adapter, u32 expected)
+{
+	unsigned long flags;
+	u32 generation;
+
+	spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
+	if (!esp_recovery_allowed(adapter) ||
+	    expected != (u32)atomic_read(&adapter->cmd_incarnation) ||
+	    esp_boot_reconstructing(adapter) ||
+	    test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags)) {
+		spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
+		return;
+	}
+	esp_schedule_recovery_locked(adapter, ESP_FW_RECOVERY_QUIET_MS, false, true);
+	generation = esp_mark_restart_locked(adapter);
+	spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
+	esp_dispatch_restart(adapter, generation);
+}
+
+/* Publish reset quarantine before issuing a physical restart. */
+static void esp_retry_boot_locked(struct esp_adapter *adapter)
+{
+	esp_schedule_recovery_locked(adapter, ESP_FW_RECOVERY_WATCHDOG_MS, true, true);
+}
+
 
 static void esp_fw_recovery_work(struct work_struct *work)
 {
 	struct esp_adapter *adapter = container_of(to_delayed_work(work),
 			struct esp_adapter, fw_recovery_work);
-	int ret;
-	unsigned int delay;
 	unsigned long flags;
-	bool fw_reset;
-	bool skip;
+	bool fw_reset, publishing;
 	u32 gen;
-
-	if (test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags) ||
-	    test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags) ||
-	    test_bit(ESP_FW_RECOVERY_EXHAUSTED, &adapter->state_flags))
-		return;
+	int ret;
 
 	spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
-	skip = test_bit(ESP_INIT_DONE, &adapter->state_flags) &&
-	       !test_bit(ESP_FW_RECOVERY_PENDING, &adapter->state_flags) &&
-	       !test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags);
-	/* Check the reset→committed-boot deadline *before* cleanup and
-	 * reconstruct early-exits. Those bits can remain set after a lost
-	 * post-ACK boot event; bypassing this check stalled recovery forever. */
-	if (!skip && adapter->fw_boot_deadline &&
+	if (!esp_recovery_allowed(adapter))
+		goto unlock;
+
+	fw_reset = test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags);
+	if (!esp_boot_reconstructing(adapter) &&
+	    esp_restart_pending_locked(adapter)) {
+		esp_queue_recovery_locked(adapter, ESP_FW_RECOVERY_QUIET_MS, false);
+		goto restart;
+	}
+
+	publishing = adapter->fw_publication != ESP_BOOT_IDLE;
+	if (!publishing && test_bit(ESP_INIT_DONE, &adapter->state_flags) &&
+	    !test_bit(ESP_FW_RECOVERY_PENDING, &adapter->state_flags) && !fw_reset)
+		goto unlock;
+
+	/* The deadline also covers cleanup and secondary-radio publication. */
+	if (adapter->fw_boot_deadline &&
 	    time_after_eq(jiffies, adapter->fw_boot_deadline)) {
 		adapter->fw_boot_deadline = 0;
-		spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
-		esp_err("ACK/reset boot deadline elapsed without commit; bounded retry\n");
-		esp_bootup_request_retry(adapter);
-		return;
+		esp_retry_boot_locked(adapter);
+		goto restart;
 	}
-	if (!skip && test_bit(ESP_CLEANUP_IN_PROGRESS, &adapter->state_flags)) {
-		spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
-		/* Guarantee another deadline check even while cleanup remains set. */
-		mod_delayed_work(system_wq, &adapter->fw_recovery_work,
-				 msecs_to_jiffies(ESP_FW_RECOVERY_WATCHDOG_MS));
-		return;
+
+	if (test_bit(ESP_CLEANUP_IN_PROGRESS, &adapter->state_flags) ||
+	    adapter->fw_publication == ESP_BOOT_PREPARE ||
+	    adapter->fw_publication == ESP_BOOT_RECONSTRUCT ||
+	    adapter->fw_publication == ESP_BOOT_WLAN ||
+	    (publishing && esp_data_session_ready(adapter))) {
+		if (!esp_data_session_ready(adapter) || adapter->fw_boot_deadline)
+			esp_queue_recovery_locked(adapter, ESP_FW_RECOVERY_WATCHDOG_MS, true);
+		goto unlock;
 	}
-	if (!skip && test_bit(ESP_ALLOW_RECONSTRUCT, &adapter->state_flags)) {
-		spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
-		mod_delayed_work(system_wq, &adapter->fw_recovery_work,
-				 msecs_to_jiffies(ESP_FW_RECOVERY_WATCHDOG_MS));
-		return;
-	}
-	if (skip) {
-		spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
-		return;
-	}
-	fw_reset = test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags);
-	gen = atomic_read(&adapter->fw_recovery_gen);
+
+	/* Before the first committed BOOT, transport-only recovery cannot
+	 * restore a session. A reset observation may already have marked
+	 * PENDING/RESET_EXPECTED without charging a restart (e.g. stale SDIO
+	 * counters after rebind). Do not loop on OPEN with no boot deadline.
+	 * An outstanding counted attempt keeps its existing deadline. */
 	if (!test_bit(ESP_INIT_DONE, &adapter->state_flags) &&
-	    !test_bit(ESP_FW_RECOVERY_PENDING, &adapter->state_flags) &&
-	    !fw_reset) {
-		spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
-		esp_info("Initial boot event timed out; restarting firmware\n");
-		esp_bootup_request_retry(adapter);
-		return;
+	    !adapter->fw_boot_deadline) {
+		esp_retry_boot_locked(adapter);
+		goto restart;
 	}
+	gen = atomic_read(&adapter->fw_recovery_gen);
 	spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
 
 	if (!adapter->if_ops || !adapter->if_ops->recover_transport) {
-		esp_err("Transport recovery: backend has no recover_transport\n");
+		esp_adapter_err(adapter, "Transport recovery: backend has no recover_transport\n");
 		return;
 	}
 
-	esp_info("Transport recovery: %s\n",
-		 fw_reset ? "firmware reset expected" : "transport resync");
 	ret = adapter->if_ops->recover_transport(adapter);
-	if (ret < 0) {
-		if (!adapter->fw_recovery_backoff_ms)
-			adapter->fw_recovery_backoff_ms = ESP_FW_RECOVERY_QUIET_MS;
-		delay = adapter->fw_recovery_backoff_ms;
-		if (adapter->fw_recovery_backoff_ms < ESP_FW_RECOVERY_BACKOFF_MAX_MS) {
-			adapter->fw_recovery_backoff_ms *= 2;
-			if (adapter->fw_recovery_backoff_ms > ESP_FW_RECOVERY_BACKOFF_MAX_MS)
-				adapter->fw_recovery_backoff_ms =
-					ESP_FW_RECOVERY_BACKOFF_MAX_MS;
-		}
-		esp_err("Transport recovery: recover failed %d, retry in %u ms\n",
-			ret, delay);
-		/* Do not pass fw_reset here: note_fw_reset() would rebase again
-		 * after OPEN may already have published a boot TLV. */
-		mod_delayed_work(system_wq, &adapter->fw_recovery_work,
-				 msecs_to_jiffies(delay));
-		return;
+	spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
+	/* A superseded backend result must not change the new episode's
+	 * backoff, pending state or watchdog deadline.
+	 */
+	if (!esp_boot_generation_current_locked(adapter, gen)) {
+		/* A backend may claim a physical reset and advance the generation
+		 * itself (SDIO). Preserve the new episode's watchdog without
+		 * applying this result or postponing an already queued request.
+		 */
+		if (esp_recovery_allowed(adapter))
+			esp_queue_recovery_locked(adapter, ESP_FW_RECOVERY_QUIET_MS, false);
+		goto unlock;
 	}
 
+	if (ret < 0) {
+		unsigned int delay = adapter->fw_recovery_backoff_ms ?:
+				     ESP_FW_RECOVERY_QUIET_MS;
+
+		adapter->fw_recovery_backoff_ms =
+			min(delay * 2, (unsigned int)ESP_FW_RECOVERY_BACKOFF_MAX_MS);
+		esp_queue_recovery_locked(adapter, delay, true);
+		spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
+		esp_adapter_err(adapter, "Transport recovery: recover failed %d, retry in %u ms\n",
+				ret, delay);
+		return;
+	}
 	adapter->fw_recovery_backoff_ms = ESP_FW_RECOVERY_QUIET_MS;
 
-	if (ret > 0) {
-		spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
-		if (atomic_read(&adapter->fw_recovery_gen) != gen) {
-			spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
-			esp_info("Transport recovery: newer reset request pending\n");
-			return;
-		}
-		if (test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags)) {
-			spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
-			esp_info("Transport recovery: firmware reset still expected, retrying\n");
-			mod_delayed_work(system_wq, &adapter->fw_recovery_work,
-				 msecs_to_jiffies(ESP_FW_RECOVERY_QUIET_MS));
-			return;
-		}
-		clear_bit(ESP_FW_RECOVERY_PENDING, &adapter->state_flags);
-		spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
-		/* The transport worker must be rearmed AFTER PENDING is cleared.
-		 * Otherwise a fast worker can observe recovery still pending, exit,
-		 * and miss a level-high data-ready pin or an already-queued TX skb.
-		 */
-		if (adapter->if_ops && adapter->if_ops->resume_after_live_recovery)
-			adapter->if_ops->resume_after_live_recovery(adapter);
-		esp_info("Transport recovery: existing session restored\n");
-		return;
+	if (!ret) {
+		if (test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags) ||
+		    !test_bit(ESP_INIT_DONE, &adapter->state_flags))
+			esp_queue_recovery_locked(adapter, ESP_FW_RECOVERY_WATCHDOG_MS, true);
+		goto unlock;
+	}
+	if (test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags)) {
+		esp_queue_recovery_locked(adapter, ESP_FW_RECOVERY_QUIET_MS, true);
+		goto unlock;
 	}
 
-	/* ret == 0: OPEN issued, waiting for a new boot TLV. Retry OPEN (without
-	 * rebasing) if the boot event never arrives. Do not go through
-	 * schedule_in(): that would drop state to RX_READY again after a boot
-	 * worker has already set READY for reconstruction. */
-	if (!test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags) &&
-	    !test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags) &&
-	    (test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags) ||
-	     !test_bit(ESP_INIT_DONE, &adapter->state_flags)))
-		mod_delayed_work(system_wq, &adapter->fw_recovery_work,
-				 msecs_to_jiffies(ESP_FW_RECOVERY_WATCHDOG_MS));
+	clear_bit(ESP_FW_RECOVERY_PENDING, &adapter->state_flags);
+	if (adapter->fw_publication == ESP_BOOT_RADIO) {
+		adapter->fw_reconstruct_gen = gen;
+		esp_queue_recovery_locked(adapter, ESP_FW_RECOVERY_WATCHDOG_MS, true);
+	}
+	spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
+
+	/* Resume bus traffic before replaying pending radio policy. */
+	if (adapter->if_ops && adapter->if_ops->resume_after_live_recovery)
+		adapter->if_ops->resume_after_live_recovery(adapter);
+	mutex_lock(&esp_management_lock);
+	spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
+	if (esp_boot_generation_current_locked(adapter, gen) &&
+	    (adapter->fw_publication == ESP_BOOT_RADIO ||
+	     (adapter->radio_service_request_generation != adapter->radio_service_applied_generation &&
+	      adapter->radio_service_request_generation != adapter->radio_service_failed_generation)))
+		esp_queue_control_work_locked(adapter, &adapter->radio_service_work);
+	spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
+	mutex_unlock(&esp_management_lock);
+	esp_regulatory_replay(adapter);
+	esp_adapter_info(adapter, "Transport recovery: existing session restored\n");
+	return;
+
+restart:
+	gen = esp_mark_restart_locked(adapter);
+	spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
+	esp_dispatch_restart(adapter, gen);
+	return;
+unlock:
+	spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
 }
 
 static int process_tx_packet(struct sk_buff *skb)
@@ -493,11 +1695,9 @@ static int process_tx_packet(struct sk_buff *skb)
 	u8 pad_len = 0, realloc_skb = 0;
 	u16 len = 0;
 	u16 total_len = 0;
-	static u8 c;
 	u8 *pos = NULL;
 	bool is_eapol;
 
-	c++;
 	/* Get the priv */
 	cb = (struct esp_skb_cb *) skb->cb;
 	priv = cb->priv;
@@ -507,13 +1707,18 @@ static int process_tx_packet(struct sk_buff *skb)
 		esp_info("No priv\n");
 		return NETDEV_TX_OK;
 	}
+	if (!esp_data_session_ready(priv->adapter)) {
+		priv->stats.tx_dropped++;
+		dev_kfree_skb_any(skb);
+		return NETDEV_TX_OK;
+	}
 
 	if (netif_queue_stopped((const struct net_device *) priv->ndev)) {
 		esp_info("Netif queue stopped\n");
 		return NETDEV_TX_BUSY;
 	}
 
-	if (host_sleep) {
+	if (READ_ONCE(priv->adapter->host_sleep)) {
 		return NETDEV_TX_BUSY;
 	}
 	len = skb->len;
@@ -581,7 +1786,7 @@ static int process_tx_packet(struct sk_buff *skb)
 	else
 		payload_header->packet_type = PACKET_TYPE_DATA;
 
-	if (adapter.capabilities & ESP_CHECKSUM_ENABLED)
+	if (priv->adapter->capabilities & ESP_CHECKSUM_ENABLED)
 		payload_header->checksum = esp_wire_cpu_to_le16(compute_checksum(skb->data,
 									   len + pad_len));
 
@@ -621,117 +1826,94 @@ void esp_port_close(struct esp_wifi_device *priv)
 	priv->port_open = 0;
 }
 
-void print_capabilities(u32 cap)
+static void print_capabilities(struct esp_adapter *adapter, u32 cap)
 {
-	esp_info("Capabilities: 0x%x. Features supported are:\n", cap);
+	esp_adapter_info(adapter, "Capabilities: 0x%x. Features supported are:\n", cap);
 	if (cap & ESP_WLAN_SDIO_SUPPORT)
-		esp_info("\t * WLAN on SDIO\n");
+		esp_adapter_info(adapter, "\t * WLAN on SDIO\n");
 	else if (cap & ESP_WLAN_SPI_SUPPORT)
-		esp_info("\t * WLAN on SPI\n");
+		esp_adapter_info(adapter, "\t * WLAN on SPI\n");
 	else if (cap & ESP_WLAN_USB_SUPPORT)
-		esp_info("\t * WLAN on USB\n");
+		esp_adapter_info(adapter, "\t * WLAN on USB\n");
 
 	if (cap & ESP_WLAN_GCMP_SUPPORT)
-		esp_info("\t * GCMP\n");
+		esp_adapter_info(adapter, "\t * GCMP\n");
 
 	if ((cap & ESP_BT_UART_SUPPORT) ||
 		    (cap & ESP_BT_SDIO_SUPPORT) ||
 		    (cap & ESP_BT_SPI_SUPPORT) ||
 		    (cap & ESP_BT_USB_SUPPORT)) {
-		esp_info("\t * BT/BLE\n");
+		esp_adapter_info(adapter, "\t * BT/BLE\n");
 		if (cap & ESP_BT_UART_SUPPORT)
-			esp_info("\t   - HCI over UART\n");
+			esp_adapter_info(adapter, "\t   - HCI over UART\n");
 		if (cap & ESP_BT_SDIO_SUPPORT)
-			esp_info("\t   - HCI over SDIO\n");
+			esp_adapter_info(adapter, "\t   - HCI over SDIO\n");
 		if (cap & ESP_BT_SPI_SUPPORT)
-			esp_info("\t   - HCI over SPI\n");
+			esp_adapter_info(adapter, "\t   - HCI over SPI\n");
 		if (cap & ESP_BT_USB_SUPPORT)
-			esp_info("\t   - HCI over USB\n");
+			esp_adapter_info(adapter, "\t   - HCI over USB\n");
 
 		if ((cap & ESP_BLE_ONLY_SUPPORT) && (cap & ESP_BR_EDR_ONLY_SUPPORT))
-			esp_info("\t   - BT/BLE dual mode\n");
+			esp_adapter_info(adapter, "\t   - BT/BLE dual mode\n");
 		else if (cap & ESP_BLE_ONLY_SUPPORT)
-			esp_info("\t   - BLE only\n");
+			esp_adapter_info(adapter, "\t   - BLE only\n");
 		else if (cap & ESP_BR_EDR_ONLY_SUPPORT)
-			esp_info("\t   - BR EDR only\n");
+			esp_adapter_info(adapter, "\t   - BR EDR only\n");
 	}
 }
 
-static void print_ext_capabilities(u32 cap)
+static void print_ext_capabilities(struct esp_adapter *adapter, u32 cap)
 {
 	if (!cap)
 		return;
 
-	esp_info("Extended capabilities: 0x%x. Features supported are:\n", cap);
+	esp_adapter_info(adapter, "Extended capabilities: 0x%x. Features supported are:\n", cap);
 	if (cap & ESP_EXT_CAP_RADIO_SERVICE_CTRL)
-		esp_info("\t * Runtime secondary-radio selection\n");
+		esp_adapter_info(adapter, "\t * Runtime secondary-radio selection\n");
 	if (cap & ESP_EXT_CAP_RCP)
-		esp_info("\t   - legacy IEEE 802.15.4 RCP active at boot\n");
+		esp_adapter_info(adapter, "\t   - fixed-at-BOOT IEEE 802.15.4 RCP active\n");
 	if (cap & ESP_EXT_CAP_RCP_AVAILABLE)
-		esp_info("\t   - IEEE 802.15.4 RCP available for runtime activation\n");
+		esp_adapter_info(adapter, "\t   - IEEE 802.15.4 RCP available for runtime activation\n");
 	if (cap & ESP_EXT_CAP_SCAN_IE)
-		esp_info("\t * Probe-request IEs for host scans\n");
+		esp_adapter_info(adapter, "\t * Probe-request IEs for host scans\n");
+}
+
+static bool esp_bt_service_supported(struct esp_adapter *adapter)
+{
+	u32 capabilities;
+
+	if (!adapter)
+		return false;
+
+	capabilities = READ_ONCE(adapter->capabilities);
+	switch (READ_ONCE(adapter->if_type)) {
+	case ESP_IF_TYPE_SPI:
+		return !!(capabilities & ESP_BT_SPI_SUPPORT);
+	case ESP_IF_TYPE_SDIO:
+		return !!(capabilities & ESP_BT_SDIO_SUPPORT);
+	case ESP_IF_TYPE_USB:
+		return !!(capabilities & ESP_BT_USB_SUPPORT);
+	default:
+		return false;
+	}
 }
 
 static int init_bt(struct esp_adapter *adapter)
 {
-	if ((adapter->capabilities & ESP_BT_SPI_SUPPORT) ||
-	    (adapter->capabilities & ESP_BT_SDIO_SUPPORT) ||
-	    (adapter->capabilities & ESP_BT_USB_SUPPORT)) {
+	if (esp_bt_service_supported(adapter)) {
 		msleep(200);
-		esp_info("ESP Bluetooth init\n");
+		esp_adapter_info(adapter, "ESP Bluetooth init\n");
 		return esp_init_bt(adapter);
 	}
 	return 0;
 }
 
-
-static bool esp_bt_service_supported(struct esp_adapter *adapter)
+/* Reject only unsupported members of the requested service mask. */
+static u8 esp_resolve_radio_services(struct esp_adapter *adapter, u8 desired)
 {
-	if (!adapter)
-		return false;
-
-	return !!(adapter->capabilities &
-		  (ESP_BT_SPI_SUPPORT | ESP_BT_SDIO_SUPPORT | ESP_BT_USB_SUPPORT));
-}
-
-static void esp_radio_service_work(struct work_struct *work)
-{
-	struct esp_adapter *adapter =
-		container_of(work, struct esp_adapter, radio_service_work);
-	u8 desired;
+	u8 supported = ESP_RADIO_SERVICE_NONE;
 	u8 effective;
-	u8 supported;
-	u8 active;
-	u8 latest;
-	int ret;
-	bool published;
 
-again:
-	published = false;
-	if (!test_bit(ESP_INIT_DONE, &adapter->state_flags) ||
-	    test_bit(ESP_CLEANUP_IN_PROGRESS, &adapter->state_flags) ||
-	    test_bit(ESP_FW_RECOVERY_PENDING, &adapter->state_flags) ||
-	    test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags) ||
-	    test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags) ||
-	    test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags) ||
-	    !adapter->priv[0])
-		return;
-
-	mutex_lock(&radio_service_lock);
-	desired = radio_service_desired;
-	mutex_unlock(&radio_service_lock);
-
-	if (!(adapter->ext_capabilities & ESP_EXT_CAP_RADIO_SERVICE_CTRL)) {
-		if (desired != ESP_RADIO_SERVICE_NONE)
-			esp_err("Firmware does not support runtime radio-service selection\n");
-		return;
-	}
-
-	/* Optional secondary radios are independent. Apply every requested
-	 * service that this firmware actually advertises instead of rejecting
-	 * the whole mask when only one member is unavailable. */
-	supported = ESP_RADIO_SERVICE_NONE;
 	if (esp_bt_service_supported(adapter))
 		supported |= ESP_RADIO_SERVICE_BT;
 	if (adapter->ext_capabilities & ESP_EXT_CAP_RCP_AVAILABLE)
@@ -740,25 +1922,100 @@ again:
 
 	if ((desired & ESP_RADIO_SERVICE_BT) &&
 	    !(effective & ESP_RADIO_SERVICE_BT))
-		esp_err("Bluetooth requested but firmware has no HCI; continuing without BT\n");
+		esp_adapter_err(adapter, "Bluetooth requested but firmware has no HCI; continuing without BT\n");
 	if ((desired & ESP_RADIO_SERVICE_IEEE802154) &&
 	    !(effective & ESP_RADIO_SERVICE_IEEE802154))
-		esp_err("802.15.4 requested but firmware has no RCP; continuing without 802.15.4\n");
+		esp_adapter_err(adapter, "802.15.4 requested but firmware has no RCP; continuing without 802.15.4\n");
 	if (effective != desired)
-		esp_info("Radio request %s reduced to supported subset %s\n",
+		esp_adapter_info(adapter, "Radio request %s reduced to supported subset %s\n",
 			 esp_radio_service_name(desired),
 			 esp_radio_service_name(effective));
 
+	return effective;
+}
+
+static int esp_reconcile_radio_endpoints(struct esp_adapter *adapter, u8 active)
+{
+	int ret;
+
+	if (active & ESP_RADIO_SERVICE_BT) {
+		if (!adapter->hcidev) {
+			ret = init_bt(adapter);
+			if (ret) {
+				esp_adapter_err(adapter, "Bluetooth host endpoint init failed: %d\n", ret);
+				return ret;
+			}
+		}
+	} else if (adapter->hcidev) {
+		esp_deinit_bt(adapter);
+	}
+
+	if (active & ESP_RADIO_SERVICE_IEEE802154) {
+		if (!adapter->rcp_session_nonce) {
+			esp_adapter_err(adapter, "802.15.4 activation completed without an RCP session nonce\n");
+			return -EPROTO;
+		}
+		ret = esp_init_rcp(adapter);
+		if (ret) {
+			esp_adapter_err(adapter, "RCP endpoint init failed: %d\n", ret);
+			return ret;
+		}
+	} else {
+		esp_deinit_rcp(adapter);
+		adapter->rcp_session_nonce = 0;
+	}
+	return 0;
+}
+
+static void esp_radio_service_work(struct work_struct *work)
+{
+	struct esp_adapter *adapter =
+		container_of(work, struct esp_adapter, radio_service_work);
+	u8 desired;
+	u8 effective;
+	u8 latest;
+	u64 request_generation;
+	u32 generation;
+	int ret;
+	bool published;
+
+again:
+	published = false;
+	generation = atomic_read(&adapter->fw_recovery_gen);
+	if (!esp_data_session_ready(adapter) || !adapter->priv[0] ||
+	    READ_ONCE(adapter->fw_publication) == ESP_BOOT_WLAN)
+		return;
+
+	mutex_lock(&esp_management_lock);
+	desired = adapter->radio_service_desired;
+	request_generation = adapter->radio_service_request_generation;
+	mutex_unlock(&esp_management_lock);
+
+	if (!(adapter->ext_capabilities & ESP_EXT_CAP_RADIO_SERVICE_CTRL)) {
+		if (desired != ESP_RADIO_SERVICE_NONE)
+			esp_adapter_err(adapter, "Firmware does not support runtime radio-service selection\n");
+		return;
+	}
+
+	effective = esp_resolve_radio_services(adapter, desired);
 	ret = cmd_set_radio_service(adapter, effective);
+	if (generation != atomic_read(&adapter->fw_recovery_gen) ||
+	    !esp_data_session_ready(adapter))
+		return;
 	if (ret) {
-		esp_err("Failed to select radio services %s: %d\n",
+		mutex_lock(&esp_management_lock);
+		if (adapter->radio_service_request_generation == request_generation) {
+			adapter->radio_service_failed_generation = request_generation;
+			adapter->radio_service_last_error = ret;
+		}
+		mutex_unlock(&esp_management_lock);
+		esp_adapter_err(adapter, "Failed to select radio services %s: %d\n",
 			esp_radio_service_name(effective), ret);
 		/* Initial radio publication belongs to this boot's recovery.
 		 * Bound retries for service command failure rather than silently
 		 * terminating a still-pending boot publication. */
-		if (test_bit(ESP_FW_RADIO_INIT_PENDING, &adapter->state_flags)) {
-			esp_schedule_fw_reset_recovery(adapter);
-			esp_request_firmware_restart(adapter);
+		if (READ_ONCE(adapter->fw_publication) == ESP_BOOT_RADIO) {
+			esp_restart_firmware(adapter);
 			return;
 		}
 		goto check_latest;
@@ -766,7 +2023,7 @@ again:
 
 	if (adapter->radio_service_flags &
 	    ESP_RADIO_SERVICE_F_RESTART_REQUIRED) {
-		esp_info("Radio service change %s -> %s requires firmware reincarnation\n",
+		esp_adapter_info(adapter, "Radio service change %s -> %s requires firmware reincarnation\n",
 			esp_radio_service_name(adapter->radio_service_active),
 			esp_radio_service_name(effective));
 
@@ -785,40 +2042,10 @@ again:
 		return;
 	}
 
-	active = adapter->radio_service_active;
-
-	/* HCI and RCP are independent logical channels and may coexist. */
-	if (active & ESP_RADIO_SERVICE_BT) {
-		if (!adapter->hcidev) {
-			ret = init_bt(adapter);
-			if (ret) {
-				esp_err("Bluetooth host endpoint init failed: %d\n", ret);
-				esp_schedule_fw_reset_recovery(adapter);
-				esp_request_firmware_restart(adapter);
-				return;
-			}
-		}
-	} else if (adapter->hcidev) {
-		esp_deinit_bt(adapter);
-	}
-
-	if (active & ESP_RADIO_SERVICE_IEEE802154) {
-		if (!adapter->rcp_session_nonce) {
-			esp_err("802.15.4 activation completed without an RCP session nonce\n");
-			esp_schedule_fw_reset_recovery(adapter);
-			esp_request_firmware_restart(adapter);
-			return;
-		}
-		ret = esp_init_rcp(adapter);
-		if (ret) {
-			esp_err("RCP endpoint init failed: %d\n", ret);
-			esp_schedule_fw_reset_recovery(adapter);
-			esp_request_firmware_restart(adapter);
-			return;
-		}
-	} else {
-		esp_deinit_rcp(adapter);
-		adapter->rcp_session_nonce = 0;
+	ret = esp_reconcile_radio_endpoints(adapter, READ_ONCE(adapter->radio_service_active));
+	if (ret) {
+		esp_restart_firmware(adapter);
+		return;
 	}
 	/* Radio command succeeded and both requested host endpoints now
 	 * exist (or have been intentionally removed). No reboot is pending. */
@@ -830,214 +2057,346 @@ check_latest:
 	 * Re-read the desired mask before returning so rapid userspace writes
 	 * converge on the newest request instead of losing the last transition.
 	 */
-	mutex_lock(&radio_service_lock);
-	latest = radio_service_desired;
-	mutex_unlock(&radio_service_lock);
-	if (latest != desired)
+	mutex_lock(&esp_management_lock);
+	latest = adapter->radio_service_desired;
+	/* Coalesced same-mask writes still advance the requested generation. */
+	if (latest != desired ||
+	    adapter->radio_service_request_generation != request_generation) {
+		mutex_unlock(&esp_management_lock);
 		goto again;
+	}
+	if (published) {
+		adapter->radio_service_applied_generation = request_generation;
+		adapter->radio_service_failed_generation = 0;
+		adapter->radio_service_last_error = 0;
+	}
+	mutex_unlock(&esp_management_lock);
 	/* A boot-time radio outcome is settled either by successful secondary
 	 * publication or by explicit rejection of an unsupported optional
 	 * service. Both keep the already-published WLAN usable and may release
 	 * its reset budget. Actual service command/endpoint failures and
 	 * restart-required transitions do not reach this point. */
-	if (published &&
-	    test_and_clear_bit(ESP_FW_RADIO_INIT_PENDING, &adapter->state_flags))
-		esp_finish_reconstruction(adapter);
+	if (published)
+		esp_finish_reconstruction(adapter, generation, ESP_BOOT_RADIO);
 }
 
-static int check_esp_version(struct fw_version *ver)
+static int check_esp_version(struct esp_adapter *adapter, struct fw_version *ver)
 {
-	snprintf(version_str, ESP_VERSION_BUFFER_SIZE, "%.*s-%u.%u.%u.%u.%u",
-		(int)sizeof(ver->project_name), ver->project_name,
-		ver->major1, ver->major2, ver->minor,
-		ver->revision_patch_1, ver->revision_patch_2);
+	char version[ESP_VERSION_BUFFER_SIZE] = { 0 };
+	unsigned long flags;
 
-	if (strcmp(RELEASE_VERSION, version_str) != 0) {
-		esp_err("Firmware version: %s, Host version: %s\n", version_str, RELEASE_VERSION);
-		esp_err("Incompatible ESP Host-firmware release detected, Please use correct ESP-Hosted branch/compatible release\n");
+	snprintf(version, sizeof(version), "%.*s-%u.%u.%u.%u.%u",
+		 (int)sizeof(ver->project_name), ver->project_name,
+		 ver->major1, ver->major2, ver->minor,
+		 ver->revision_patch_1, ver->revision_patch_2);
+
+	/* Firmware BOOT may run concurrently with a diagnostic reader. Publish
+	 * a complete version string, never a partially constructed buffer. */
+	spin_lock_irqsave(&adapter->firmware_version_lock, flags);
+	memcpy(adapter->firmware_version, version, sizeof(version));
+	spin_unlock_irqrestore(&adapter->firmware_version_lock, flags);
+
+	/* Host and firmware must come from the same release, as on master. */
+	if (strcmp(RELEASE_VERSION, version) != 0) {
+		esp_adapter_err(adapter, "Firmware version: %s, Host version: %s\n",
+			version, RELEASE_VERSION);
+		esp_adapter_err(adapter, "Incompatible ESP Host-firmware release detected, Please use correct ESP-Hosted branch/compatible release\n");
 		return -1;
 	}
-	esp_info("ESP-Hosted Version: %s\n", version_str);
+	esp_adapter_info(adapter, "ESP-Hosted Version: %s\n", version);
 	return 0;
 }
 
-static void print_reset_reason(uint32_t reason)
+static void print_reset_reason(struct esp_adapter *adapter, uint32_t reason)
 {
 	switch (reason)
 	{
-		case 1: esp_info("POWERON_RESET\n"); break;
-		case 3: esp_info("SW_RESET\n"); break;
-		case 4: esp_info("OWDT_RESET\n"); break;
-		case 5: esp_info("DEEPSLEEP_RESET\n"); break;
-		case 6: esp_info("SDIO_RESET\n"); break;
-		case 7: esp_info("TG0WDT_SYS_RESET\n"); break;
-		case 8: esp_info("TG1WDT_SYS_RESET\n"); break;
-		case 9: esp_info("RTCWDT_SYS_RESET\n"); break;
-		case 10: esp_info("INTRUSION_RESET\n"); break;
-		case 11: esp_info("TGWDT_CPU_RESET\n"); break;
-		case 12: esp_info("SW_CPU_RESET\n"); break;
-		case 13: esp_info("RTCWDT_CPU_RESET\n"); break;
-		case 14: esp_info("EXT_CPU_RESET\n"); break;
-		case 15: esp_info("RTCWDT_BROWN_OUT_RESET\n"); break;
-		case 16: esp_info("RTCWDT_RTC_RESET\n"); break;
-		default: esp_info("Unknown[%u]\n", reason); break;
+		case 1: esp_adapter_info(adapter, "POWERON_RESET\n"); break;
+		case 3: esp_adapter_info(adapter, "SW_RESET\n"); break;
+		case 4: esp_adapter_info(adapter, "OWDT_RESET\n"); break;
+		case 5: esp_adapter_info(adapter, "DEEPSLEEP_RESET\n"); break;
+		case 6: esp_adapter_info(adapter, "SDIO_RESET\n"); break;
+		case 7: esp_adapter_info(adapter, "TG0WDT_SYS_RESET\n"); break;
+		case 8: esp_adapter_info(adapter, "TG1WDT_SYS_RESET\n"); break;
+		case 9: esp_adapter_info(adapter, "RTCWDT_SYS_RESET\n"); break;
+		case 10: esp_adapter_info(adapter, "INTRUSION_RESET\n"); break;
+		case 11: esp_adapter_info(adapter, "TGWDT_CPU_RESET\n"); break;
+		case 12: esp_adapter_info(adapter, "SW_CPU_RESET\n"); break;
+		case 13: esp_adapter_info(adapter, "RTCWDT_CPU_RESET\n"); break;
+		case 14: esp_adapter_info(adapter, "EXT_CPU_RESET\n"); break;
+		case 15: esp_adapter_info(adapter, "RTCWDT_BROWN_OUT_RESET\n"); break;
+		case 16: esp_adapter_info(adapter, "RTCWDT_RTC_RESET\n"); break;
+		default: esp_adapter_info(adapter, "Unknown[%u]\n", reason); break;
 	}
 }
 
-static int process_fw_data(struct fw_data *fw_p, int tag_len)
+static int process_fw_data(struct esp_adapter *adapter, struct fw_data *fw_p)
 {
-	if (tag_len != sizeof(struct fw_data)) {
-		esp_err("Length not matching to firmware data size\n");
-		return -1;
+	esp_adapter_info(adapter, "ESP chipset's last reset cause:\n");
+	print_reset_reason(adapter, esp_wire_le32_to_cpu(fw_p->last_reset_reason));
+
+	return check_esp_version(adapter, &fw_p->version);
+}
+
+/* A stale BOOT must not clear the restart intent of a newer recovery. */
+static bool esp_admit_boot(struct esp_adapter *adapter, u32 generation,
+			   bool *reinitializing)
+{
+	unsigned long flags;
+	bool admitted;
+
+	spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
+	admitted = esp_boot_generation_current_locked(adapter, generation);
+	if (admitted) {
+		*reinitializing = test_bit(ESP_INIT_DONE, &adapter->state_flags) ||
+			test_bit(ESP_FW_RECOVERY_PENDING, &adapter->state_flags) ||
+			test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags);
+		if (*reinitializing) {
+			set_bit(ESP_FW_RECOVERY_PENDING, &adapter->state_flags);
+			set_bit(ESP_CLEANUP_IN_PROGRESS, &adapter->state_flags);
+		}
+		clear_bit(ESP_INIT_DONE, &adapter->state_flags);
+		clear_bit(ESP_FW_RESTART_NEEDED, &adapter->state_flags);
+		/* A BOOT is a new firmware incarnation, expected or not. */
+		atomic_inc(&adapter->cmd_incarnation);
+		WRITE_ONCE(adapter->fw_publication, ESP_BOOT_PREPARE);
+		esp_recovery_drop_tx_locked(adapter);
 	}
-
-	esp_info("ESP chipset's last reset cause:\n");
-	print_reset_reason(esp_wire_le32_to_cpu(fw_p->last_reset_reason));
-
-	return check_esp_version(&fw_p->version);
+	spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
+	return admitted;
 }
 
-static void esp_begin_reconstruction(struct esp_adapter *adapter)
+static bool esp_begin_reconstruction(struct esp_adapter *adapter, u32 generation)
+{
+	unsigned long flags;
+	bool admitted = false;
+
+	spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
+	if (esp_boot_generation_current_locked(adapter, generation) &&
+	    adapter->fw_publication == ESP_BOOT_PREPARE) {
+		WRITE_ONCE(adapter->fw_publication, ESP_BOOT_RECONSTRUCT);
+		adapter->fw_reconstruct_gen = generation;
+		atomic_set(&adapter->state, ESP_CONTEXT_READY);
+		admitted = true;
+	}
+	spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
+	return admitted;
+}
+
+static void esp_wait_ota_boot(struct esp_adapter *adapter, u32 generation)
 {
 	unsigned long flags;
 
-	if (!adapter)
-		return;
-
 	spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
-	set_bit(ESP_ALLOW_RECONSTRUCT, &adapter->state_flags);
-	adapter->fw_reconstruct_gen = atomic_read(&adapter->fw_recovery_gen);
+	/* OTA ends this reconstruction either way; an exhausted adapter must
+	 * not stay in RECONSTRUCT, which admits TX and blocks manual reset. */
+	WRITE_ONCE(adapter->fw_publication, ESP_BOOT_IDLE);
+	if (esp_recovery_allowed(adapter)) {
+		if (esp_boot_generation_current_locked(adapter, generation))
+			esp_schedule_recovery_locked(adapter, ESP_OTA_RECOVERY_DELAY_MS,
+						     true, true);
+		else
+			esp_queue_recovery_locked(adapter, ESP_FW_RECOVERY_QUIET_MS, false);
+	}
 	spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
 }
 
-static void esp_clear_reconstruct_flag(struct esp_adapter *adapter)
+static bool esp_commit_reconstruction(struct esp_adapter *adapter, u32 generation)
 {
 	unsigned long flags;
+	bool committed = false;
 
 	if (!adapter)
-		return;
+		return false;
 
-	spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
-	clear_bit(ESP_ALLOW_RECONSTRUCT, &adapter->state_flags);
-	spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
-}
-
-static void esp_commit_reconstruction(struct esp_adapter *adapter)
-{
-	unsigned long flags;
-	u32 gen;
-	bool need_recovery = false;
-
-	if (!adapter)
-		return;
-
-	/* INIT_DONE first so ordinary commands stay gated by ALLOW_RECONSTRUCT
-	 * until that bit is cleared under the recovery lock. */
-	set_bit(ESP_INIT_DONE, &adapter->state_flags);
-
-	/* Must not hold fw_recovery_lock: the worker may call schedule_recovery. */
+	/* Join the watchdog without holding its recovery lock. */
 	cancel_delayed_work_sync(&adapter->fw_recovery_work);
 
 	spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
-	clear_bit(ESP_ALLOW_RECONSTRUCT, &adapter->state_flags);
-	gen = atomic_read(&adapter->fw_recovery_gen);
-	if (gen != adapter->fw_reconstruct_gen) {
-		need_recovery = true;
-		atomic_set(&adapter->state, ESP_CONTEXT_RX_READY);
+	if (generation != adapter->fw_reconstruct_gen ||
+	    !esp_boot_generation_current_locked(adapter, generation) ||
+	    adapter->fw_publication != ESP_BOOT_RECONSTRUCT) {
+		WRITE_ONCE(adapter->fw_publication, ESP_BOOT_IDLE);
+		clear_bit(ESP_INIT_DONE, &adapter->state_flags);
+		esp_recovery_drop_tx_locked(adapter);
+		if (esp_recovery_allowed(adapter))
+			esp_queue_recovery_locked(adapter, ESP_FW_RECOVERY_QUIET_MS, true);
 	} else {
-		clear_bit(ESP_FW_RECOVERY_PENDING, &adapter->state_flags);
-		clear_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags);
-		clear_bit(ESP_FW_RESTART_NEEDED, &adapter->state_flags);
+		WRITE_ONCE(adapter->fw_publication, ESP_BOOT_WLAN);
+		set_bit(ESP_INIT_DONE, &adapter->state_flags);
+		esp_clear_recovery_request_locked(adapter);
 		atomic_set(&adapter->state, ESP_CONTEXT_READY);
+		if (adapter->fw_boot_deadline)
+			esp_queue_recovery_locked(adapter, ESP_FW_RECOVERY_WATCHDOG_MS, false);
+		committed = true;
 	}
 	spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
 
-	if (need_recovery) {
-		esp_info("Transport recovery: request arrived during reconstruction\n");
-		mod_delayed_work(system_wq, &adapter->fw_recovery_work,
-				 msecs_to_jiffies(ESP_FW_RECOVERY_QUIET_MS));
+	if (!committed)
+		esp_adapter_info(adapter,
+			"Recovery request superseded reconstruction before publication\n");
+	return committed;
+}
+
+static bool esp_publication_current_locked(struct esp_adapter *adapter, u32 generation)
+{
+	return generation == adapter->fw_reconstruct_gen &&
+		esp_boot_generation_current_locked(adapter, generation) &&
+		esp_data_session_ready(adapter);
+}
+
+static bool esp_reconstruction_publication_current(struct esp_adapter *adapter,
+						   u32 generation)
+{
+	unsigned long flags;
+	bool admitted;
+
+	spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
+	admitted = esp_publication_current_locked(adapter, generation);
+	spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
+	return admitted;
+}
+
+static void esp_abort_reconstruction_publication(struct esp_adapter *adapter,
+						 bool discard_card)
+{
+	unsigned long flags;
+	u32 generation = 0;
+	bool dispatch = false;
+	int ret = 0;
+
+	spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
+	if (!esp_recovery_bound(adapter)) {
+		spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
+		return; /* Physical removal owns teardown. */
 	}
+	clear_bit(ESP_INIT_DONE, &adapter->state_flags);
+	WRITE_ONCE(adapter->fw_publication, ESP_BOOT_IDLE);
+	if (discard_card)
+		set_bit(ESP_CLEANUP_IN_PROGRESS, &adapter->state_flags);
+	esp_recovery_drop_tx_locked(adapter);
+	spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
+
+	if (discard_card) {
+		test_raw_tp_cleanup(adapter);
+		/* Drain backend references before releasing provisional endpoints. */
+		if (adapter->if_ops && adapter->if_ops->quiesce_for_fw_reset)
+			ret = adapter->if_ops->quiesce_for_fw_reset(adapter);
+		if (!ret)
+			esp_remove_card(adapter, false);
+		else
+			esp_adapter_warn(adapter, "BOOT abort: transport quiesce failed: %d\n", ret);
+	}
+
+	spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
+	if (esp_recovery_bound(adapter))
+		clear_bit(ESP_CLEANUP_IN_PROGRESS, &adapter->state_flags);
+	if (esp_recovery_allowed(adapter)) {
+		/* Without published endpoints, live resync cannot restore the
+		 * previous session. Promote it to firmware recovery, but retain
+		 * a newer reset episode and its active deadline.
+		 */
+		if (!test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags))
+			esp_retry_boot_locked(adapter);
+		else
+			esp_queue_recovery_locked(adapter, ESP_FW_RECOVERY_QUIET_MS, false);
+		generation = esp_mark_restart_locked(adapter);
+		dispatch = esp_restart_pending_locked(adapter);
+	}
+	spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
+	if (dispatch)
+		esp_dispatch_restart(adapter, generation);
 }
 
 /* Do not commit the reboot budget on a syntactically correct boot TLV:
  * wlan and secondary endpoints can still fail after INIT_DONE is set. */
-static void esp_finish_reconstruction(struct esp_adapter *adapter)
+static bool esp_finish_reconstruction(struct esp_adapter *adapter,
+				      u32 generation, enum esp_boot_publication phase)
 {
 	unsigned long flags;
 	bool success;
 
 	spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
-	success = test_bit(ESP_INIT_DONE, &adapter->state_flags) &&
-		  !test_bit(ESP_FW_RECOVERY_PENDING, &adapter->state_flags) &&
-		  !test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags);
+	success = esp_publication_current_locked(adapter, generation) &&
+		  adapter->fw_publication == phase;
 	if (success) {
+		WRITE_ONCE(adapter->fw_publication, ESP_BOOT_IDLE);
 		adapter->fw_boot_reset_attempts = 0;
 		adapter->fw_boot_deadline = 0;
-		/* An eventually successful late boot may heal a terminal timeout. */
-		clear_bit(ESP_FW_RECOVERY_EXHAUSTED, &adapter->state_flags);
-		atomic_inc(&adapter->fw_boot_commit_epoch);
 	}
 	spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
-	if (success && adapter->if_ops && adapter->if_ops->commit_fw_recovery)
-		adapter->if_ops->commit_fw_recovery(adapter);
+	return success;
+}
+
+/* Publish radio-init ownership and enqueue as one generation-checked step. */
+static bool esp_start_initial_radio(struct esp_adapter *adapter, u32 generation)
+{
+	unsigned long flags;
+	bool admitted;
+
+	spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
+	admitted = esp_publication_current_locked(adapter, generation) &&
+		   adapter->fw_publication == ESP_BOOT_WLAN;
+	if (admitted) {
+		WRITE_ONCE(adapter->fw_publication, ESP_BOOT_RADIO);
+		esp_queue_control_work_locked(adapter, &adapter->radio_service_work);
+		esp_queue_recovery_locked(adapter, ESP_FW_RECOVERY_WATCHDOG_MS, true);
+	}
+	spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
+	return admitted;
+}
+
+/* Both the early RCP classifier and full BOOT parser use the same bounds. */
+static void esp_clear_boot_metadata(struct esp_adapter *adapter)
+{
+	WRITE_ONCE(adapter->capabilities, 0);
+	WRITE_ONCE(adapter->ext_capabilities, 0);
+	WRITE_ONCE(adapter->rcp_session_nonce, 0);
+	WRITE_ONCE(adapter->radio_service_active, ESP_RADIO_SERVICE_NONE);
+	WRITE_ONCE(adapter->radio_service_flags, 0);
+	WRITE_ONCE(adapter->chipset, ESP_FIRMWARE_CHIP_UNRECOGNIZED);
+	WRITE_ONCE(adapter->tx_aggr_size, 0);
 }
 
 static int process_event_esp_bootup(struct esp_adapter *adapter, u8 *evt_buf, u8 len)
 {
-	int len_left = len, tag_len, ret = 0;
-	u8 *pos;
-	struct fw_data fw_data;
+	struct esp_boot_metadata meta = { 0 };
 	bool reinitializing = false;
-	bool committed = false;
-	bool seen_capability = false;
-	bool seen_chipset = false;
-	bool seen_fw_data = false;
-	bool seen_rx_buf_size = false;
-	bool seen_spi_clk = false;
-	u8 boot_spi_clk = 0;
-	bool seen_ext_capability = false;
-	bool seen_rcp_nonce = false;
+	u32 generation;
+	int ret;
 
 	if (!adapter || !evt_buf)
 		return -1;
 	if (test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags) ||
 	    test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags))
 		return -ESHUTDOWN;
-
-	cancel_delayed_work_sync(&adapter->fw_recovery_work);
-
-	if (len_left >= 64) {
-		esp_info("ESP init event len looks unexpected: %u (>=64)\n", len_left);
-		esp_info("You probably facing timing mismatch at transport layer\n");
+	/* Exhaustion is an explicit terminal commit. A delayed BOOT from the
+	 * exhausted incarnation must not silently revive the session. An operator
+	 * reset or a fresh physical binding clears this flag before a new BOOT. */
+	if (test_bit(ESP_FW_RECOVERY_EXHAUSTED, &adapter->state_flags)) {
+		esp_adapter_warn(adapter,
+			"Discarding BOOT after terminal recovery exhaustion\n");
+		return -EHOSTDOWN;
 	}
 
-	reinitializing = test_bit(ESP_INIT_DONE, &adapter->state_flags) ||
-		test_bit(ESP_FW_RECOVERY_PENDING, &adapter->state_flags) ||
-		test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags);
-	if (reinitializing)
-		set_bit(ESP_FW_RECOVERY_PENDING, &adapter->state_flags);
-	clear_bit(ESP_INIT_DONE, &adapter->state_flags);
-	clear_bit(ESP_FW_RESTART_NEEDED, &adapter->state_flags);
-	/* New boot invalidates the pending radio work from the prior image. */
-	clear_bit(ESP_FW_RADIO_INIT_PENDING, &adapter->state_flags);
-	/* Boot metadata belongs to exactly one firmware incarnation. Never let a
-	 * missing/malformed TLV inherit transport/checksum/chip state from the
-	 * previous boot. */
-	adapter->capabilities = 0;
-	adapter->ext_capabilities = 0;
-	adapter->rcp_session_nonce = 0;
-	eth_zero_addr(adapter->base_mac);
-	adapter->base_mac_count = 0;
-	adapter->base_mac_present = false;
-	adapter->radio_service_active = ESP_RADIO_SERVICE_NONE;
-	adapter->radio_service_flags = 0;
-	adapter->chipset = ESP_FIRMWARE_CHIP_UNRECOGNIZED;
-	adapter->tx_aggr_size = 0;
+	generation = atomic_read(&adapter->fw_recovery_gen);
+	cancel_delayed_work_sync(&adapter->fw_recovery_work);
+
+	if (len >= 64) {
+		esp_adapter_info(adapter, "ESP init event len looks unexpected: %u (>=64)\n", len);
+		esp_adapter_info(adapter, "This may indicate a transport-layer timing mismatch\n");
+	}
+
+	if (!esp_admit_boot(adapter, generation, &reinitializing)) {
+		/* cancel_delayed_work_sync may have joined the newer request. */
+		esp_arm_fw_recovery_work(adapter, ESP_FW_RECOVERY_QUIET_MS, true);
+		return -EAGAIN;
+	}
 
 	if (reinitializing) {
-		set_bit(ESP_CLEANUP_IN_PROGRESS, &adapter->state_flags);
+		esp_cmd_abort_waiters(adapter);
 		skb_queue_purge(&adapter->events_skb_q);
-		test_raw_tp_cleanup();
+		test_raw_tp_cleanup(adapter);
 		if (adapter->if_ops && adapter->if_ops->quiesce_for_fw_reset) {
 			ret = adapter->if_ops->quiesce_for_fw_reset(adapter);
 			if (ret)
@@ -1051,239 +2410,41 @@ static int process_event_esp_bootup(struct esp_adapter *adapter, u8 *evt_buf, u8
 			return -ESHUTDOWN;
 	}
 
-	pos = evt_buf;
+	/* Boot metadata belongs to exactly one firmware incarnation. Never let a
+	 * missing/malformed TLV inherit transport/checksum/chip state from the
+	 * previous boot. */
+	esp_regulatory_on_boot(adapter);
+	/* Keep the last accepted immutable identity reserved while this BOOT is
+	 * parsed. The replacement (or absence for older firmware) is published
+	 * only after the entire BOOT record passes validation. */
+	esp_clear_boot_metadata(adapter);
 
-	while (len_left > 0) {
-		if (len_left < 2) {
-			ret = -EINVAL;
-			goto fail;
-		}
-		tag_len = *(pos + 1);
-		if (tag_len > len_left - 2) {
-			ret = -EINVAL;
-			goto fail;
-		}
-
-		esp_info("Boot-up Event tag: %d\n", *pos);
-
-		switch (*pos) {
-		case ESP_BOOTUP_CAPABILITY:
-			if (seen_capability) {
-				esp_err("Duplicate capability TLV in firmware boot event\n");
-				ret = -EPROTO;
-				goto fail;
-			}
-			if (tag_len == 1) {
-				adapter->capabilities = *(pos + 2);
-			} else if (tag_len == 2) {
-				adapter->capabilities = le16_to_cpup((__le16 *)(pos + 2));
-			} else if (tag_len == 4) {
-				adapter->capabilities = le32_to_cpup((__le32 *)(pos + 2));
-			} else {
-				ret = -EINVAL;
-				goto fail;
-			}
-			seen_capability = true;
-			break;
-		case ESP_BOOTUP_EXT_CAPABILITY:
-			if (seen_ext_capability || tag_len != sizeof(u32)) {
-				esp_err("Invalid/duplicate extended capability TLV in firmware boot event\n");
-				ret = -EPROTO;
-				goto fail;
-			}
-			{
-				__le32 ext_cap_le;
-
-				memcpy(&ext_cap_le, pos + 2, sizeof(ext_cap_le));
-				adapter->ext_capabilities = le32_to_cpu(ext_cap_le);
-			}
-			seen_ext_capability = true;
-			break;
-		case ESP_BOOTUP_BASE_MAC_INFO:
-			if (adapter->base_mac_present || tag_len != MAC_ADDR_LEN + 1 ||
-			    !is_valid_ether_addr(pos + 2) ||
-			    (pos[2 + MAC_ADDR_LEN] != 1 &&
-			     pos[2 + MAC_ADDR_LEN] != 2 &&
-			     pos[2 + MAC_ADDR_LEN] != 4)) {
-				ret = -EPROTO;
-				goto fail;
-			}
-			ether_addr_copy(adapter->base_mac, pos + 2);
-			adapter->base_mac_count = pos[2 + MAC_ADDR_LEN];
-			adapter->base_mac_present = true;
-			break;
-		case ESP_BOOTUP_RCP_SESSION_NONCE:
-			if (seen_rcp_nonce || tag_len != sizeof(u64)) {
-				esp_err("Invalid/duplicate RCP session nonce TLV in firmware boot event\n");
-				ret = -EPROTO;
-				goto fail;
-			}
-			{
-				__le64 nonce_le;
-
-				memcpy(&nonce_le, pos + 2, sizeof(nonce_le));
-				adapter->rcp_session_nonce = le64_to_cpu(nonce_le);
-			}
-			seen_rcp_nonce = true;
-			break;
-		case ESP_BOOTUP_RX_BUF_SIZE:
-			if (seen_rx_buf_size) {
-				esp_err("Duplicate RX buffer size TLV in firmware boot event\n");
-				ret = -EPROTO;
-				goto fail;
-			}
-			if (tag_len != sizeof(u32)) {
-				ret = -EINVAL;
-				goto fail;
-			}
-			{
-				__le32 rx_buf_size_le;
-
-				memcpy(&rx_buf_size_le, pos + 2, sizeof(rx_buf_size_le));
-				adapter->tx_aggr_size = le32_to_cpu(rx_buf_size_le);
-			}
-			if (!adapter->tx_aggr_size ||
-			    (adapter->if_type == ESP_IF_TYPE_USB ?
-			     adapter->tx_aggr_size > ESP_USB_TX_AGGR_SIZE_MAX :
-			     adapter->tx_aggr_size > ESP_TX_AGGR_SIZE_MAX) ||
-			    (adapter->if_type != ESP_IF_TYPE_SPI &&
-			     adapter->tx_aggr_size % ESP_TX_AGGR_SIZE_ALIGN)) {
-				esp_err("Invalid slave RX aggregate size: %u\n",
-					adapter->tx_aggr_size);
-				ret = -EINVAL;
-				goto fail;
-			}
-			esp_info("Slave RX Buffer Size configured dynamically: %u bytes\n",
-				 adapter->tx_aggr_size);
-			seen_rx_buf_size = true;
-			break;
-		case ESP_BOOTUP_FIRMWARE_CHIP_ID:
-			if (seen_chipset) {
-				esp_err("Duplicate chipset TLV in firmware boot event\n");
-				ret = -EPROTO;
-				goto fail;
-			}
-			if (tag_len != 1) {
-				ret = -EINVAL;
-				goto fail;
-			}
-			ret = esp_validate_chipset(adapter, *(pos + 2));
-			if (!ret)
-				seen_chipset = true;
-			break;
-		case ESP_BOOTUP_FW_DATA:
-			if (seen_fw_data) {
-				esp_err("Duplicate firmware data TLV in firmware boot event\n");
-				ret = -EPROTO;
-				goto fail;
-			}
-			if (tag_len != sizeof(struct fw_data)) {
-				ret = -EINVAL;
-				goto fail;
-			}
-			memcpy(&fw_data, pos + 2, sizeof(fw_data));
-			ret = process_fw_data(&fw_data, tag_len);
-			if (!ret)
-				seen_fw_data = true;
-			break;
-		case ESP_BOOTUP_SPI_CLK_MHZ:
-			if (seen_spi_clk) {
-				esp_err("Duplicate SPI clock TLV in firmware boot event\n");
-				ret = -EPROTO;
-				goto fail;
-			}
-			if (tag_len != 1 || !*(pos + 2)) {
-				esp_err("Invalid SPI clock TLV value/length value=%u len=%d\n",
-					tag_len ? *(pos + 2) : 0, tag_len);
-				ret = -EINVAL;
-				goto fail;
-			}
-			boot_spi_clk = *(pos + 2);
-			seen_spi_clk = true;
-			break;
-		default:
-			esp_warn("Unsupported tag=%x in boot-up event\n", *pos);
-		}
-
-		if (ret < 0) {
-			esp_err("failed to process tag=%x in boot-up event\n", *pos);
-			goto fail;
-		}
-		pos += (tag_len + 2);
-		len_left -= (tag_len + 2);
-	}
-
-	if (test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags) ||
-	    test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags))
-		return -ESHUTDOWN;
-
-	if (!seen_capability || !seen_chipset || !seen_fw_data) {
-		esp_err("Firmware boot event missing required TLV(s): capability=%u chipset=%u fw_data=%u\n",
-			seen_capability, seen_chipset, seen_fw_data);
-		ret = -EPROTO;
+	ret = esp_parse_boot_metadata(adapter, evt_buf, len, &meta);
+	if (ret == -ESHUTDOWN)
+		return ret;
+	if (ret)
 		goto fail;
-	}
 
-	/* Reject an incompatible firmware image before reopening a reset
-	 * transport or publishing READY for reconstruction commands. */
-	if (adapter->if_type == ESP_IF_TYPE_SPI) {
-		if (!(adapter->capabilities & ESP_WLAN_SPI_SUPPORT)) {
-			esp_err("Firmware does not advertise WLAN-over-SPI capability (0x%x)\n",
-				adapter->capabilities);
-			ret = -EPROTO;
-			goto fail;
-		}
-	} else if (adapter->if_type == ESP_IF_TYPE_SDIO) {
-		if (!(adapter->capabilities & ESP_WLAN_SDIO_SUPPORT)) {
-			esp_err("Firmware does not advertise WLAN-over-SDIO capability (0x%x)\n",
-				adapter->capabilities);
-			ret = -EPROTO;
-			goto fail;
-		}
-	} else if (adapter->if_type == ESP_IF_TYPE_USB) {
-		if (!(adapter->capabilities & ESP_WLAN_USB_SUPPORT)) {
-			esp_err("Firmware does not advertise WLAN-over-USB capability (0x%x)\n",
-				adapter->capabilities);
-			ret = -EPROTO;
-			goto fail;
-		}
-	} else {
-		esp_err("Unknown host transport type %u\n", adapter->if_type);
-		ret = -EINVAL;
+	ret = esp_validate_chipset(adapter, meta.boot_chipset);
+	if (ret)
 		goto fail;
-	}
-	if (adapter->chipset == ESP_FIRMWARE_CHIP_UNRECOGNIZED) {
-		esp_err("Firmware boot event did not provide a supported chipset ID\n");
-		ret = -EPROTO;
+	ret = process_fw_data(adapter, &meta.fw_data);
+	if (ret)
 		goto fail;
-	}
 
+	/* Commit parsed transport/session metadata only after validation. */
+	adapter->capabilities = meta.capabilities;
+	adapter->ext_capabilities = meta.ext_capabilities;
+	adapter->rcp_session_nonce = meta.rcp_nonce;
+	adapter->tx_aggr_size = meta.tx_aggr_size;
+	if (meta.tx_aggr_size)
+		esp_adapter_info(adapter, "Slave RX Buffer Size configured dynamically: %u bytes\n",
+				 meta.tx_aggr_size);
 
-	if (seen_rcp_nonce && !(adapter->ext_capabilities & ESP_EXT_CAP_RCP)) {
-		esp_err("RCP session nonce advertised without RCP capability\n");
-		ret = -EPROTO;
+	/* Apply optional backend clock/lane negotiation after validation. */
+	ret = esp_adjust_transport_clock(adapter, meta.boot_spi_clk);
+	if (ret)
 		goto fail;
-	}
-	if ((adapter->ext_capabilities & ESP_EXT_CAP_RCP) &&
-	    !(adapter->ext_capabilities & ESP_EXT_CAP_RADIO_SERVICE_CTRL) &&
-	    (!seen_rcp_nonce || !adapter->rcp_session_nonce)) {
-		esp_err("Legacy active-RCP firmware did not publish a valid session nonce\n");
-		ret = -EPROTO;
-		goto fail;
-	}
-	if ((adapter->ext_capabilities & ESP_EXT_CAP_RADIO_SERVICE_CTRL) &&
-	    seen_rcp_nonce && !adapter->rcp_session_nonce) {
-		esp_err("Runtime-radio firmware published a zero RCP session nonce\n");
-		ret = -EPROTO;
-		goto fail;
-	}
-
-	/* Apply the SPI clock and lane policy after boot-event validation. */
-	if (adapter->if_type == ESP_IF_TYPE_SPI) {
-		ret = esp_adjust_spi_clock(adapter, boot_spi_clk);
-		if (ret)
-			goto fail;
-	}
 
 	if (reinitializing && adapter->if_ops &&
 	    adapter->if_ops->reinit_after_fw_reset) {
@@ -1292,21 +2453,82 @@ static int process_event_esp_bootup(struct esp_adapter *adapter, u8 *evt_buf, u8
 			goto fail;
 	}
 
-	esp_begin_reconstruction(adapter);
-	atomic_set(&adapter->state, ESP_CONTEXT_READY);
+	ret = esp_publish_base_mac_identity(adapter, meta.parsed_base_mac,
+					    meta.parsed_base_mac_count, !!(meta.seen & BIT(ESP_BOOTUP_BASE_MAC_INFO)));
+	if (ret == -EEXIST) {
+		unsigned long flags;
+
+		/*
+		 * Two Linux bindings that advertise overlapping immutable MAC ranges
+		 * represent the same physical ESP session. The second binding must
+		 * fail closed on the host only: resetting it would reset the shared
+		 * chip underneath the already-valid owner.
+		 */
+		esp_adapter_err(adapter,
+			"Duplicate physical ESP identity; quarantining this binding without firmware reset\n");
+		spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
+		set_bit(ESP_DUPLICATE_IDENTITY, &adapter->state_flags);
+		set_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags);
+		atomic_inc(&adapter->fw_recovery_gen);
+		atomic_inc(&adapter->cmd_incarnation);
+		set_bit(ESP_FW_RECOVERY_EXHAUSTED, &adapter->state_flags);
+		set_bit(ESP_CLEANUP_IN_PROGRESS, &adapter->state_flags);
+		clear_bit(ESP_INIT_DONE, &adapter->state_flags);
+		esp_clear_recovery_request_locked(adapter);
+		WRITE_ONCE(adapter->fw_publication, ESP_BOOT_IDLE);
+		adapter->fw_boot_deadline = 0;
+		spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
+		WRITE_ONCE(adapter->management_ready, false);
+		atomic_set(&adapter->state, ESP_CONTEXT_DISABLED);
+
+		/*
+		 * Make this terminal binding unreachable before touching physical
+		 * transport state. mark_transport_removing() also drains a reset or
+		 * other low-rate backend operation that was admitted just before the
+		 * duplicate identity became visible.
+		 */
+		esp_mark_transport_removing(adapter);
+		cancel_delayed_work_sync(&adapter->fw_recovery_work);
+		if (adapter->if_ops && adapter->if_ops->quiesce_for_fw_reset) {
+			int quiesce_ret =
+				adapter->if_ops->quiesce_for_fw_reset(adapter);
+
+			if (quiesce_ret)
+				esp_adapter_warn(adapter,
+					"Duplicate binding transport quiesce failed: %d\n",
+					quiesce_ret);
+		}
+		/*
+		 * A quarantined binding is not a usable device. Retire it from the
+		 * live count so compatibility controls neither report EBUSY for
+		 * the sole real owner nor target this dead binding once the owner
+		 * goes away. Registry membership remains until physical removal.
+		 */
+		mutex_lock(&esp_management_lock);
+		esp_binding_deactivate_locked(adapter);
+		mutex_unlock(&esp_management_lock);
+		return ret;
+	}
+	if (ret)
+		goto fail;
+
+	if (!esp_begin_reconstruction(adapter, generation)) {
+		ret = -EAGAIN;
+		goto fail;
+	}
+	/* Quiesce may have masked an IRQ while BOOT reconstruction owned RX.
+	 * Poll after opening command transport so already-published data can
+	 * drain without requiring a new edge from a full device FIFO. */
+	if (reinitializing && adapter->if_type == ESP_IF_TYPE_SDIO)
+		esp_process_new_packet_intr(adapter);
 
 	/*
-	 * Registered cfg80211 interface types cannot be changed in place.
-	 * If upgraded/downgraded firmware changes monitor support, the previous
-	 * PHY's advertised iftypes become stale. All WLAN netdevs have already
-	 * been removed by esp_remove_card() during reconstruction, so replace
-	 * the old registered wiphy before publishing the new WLAN interfaces.
-	 * Unchanged capabilities keep the existing in-place monitor fast path.
+	 * All WLAN netdevs have been removed during reconstruction. Replace
+	 * the registered wiphy if firmware changed its advertised capabilities
+	 * or identity; otherwise preserve the existing monitor fast path.
 	 */
-	if (adapter->wiphy &&
-	    !!(adapter->wiphy->interface_modes & BIT(NL80211_IFTYPE_MONITOR)) !=
-	    !!(adapter->capabilities & ESP_WLAN_MONITOR_SUPPORT)) {
-		esp_warn("Monitor support changed across firmware restart; recreating wiphy\n");
+	if (adapter->wiphy && !esp_cfg80211_wiphy_matches(adapter)) {
+		esp_adapter_warn(adapter, "Firmware wiphy-visible identity/capabilities changed; recreating wiphy\n");
 		ret = esp_remove_wiphy(adapter);
 		if (ret)
 			goto fail;
@@ -1314,113 +2536,156 @@ static int process_event_esp_bootup(struct esp_adapter *adapter, u8 *evt_buf, u8
 
 	ret = esp_add_card(adapter);
 	if (ret) {
-		esp_err("network interface init failed\n");
+		esp_adapter_err(adapter, "network interface init failed\n");
 		goto fail;
 	}
 
-	if (ota_file && strlen(ota_file) != 0) {
-		esp_info("OTA update requested: bin(%s)\n", ota_file);
-		ret = esp_start_ota(adapter, ota_file);
-		ota_file = NULL;
-		if (ret) {
-			esp_err("OTA update failed: %d\n", ret);
-			/* A submitted OTA command timeout publishes reset quarantine.
-			 * Never clear it by committing this same firmware incarnation. */
-			if (test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags))
-				goto fail;
-		} else {
-			esp_clear_reconstruct_flag(adapter);
-			esp_schedule_recovery(adapter, ESP_OTA_RECOVERY_DELAY_MS,
-					     true, true);
-			return 0;
+	{
+		/* A privileged per-device write may race BOOT; atomically transfer
+		 * the queued image path to exactly one reconstruction callback. */
+		char *path = xchg(&adapter->ota_path, NULL);
+
+		if (path) {
+			esp_adapter_info(adapter, "OTA update requested: bin(%s)\n", path);
+			ret = esp_start_ota(adapter, path);
+			kfree(path);
+			if (ret) {
+				esp_adapter_err(adapter, "OTA update failed: %d\n", ret);
+				/* A submitted OTA timeout publishes reset quarantine.
+				 * Do not commit this same firmware incarnation. */
+				if (test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags))
+					goto fail_after_commit;
+			} else {
+				esp_wait_ota_boot(adapter, generation);
+				return 0;
+			}
 		}
 	}
 
-	if (raw_tp_mode != 0) {
+	if (READ_ONCE(adapter->raw_tp_mode) != 0) {
 #if TEST_RAW_TP
 		/* Firmware setup is a constituent of reconstruction. The host
 		 * producer/timer is published only after reconstruction succeeds. */
-		ret = esp_init_raw_tp(adapter);
+		ret = cmd_init_raw_tp_task_timer(adapter->priv[ESP_STA_NW_IF]);
 		if (ret)
-			goto fail;
+			goto fail_after_commit;
 #else
-		esp_err("RAW TP mode selected but not enabled\n");
+		esp_adapter_err(adapter, "RAW TP mode selected but not enabled\n");
 		ret = -1;
-		goto fail;
+		goto fail_after_commit;
 #endif
 	}
 
-	esp_commit_reconstruction(adapter);
-	committed = true;
-
-	/* Publish WLAN first; the selected secondary-radio endpoint is applied
-	 * independently after reconstruction commits. */
+	if (!esp_commit_reconstruction(adapter, generation)) {
+		/*
+		 * A newer recovery request won the generation race. Tear down only
+		 * host-side provisional state from this reconstruction; do not send
+		 * DEINIT to firmware and do not request another reset. The already
+		 * pending newer recovery episode owns the next attempt.
+		 */
+		esp_abort_reconstruction_publication(adapter, true);
+		return -EAGAIN;
+	}
+	/* Publish WLAN first, then converge secondary-radio policy. */
+	if (!esp_reconstruction_publication_current(adapter, generation)) {
+		esp_adapter_info(adapter,
+			"Recovery request superseded reconstruction before network publication\n");
+		esp_abort_reconstruction_publication(adapter, true);
+		return -EAGAIN;
+	}
 	ret = esp_publish_network_ifaces(adapter);
 	if (ret) {
-		esp_err("network interface publish failed\n");
+		esp_adapter_err(adapter, "network interface publish failed\n");
 		goto fail_after_commit;
 	}
+	/* register_netdevice() may overlap a fresh recovery request. Do not leave
+	 * this generation visible if it lost ownership while registration slept. */
+	if (!esp_reconstruction_publication_current(adapter, generation)) {
+		esp_adapter_info(adapter,
+			"Recovery request superseded reconstruction during network publication\n");
+		esp_abort_reconstruction_publication(adapter, true);
+		return -EAGAIN;
+	}
+	/* A notifier during wiphy_register() was stored, not discarded. */
+	esp_regulatory_replay(adapter);
 
+	/* Reapply capture policy only after per-adapter WLAN publication. */
 	ret = esp_cfg80211_restore_monitor(adapter);
 	if (ret) {
-		esp_err("monitor interface restore failed: %d\n", ret);
+		esp_adapter_err(adapter, "monitor interface restore failed: %d\n", ret);
 		goto fail_after_commit;
 	}
 
 #if TEST_RAW_TP
-	/* E2H receiver was armed before the firmware start command. Preserve
-	 * its seq0 accounting; publish H2E producer only after commit.
-	 */
-	if (raw_tp_mode == ESP_TEST_RAW_TP_HOST_TO_ESP) {
-		process_test_capabilities(raw_tp_mode);
-	} else if (raw_tp_mode == (ESP_TEST_RAW_TP_HOST_TO_ESP |
-				   ESP_TEST_RAW_TP_ESP_TO_HOST)) {
-		/* E2H was already armed before firmware start; do not reset its
-		 * sequence counters when starting the host TX producer. */
-		ret = esp_raw_tp_enable_h2e_tx();
-		if (ret) {
-			esp_err("Failed to start bidirectional H2E producer: %d\n", ret);
-			goto fail_after_commit;
+	{
+		u32 mode = READ_ONCE(adapter->raw_tp_mode);
+
+		/* E2H was armed before the firmware start command. H2E-only
+		 * starts here; combined mode only adds the H2E producer so the
+		 * E2H receiver's first-packet accounting is preserved. */
+		if (mode == ESP_TEST_RAW_TP_HOST_TO_ESP) {
+			ret = process_test_capabilities(adapter, mode);
+			if (ret)
+				goto fail_after_commit;
+		} else if (mode == (ESP_TEST_RAW_TP_HOST_TO_ESP |
+				    ESP_TEST_RAW_TP_ESP_TO_HOST)) {
+			ret = esp_raw_tp_enable_h2e_tx(adapter);
+			if (ret) {
+				esp_adapter_err(adapter, "Failed to start bidirectional H2E producer: %d\n", ret);
+				goto fail_after_commit;
+			}
 		}
 	}
 #endif
-	print_capabilities(adapter->capabilities);
-	print_ext_capabilities(adapter->ext_capabilities);
+	print_capabilities(adapter, adapter->capabilities);
+	print_ext_capabilities(adapter, adapter->ext_capabilities);
 
 	if (adapter->ext_capabilities & ESP_EXT_CAP_RADIO_SERVICE_CTRL) {
 		/* Network publish alone is not the end of reconstruction. Hold the
 		 * reset budget until radio_service_work actually instantiates the
 		 * configured BT/RCP endpoints, with no pending service reboot. */
-		set_bit(ESP_FW_RADIO_INIT_PENDING, &adapter->state_flags);
-		schedule_work(&adapter->radio_service_work);
+		if (!esp_start_initial_radio(adapter, generation)) {
+			esp_abort_reconstruction_publication(adapter, true);
+			return -EAGAIN;
+		}
 	} else {
-		/* Backward compatibility with firmware predating runtime selection. */
+		u8 fixed_active = ESP_RADIO_SERVICE_NONE;
+
+		/* Firmware without runtime service selection has a fixed-at-BOOT
+		 * secondary-radio set. Publish the services that are actually active
+		 * instead of exposing an ambiguous "legacy" state to userspace. */
 		if (adapter->ext_capabilities & ESP_EXT_CAP_RCP) {
 			ret = esp_init_rcp(adapter);
 			if (ret) {
-				esp_err("Legacy RCP endpoint init failed: %d\n", ret);
+				esp_adapter_err(adapter, "Fixed-at-BOOT RCP endpoint init failed: %d\n", ret);
 				goto fail_after_commit;
 			}
+			fixed_active |= ESP_RADIO_SERVICE_IEEE802154;
 		}
 		ret = init_bt(adapter);
 		if (ret) {
-			esp_err("Legacy Bluetooth init failed: %d\n", ret);
+			esp_adapter_err(adapter, "Fixed-at-BOOT Bluetooth init failed: %d\n", ret);
 			goto fail_after_commit;
 		}
-		esp_finish_reconstruction(adapter);
+		if (adapter->hcidev)
+			fixed_active |= ESP_RADIO_SERVICE_BT;
+		WRITE_ONCE(adapter->radio_service_active, fixed_active);
+		if (READ_ONCE(adapter->radio_service_desired) != ESP_RADIO_SERVICE_NONE)
+			esp_adapter_info(adapter,
+				"Runtime radio-service policy is unsupported; firmware-fixed active services=%s\n",
+				esp_radio_service_name(fixed_active));
+		if (!esp_finish_reconstruction(adapter, generation, ESP_BOOT_WLAN)) {
+			esp_abort_reconstruction_publication(adapter, true);
+			return -EAGAIN;
+		}
 	}
 	return 0;
 
 fail_after_commit:
-	if (committed) {
-		set_bit(ESP_CLEANUP_IN_PROGRESS, &adapter->state_flags);
-		clear_bit(ESP_INIT_DONE, &adapter->state_flags);
-		esp_deinit_bt(adapter);
-		esp_remove_card(adapter, true);
-	}
+	esp_abort_reconstruction_publication(adapter, true);
+	return ret < 0 ? ret : -1;
 fail:
-	esp_clear_reconstruct_flag(adapter);
-	esp_bootup_request_retry(adapter);
+	esp_abort_reconstruction_publication(adapter, false);
 	return ret < 0 ? ret : -1;
 }
 
@@ -1428,8 +2693,8 @@ static int esp_open(struct net_device *ndev)
 {
 	struct esp_wifi_device *priv = netdev_priv(ndev);
 
-	if (!priv)
-		return -EINVAL;
+	if (!priv || !esp_data_session_ready(priv->adapter))
+		return -EBUSY;
 
 	if (!test_bit(ESP_INTERFACE_INITIALIZED, &priv->priv_flags)) {
 		if (cmd_init_interface(priv) != 0)
@@ -1489,7 +2754,8 @@ static int esp_set_mac_address(struct net_device *ndev, void *data)
 	if (!priv || !priv->adapter)
 		return -EINVAL;
 
-	esp_info("%u "MACSTR"\n", __LINE__, MAC2STR(sa->sa_data));
+	esp_adapter_info(priv->adapter, "Setting MAC address to " MACSTR "\n",
+			 MAC2STR(sa->sa_data));
 	ret = cmd_set_mac(priv, sa->sa_data);
 	if (ret == 0)
 		ETH_HW_ADDR_SET(ndev, priv->mac_address);
@@ -1498,14 +2764,11 @@ static int esp_set_mac_address(struct net_device *ndev, void *data)
 
 static void esp_set_rx_mode(struct net_device *ndev)
 {
-	struct esp_adapter *adapter = esp_get_adapter();
+	struct esp_wifi_device *priv = netdev_priv(ndev);
+	struct esp_adapter *adapter = priv ? priv->adapter : NULL;
 
-	if (!adapter ||
-	    test_bit(ESP_CLEANUP_IN_PROGRESS, &adapter->state_flags) ||
-	    test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags) ||
-	    test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags))
-		return;
-	schedule_work(&adapter->mac_flter_work);
+	if (adapter)
+		esp_queue_control_work(adapter, &adapter->mac_filter_work);
 }
 
 static int esp_hard_start_xmit(struct sk_buff *skb, struct net_device *ndev)
@@ -1601,83 +2864,7 @@ static int esp_publish_network_ifaces(struct esp_adapter *adapter)
 	return ret;
 }
 
-int esp_start_ota(struct esp_adapter *adapter, char *ota_file)
-{
-	struct file *file;
-	ssize_t nread;
-	int ret = 0;
-	char *ota_chunk = kmalloc(OTA_CHUNK_SIZE, GFP_KERNEL);
-
-	if (!ota_chunk) {
-		esp_err("Failed to allocate buffer for ota_chunk\n");
-		return -ENOMEM;
-	}
-
-	memset(ota_chunk, 0, OTA_CHUNK_SIZE);
-	file = filp_open(ota_file, O_RDONLY, 0);
-	if (IS_ERR(file)) {
-		esp_err("Error reading ota bin, or ota bin not found at %s \n", ota_file);
-		kfree(ota_chunk);
-		return -EINVAL;
-	}
-
-	set_bit(ESP_OTA_IN_PROGRESS, &adapter->state_flags);
-	ret = cmd_process_ota_start(adapter->priv[ESP_STA_NW_IF]);
-	if (ret) {
-		esp_err("OTA Start failed: %d\n", ret);
-		goto done;
-	}
-	esp_info("OTA start completed, writing %s in %d-byte chunks\n",
-		 ota_file, OTA_CHUNK_SIZE);
-
-	{
-		int chunk = 0;
-		size_t written = 0;
-
-		while ((nread = esp_kernel_read(file, ota_chunk, OTA_CHUNK_SIZE, &file->f_pos)) > 0) {
-			chunk++;
-			ret = cmd_process_ota_write(adapter->priv[ESP_STA_NW_IF], ota_chunk, nread);
-			if (ret) {
-				esp_err("OTA Write failed at chunk %d offset %zu nread=%zd\n",
-					chunk, written, nread);
-				goto done;
-			}
-			written += nread;
-			if ((chunk % 50) == 0)
-				esp_info("OTA write progress: chunk %d bytes %zu\n",
-					 chunk, written);
-			if (nread < OTA_CHUNK_SIZE)
-				break;
-		}
-		esp_info("OTA file read done: chunks=%d bytes=%zu last_nread=%zd\n",
-			 chunk, written, nread);
-	}
-
-	if (nread < 0) {
-		esp_err("Failed to read ota binary file %s \n", ota_file);
-		ret = (int)nread;
-		esp_ota_finish_or_recover(adapter->priv[ESP_STA_NW_IF], ret);
-		goto done;
-	}
-
-	ret = cmd_process_ota_end(adapter->priv[ESP_STA_NW_IF]);
-	if (ret)
-		esp_err("cmd_process_ota_end failed %d \n", ret);
-
-done:
-	kfree(ota_chunk);
-	filp_close(file, NULL);
-	clear_bit(ESP_OTA_IN_PROGRESS, &adapter->state_flags);
-	return ret;
-}
-
-int esp_init_raw_tp(struct esp_adapter *adapter)
-{
-	RET_ON_FAIL(cmd_init_raw_tp_task_timer(adapter->priv[ESP_STA_NW_IF]));
-	return 0;
-}
-
-int esp_add_card(struct esp_adapter *adapter)
+static int esp_add_card(struct esp_adapter *adapter)
 {
 	bool reuse_wiphy;
 	int ret;
@@ -1804,18 +2991,15 @@ int esp_remove_card(struct esp_adapter *adapter, bool notify_fw)
 	if (!adapter)
 		return 0;
 
-	/* A firmware reboot on the SAME bound transport must not remove the
-	 * userspace-created monitor VIF. Keep its wiphy/netdev registered, but
-	 * stop capture while commands and WLAN interfaces are rebuilt. Physical
-	 * transport removal and driver unload always destroy the whole wiphy. */
+	/* Firmware-only reboot may preserve a live monitor VIF on this binding.
+	 * Physical disconnect and module unload always free the whole wiphy. */
 	preserve_monitor_wiphy = !notify_fw && adapter->wiphy &&
 		adapter->monitor && adapter->monitor_present &&
 		!test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags) &&
 		!test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags);
 
 	esp_cmd_abort_waiters(adapter);
-	cancel_work_sync(&adapter->radio_service_work);
-	cancel_work_sync(&adapter->mac_flter_work);
+	esp_cancel_endpoint_control_work(adapter);
 
 	if (!notify_fw)
 		set_bit(ESP_SKIP_FW_DEINIT, &adapter->state_flags);
@@ -1839,21 +3023,23 @@ int esp_remove_card(struct esp_adapter *adapter, bool notify_fw)
 	return 0;
 }
 
-struct esp_wifi_device *get_priv_from_payload_header(struct esp_payload_header *header)
+struct esp_wifi_device *get_priv_from_payload_header(struct esp_adapter *adapter,
+						      struct esp_payload_header *header)
 {
 	struct esp_wifi_device *priv = NULL;
 	u8 i = 0;
 
-	if (!header)
+	if (!adapter || !header)
 		return NULL;
 
 	for (i = 0; i < ESP_MAX_INTERFACE; i++) {
-		priv = adapter.priv[i];
+		priv = adapter->priv[i];
 		if (!priv) {
 			esp_err("dropping pkt, driver not initialized\n");
 			continue;
 		}
-		if (priv->if_num == header->if_num)
+		if (priv->if_num == header->if_num &&
+		    priv->if_type == header->if_type)
 			return priv;
 		esp_err("dropping pkt, priv iftype=%d ifnum=%d, header iftype=%d ifnum=%d\n",
 			priv->if_type, priv->if_num, header->if_type, header->if_num);
@@ -1881,7 +3067,7 @@ static bool esp_bootup_event_structurally_valid(struct sk_buff *skb)
 static bool esp_bootup_event_legacy_rcp_active(struct sk_buff *skb)
 {
 	struct esp_internal_bootup_event *evt;
-	u8 *pos;
+	const u8 *pos, *cursor;
 	int left;
 	u32 ext_caps = 0;
 	bool seen_ext = false;
@@ -1890,27 +3076,22 @@ static bool esp_bootup_event_legacy_rcp_active(struct sk_buff *skb)
 		return false;
 
 	evt = (struct esp_internal_bootup_event *)skb->data;
-	pos = evt->data;
+	cursor = evt->data;
 	left = evt->len;
 
-	while (left >= 2) {
-		u8 tag = pos[0];
-		u8 tag_len = pos[1];
-
-		if (tag_len > left - 2)
+	while (left) {
+		pos = esp_boot_tlv_next(&cursor, &left);
+		if (!pos)
 			return false;
-		if (tag == ESP_BOOTUP_EXT_CAPABILITY &&
-		    tag_len == sizeof(u32)) {
+		if (pos[0] == ESP_BOOTUP_EXT_CAPABILITY) {
 			u32 ext_caps_le;
 
-			if (seen_ext)
+			if (seen_ext || pos[1] != sizeof(ext_caps_le))
 				return false;
 			memcpy(&ext_caps_le, pos + 2, sizeof(ext_caps_le));
 			ext_caps = esp_wire_le32_to_cpu(ext_caps_le);
 			seen_ext = true;
 		}
-		pos += tag_len + 2;
-		left -= tag_len + 2;
 	}
 
 	return seen_ext &&
@@ -1925,20 +3106,19 @@ static void process_esp_bootup_event(struct esp_adapter *adapter,
 	struct esp_internal_bootup_event *evt;
 
 	if (!adapter || !skb) {
-		esp_err("Invalid arguments\n");
+		esp_adapter_err(adapter, "Invalid arguments\n");
 		return;
 	}
 	if (!esp_bootup_event_structurally_valid(skb)) {
-		esp_err("Malformed ESP boot-up event skb_len=%u; forcing recovery\n",
+		esp_adapter_err(adapter, "Malformed ESP boot-up event skb_len=%u; forcing recovery\n",
 			skb->len);
-		esp_schedule_fw_reset_recovery(adapter);
-		esp_request_firmware_restart(adapter);
+		esp_restart_firmware(adapter);
 		return;
 	}
 
 	evt = (struct esp_internal_bootup_event *)skb->data;
 
-	esp_info("Received ESP boot-up event\n");
+	esp_adapter_info(adapter, "Received ESP boot-up event\n");
 	process_event_esp_bootup(adapter, evt->data, evt->len);
 }
 
@@ -1948,11 +3128,11 @@ static int process_internal_event(struct esp_adapter *adapter,
 	struct event_header *header = NULL;
 
 	if (!skb || !adapter) {
-		esp_err("Incorrect event data!\n");
+		esp_adapter_err(adapter, "Incorrect event data!\n");
 		return -1;
 	}
 	if (skb->len < sizeof(*header)) {
-		esp_err("Internal event truncated skb_len=%u\n", skb->len);
+		esp_adapter_err(adapter, "Internal event truncated skb_len=%u\n", skb->len);
 		return -EMSGSIZE;
 	}
 
@@ -1962,7 +3142,7 @@ static int process_internal_event(struct esp_adapter *adapter,
 		process_esp_bootup_event(adapter, skb);
 		break;
 	default:
-		esp_info("%u unhandled internal event[%u]\n", __LINE__, header->event_code);
+		esp_adapter_info(adapter, "%u unhandled internal event[%u]\n", __LINE__, header->event_code);
 		break;
 	}
 	return 0;
@@ -1974,10 +3154,9 @@ static void esp_fail_rcp_rx_if_required(struct esp_adapter *adapter,
 	if (!adapter || !esp_rcp_fail_closed_required(adapter))
 		return;
 
-	esp_err("RCP RX transport corruption: %s; resetting stateful session\n",
+	esp_adapter_err(adapter, "RCP RX transport corruption: %s; resetting stateful session\n",
 		reason ? reason : "unspecified");
-	esp_schedule_fw_reset_recovery(adapter);
-	esp_request_firmware_restart(adapter);
+	esp_restart_firmware(adapter);
 }
 
 static bool esp_internal_checksum_required(const u8 *frame, u16 len,
@@ -2046,12 +3225,12 @@ static void process_rx_packet(struct esp_adapter *adapter, struct sk_buff *skb)
 	u16 len = 0, offset = 0;
 	u16 rx_checksum = 0, checksum = 0;
 	bool validate_checksum = false;
-	struct hci_dev *hdev = adapter->hcidev;
+	struct hci_dev *hdev = READ_ONCE(adapter->hcidev);
 
 	if (!skb)
 		return;
 	if (skb->len < sizeof(*payload_header)) {
-		esp_err("RX drop: runt transport frame skb_len=%u header=%zu\n",
+		esp_adapter_err(adapter, "RX drop: runt transport frame skb_len=%u header=%zu\n",
 			skb->len, sizeof(*payload_header));
 		esp_fail_rcp_rx_if_required(adapter, "runt transport frame");
 		dev_kfree_skb_any(skb);
@@ -2061,8 +3240,9 @@ static void process_rx_packet(struct esp_adapter *adapter, struct sk_buff *skb)
 	payload_header = (struct esp_payload_header *)skb->data;
 	len = esp_wire_le16_to_cpu(payload_header->len);
 	offset = esp_wire_le16_to_cpu(payload_header->offset);
-	if (!ESP_OFFSET_VALID(offset) || offset > skb->len || len > skb->len - offset) {
-		esp_err("RX drop: invalid bounds if=%u pkt=%u len=%u offset=%u skb_len=%u\n",
+	if (!len || !ESP_OFFSET_VALID(offset) || offset > skb->len ||
+	    len > skb->len - offset) {
+		esp_adapter_err(adapter, "RX drop: invalid bounds if=%u pkt=%u len=%u offset=%u skb_len=%u\n",
 			payload_header->if_type, payload_header->packet_type,
 			len, offset, skb->len);
 		esp_fail_rcp_rx_if_required(adapter, "transport bounds corruption");
@@ -2094,7 +3274,7 @@ static void process_rx_packet(struct esp_adapter *adapter, struct sk_buff *skb)
 		payload_header->checksum = 0;
 		checksum = compute_checksum(skb->data, len + offset);
 		if (checksum != rx_checksum) {
-			esp_err("ESP_RX_CHECKSUM_ERROR: if=%u pkt=%u len=%u offset=%u skb_len=%u expected=0x%04x got=0x%04x\n",
+			esp_adapter_err(adapter, "ESP_RX_CHECKSUM_ERROR: if=%u pkt=%u len=%u offset=%u skb_len=%u expected=0x%04x got=0x%04x\n",
 				payload_header->if_type, payload_header->packet_type,
 				len, offset, skb->len, checksum, rx_checksum);
 			esp_fail_rcp_rx_if_required(adapter, "transport checksum corruption");
@@ -2112,15 +3292,27 @@ static void process_rx_packet(struct esp_adapter *adapter, struct sk_buff *skb)
 	if (payload_header->if_type != ESP_INTERNAL_IF &&
 	    payload_header->if_type != ESP_RCP_IF &&
 	    test_bit(ESP_CLEANUP_IN_PROGRESS, &adapter->state_flags) &&
-	    !test_bit(ESP_ALLOW_RECONSTRUCT, &adapter->state_flags)) {
+	    !esp_boot_reconstructing(adapter)) {
 		dev_kfree_skb_any(skb);
 		return;
 	}
 
+	/* Wi-Fi DATA and EAPOL use Ethernet framing, not an arbitrary
+	 * byte stream. eth_type_trans() reads an entire Ethernet header. */
+	if ((payload_header->if_type == ESP_STA_IF ||
+	     payload_header->if_type == ESP_AP_IF) &&
+	    (payload_header->packet_type == PACKET_TYPE_DATA ||
+	     payload_header->packet_type == PACKET_TYPE_EAPOL) &&
+	    len < ETH_HLEN) {
+		esp_adapter_err(adapter, "RX drop: truncated Ethernet frame len=%u if=%u\n",
+			len, payload_header->if_type);
+		dev_kfree_skb_any(skb);
+		return;
+	}
 	skb_pull(skb, offset);
 
 	if (payload_header->if_type == ESP_STA_IF || payload_header->if_type == ESP_AP_IF) {
-		priv = get_priv_from_payload_header(payload_header);
+		priv = get_priv_from_payload_header(adapter, payload_header);
 		if (!priv) {
 			dev_kfree_skb_any(skb);
 			return;
@@ -2164,11 +3356,10 @@ static void process_rx_packet(struct esp_adapter *adapter, struct sk_buff *skb)
 			return;
 		}
 		if (payload_header->packet_type != PACKET_TYPE_DATA || !len) {
-			esp_err("RCP RX invalid frame type=%u len=%u; resetting stateful session\n",
+			esp_adapter_err(adapter, "RCP RX invalid frame type=%u len=%u; resetting stateful session\n",
 				payload_header->packet_type, len);
 			dev_kfree_skb_any(skb);
-			esp_schedule_fw_reset_recovery(adapter);
-			esp_request_firmware_restart(adapter);
+			esp_restart_firmware(adapter);
 			return;
 		}
 		if (skb->len > len)
@@ -2188,10 +3379,25 @@ static void process_rx_packet(struct esp_adapter *adapter, struct sk_buff *skb)
 		u8 pkt_type;
 		u16 payload_len;
 
-		if (!hdev || test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags) ||
-		    test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags) ||
-		    !test_bit(ESP_INIT_DONE, &adapter->state_flags) ||
-		    test_bit(ESP_CLEANUP_IN_PROGRESS, &adapter->state_flags)) {
+		/* Use the same incarnation admission policy as HCI TX/open.
+		 * A forced firmware reset may be pending before teardown has
+		 * withdrawn hcidev; any late HCI event from that generation
+		 * must not be delivered into the HCI core. */
+		if (!hdev || !esp_data_session_ready(adapter)) {
+			/* Dropping HCI records under a transport-only recovery
+			 * destroys HCI event/ACL stream ordering. Never resume
+			 * that same firmware session after such a loss; upgrade
+			 * the episode to a full firmware reset instead. */
+			if (hdev &&
+			    test_bit(ESP_FW_RECOVERY_PENDING, &adapter->state_flags) &&
+			    !test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags) &&
+			    !esp_boot_reconstructing(adapter) &&
+			    !test_bit(ESP_CLEANUP_IN_PROGRESS, &adapter->state_flags) &&
+			    !test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags) &&
+			    !test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags)) {
+				esp_adapter_warn(adapter, "HCI event lost during transport-only recovery; resetting firmware session\n");
+				esp_restart_firmware(adapter);
+			}
 			dev_kfree_skb_any(skb);
 			return;
 		}
@@ -2234,71 +3440,45 @@ static void process_rx_packet(struct esp_adapter *adapter, struct sk_buff *skb)
 			dev_kfree_skb_any(skb);
 			return;
 		}
-		skb_queue_tail(&adapter->events_skb_q, skb);
-		if (adapter->events_wq)
-			queue_work(adapter->events_wq, &adapter->events_work);
-		else
+		/* Check for an event worker BEFORE linking the skb. The old
+		 * fallback freed a packet still linked into events_skb_q. */
+		if (!adapter->events_wq) {
 			dev_kfree_skb_any(skb);
+			return;
+		}
+		{
+			unsigned long flags;
+			bool overflow;
+
+			spin_lock_irqsave(&adapter->events_skb_q.lock, flags);
+			overflow = skb_queue_len(&adapter->events_skb_q) >=
+				   ESP_INTERNAL_EVENT_QUEUE_MAX;
+			if (!overflow)
+				__skb_queue_tail(&adapter->events_skb_q, skb);
+			spin_unlock_irqrestore(&adapter->events_skb_q.lock, flags);
+			if (overflow) {
+				/* Losing even one BOOT event changes firmware-session
+				 * ordering. Fail the owning adapter closed instead of
+				 * silently advancing another event as the new boot. */
+				dev_kfree_skb_any(skb);
+				esp_adapter_warn(adapter, "Internal event backlog exceeded %u; recovering this firmware session\n",
+					 ESP_INTERNAL_EVENT_QUEUE_MAX);
+				esp_schedule_fw_reset_recovery(adapter);
+				skb_queue_purge(&adapter->events_skb_q);
+				esp_request_firmware_restart(adapter);
+				return;
+			}
+		}
+		queue_work(adapter->events_wq, &adapter->events_work);
 	} else if (payload_header->if_type == ESP_TEST_IF) {
 #if TEST_RAW_TP
-		if (raw_tp_mode != 0)
-			update_test_raw_tp_rx_stats(payload_header, len);
+		if (READ_ONCE(adapter->raw_tp_mode) != 0)
+			update_test_raw_tp_rx_stats(adapter, payload_header, len);
 #endif
 		dev_kfree_skb_any(skb);
 	} else {
 		dev_kfree_skb_any(skb);
 	}
-}
-
-char *esp_get_hardware_name(int hardware_id)
-{
-	if(hardware_id == ESP_FIRMWARE_CHIP_ESP32)
-		return "ESP32";
-	else if(hardware_id == ESP_FIRMWARE_CHIP_ESP32S2)
-		return "ESP32S2";
-	else if(hardware_id == ESP_FIRMWARE_CHIP_ESP32C3)
-		return "ESP32C3";
-	else if(hardware_id == ESP_FIRMWARE_CHIP_ESP32S3)
-		return "ESP32S3";
-	else if(hardware_id == ESP_FIRMWARE_CHIP_ESP32C2)
-		return "ESP32C2";
-	else if(hardware_id == ESP_FIRMWARE_CHIP_ESP32C6)
-		return "ESP32C6";
-	else if(hardware_id == ESP_FIRMWARE_CHIP_ESP32C61)
-		return "ESP32C61";
-	else if(hardware_id == ESP_FIRMWARE_CHIP_ESP32C5)
-		return "ESP32C5";
-	else if(hardware_id == ESP_FIRMWARE_CHIP_ESP32S31)
-		return "ESP32S31";
-	else
-		return "N/A";
-}
-
-bool esp_is_valid_hardware_id(int hardware_id)
-{
-	switch(hardware_id) {
-	case ESP_FIRMWARE_CHIP_ESP32:
-	case ESP_FIRMWARE_CHIP_ESP32S2:
-	case ESP_FIRMWARE_CHIP_ESP32C3:
-	case ESP_FIRMWARE_CHIP_ESP32S3:
-	case ESP_FIRMWARE_CHIP_ESP32C2:
-	case ESP_FIRMWARE_CHIP_ESP32C6:
-	case ESP_FIRMWARE_CHIP_ESP32C61:
-	case ESP_FIRMWARE_CHIP_ESP32C5:
-	case ESP_FIRMWARE_CHIP_ESP32S31:
-		return true;
-	default:
-		return false;
-	}
-}
-
-int esp_is_tx_queue_paused(struct esp_wifi_device *priv)
-{
-	if (!priv || !priv->ndev)
-		return 0;
-	if (!netif_queue_stopped((const struct net_device *)priv->ndev))
-		return 1;
-	return 0;
 }
 
 void esp_tx_pause(struct esp_wifi_device *priv)
@@ -2323,7 +3503,8 @@ static int esp_get_packets(struct esp_adapter *adapter)
 
 	if (!adapter || !adapter->if_ops || !adapter->if_ops->read)
 		return -EINVAL;
-	while ((skb = adapter->if_ops->read(adapter)))
+	while (esp_rx_work_allowed(adapter) &&
+	       (skb = adapter->if_ops->read(adapter)))
 		process_rx_packet(adapter, skb);
 	return 0;
 }
@@ -2337,10 +3518,7 @@ int esp_send_packet(struct esp_adapter *adapter, struct sk_buff *skb)
 		dev_kfree_skb_any(skb);
 		return -EINVAL;
 	}
-	if (test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags) ||
-	    (test_bit(ESP_CLEANUP_IN_PROGRESS, &adapter->state_flags) &&
-	     !test_bit(ESP_ALLOW_DEINIT, &adapter->state_flags) &&
-	     !test_bit(ESP_ALLOW_RECONSTRUCT, &adapter->state_flags))) {
+	if (!esp_tx_session_allowed(adapter)) {
 		dev_kfree_skb_any(skb);
 		return -ESHUTDOWN;
 	}
@@ -2349,12 +3527,17 @@ int esp_send_packet(struct esp_adapter *adapter, struct sk_buff *skb)
 
 static void esp_if_rx_work(struct work_struct *work)
 {
-	esp_get_packets(&adapter);
+	struct esp_adapter *adapter = container_of(work, struct esp_adapter,
+						    if_rx_work);
+
+	esp_get_packets(adapter);
 }
 
 static void update_mac_filter(struct work_struct *work)
 {
-	struct esp_adapter *adapter = esp_get_adapter();
+	struct esp_adapter *adapter = container_of(work, struct esp_adapter,
+						    mac_filter_work);
+	struct multicast_list mcast_list = {0};
 	struct esp_wifi_device *priv;
 	struct net_device *ndev;
 	struct netdev_hw_addr *mac_addr;
@@ -2407,153 +3590,456 @@ static void update_mac_filter(struct work_struct *work)
 
 static void esp_events_work(struct work_struct *work)
 {
+	struct esp_adapter *adapter = container_of(work, struct esp_adapter,
+						    events_work);
 	struct sk_buff *skb = NULL;
 
-	while ((skb = skb_dequeue(&adapter.events_skb_q)) != NULL) {
-		if (!test_bit(ESP_DRIVER_UNLOADING, &adapter.state_flags) &&
-		    !test_bit(ESP_TRANSPORT_REMOVING, &adapter.state_flags) && skb->data)
-			process_internal_event(&adapter, skb);
+	while ((skb = skb_dequeue(&adapter->events_skb_q)) != NULL) {
+		if (!test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags) &&
+		    !test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags) && skb->data)
+			process_internal_event(adapter, skb);
 		dev_kfree_skb_any(skb);
 	}
 }
 
-static struct esp_adapter *init_adapter(void)
+/* Stop new probes and wait for admitted probes to finish or roll back. */
+void esp_stop_binding_admission(void)
 {
-	memset(&adapter, 0, sizeof(adapter));
-	INIT_WORK(&adapter.radio_service_work, esp_radio_service_work);
-	skb_queue_head_init(&adapter.events_skb_q);
-	INIT_DELAYED_WORK(&adapter.fw_recovery_work, esp_fw_recovery_work);
-	spin_lock_init(&adapter.fw_recovery_lock);
-	adapter.fw_recovery_backoff_ms = ESP_FW_RECOVERY_QUIET_MS;
-	atomic_set(&adapter.fw_boot_commit_epoch, 0);
-
-	adapter.if_rx_workqueue = alloc_workqueue("ESP_IF_RX_WORK_QUEUE", WQ_HIGHPRI, 0);
-	if (!adapter.if_rx_workqueue) {
-		deinit_adapter();
-		return NULL;
-	}
-	INIT_WORK(&adapter.if_rx_work, esp_if_rx_work);
-	adapter.events_wq = alloc_workqueue("ESP_EVENTS_WORKQUEUE", WQ_HIGHPRI, 0);
-	if (!adapter.events_wq) {
-		deinit_adapter();
-		return NULL;
-	}
-	INIT_WORK(&adapter.events_work, esp_events_work);
-	INIT_WORK(&adapter.mac_flter_work, update_mac_filter);
-	return &adapter;
+	mutex_lock(&esp_binding_lock);
+	esp_binding_shutdown = true;
+	mutex_unlock(&esp_binding_lock);
+	wait_event(esp_binding_probe_waitq,
+		   atomic_read(&esp_binding_probe_inflight) == 0);
 }
 
-static void deinit_adapter(void)
+static void esp_binding_probe_put(void)
 {
-	cancel_work_sync(&adapter.radio_service_work);
-	esp_deinit_rcp(&adapter);
-	cancel_delayed_work_sync(&adapter.fw_recovery_work);
-	if (adapter.if_context)
-		atomic_set(&adapter.state, ESP_CONTEXT_DISABLED);
-	skb_queue_purge(&adapter.events_skb_q);
-	if (adapter.events_wq) {
-		destroy_workqueue(adapter.events_wq);
-		adapter.events_wq = NULL;
+	if (atomic_dec_and_test(&esp_binding_probe_inflight))
+		wake_up_all(&esp_binding_probe_waitq);
+}
+
+void esp_binding_probe_complete(struct esp_adapter *adapter)
+{
+	bool release = false;
+
+	if (!adapter)
+		return;
+	mutex_lock(&esp_binding_lock);
+	if (adapter->binding_probe_inflight) {
+		adapter->binding_probe_inflight = false;
+		if (!esp_binding_shutdown && READ_ONCE(adapter->binding_active) &&
+		    !test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags) &&
+		    !test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags))
+			WRITE_ONCE(adapter->management_ready, true);
+		release = true;
 	}
-	if (adapter.if_rx_workqueue) {
-		destroy_workqueue(adapter.if_rx_workqueue);
-		adapter.if_rx_workqueue = NULL;
+	mutex_unlock(&esp_binding_lock);
+	if (release)
+		esp_binding_probe_put();
+}
+
+void esp_mark_all_adapters_unloading(void)
+{
+	struct esp_adapter *entry;
+	unsigned long flags;
+
+	/* Stop every logical session before backend unregister begins. Dynamic
+	 * adapters otherwise remain capable of rearming recovery while another
+	 * transport is already being removed during module exit. */
+	mutex_lock(&esp_management_lock);
+	list_for_each_entry(entry, &esp_adapter_registry, registry_node) {
+		spin_lock_irqsave(&entry->fw_recovery_lock, flags);
+		set_bit(ESP_DRIVER_UNLOADING, &entry->state_flags);
+		spin_unlock_irqrestore(&entry->fw_recovery_lock, flags);
 	}
+	mutex_unlock(&esp_management_lock);
+}
+
+static void esp_free_reprobe_entry(struct esp_reprobe_state *entry)
+{
+	if (!entry)
+		return;
+	kfree(entry->ota_path);
+	kfree(entry);
+}
+
+/* Called under esp_binding_lock and esp_management_lock. A record is consumed once by a matching
+ * slot; expired records are discarded at the next probe or release.
+ */
+static void esp_restore_reprobe_state(struct esp_adapter *adapter)
+{
+	struct esp_reprobe_state *slot = adapter->reprobe;
+	struct esp_reprobe_state *entry, *tmp;
+
+	list_for_each_entry_safe(entry, tmp, &esp_reprobe_states, node) {
+		if (time_after(jiffies, entry->expires)) {
+			list_del(&entry->node);
+			esp_free_reprobe_entry(entry);
+			continue;
+		}
+		if (!slot || slot->transport_type != entry->transport_type ||
+		    strcmp(slot->key, entry->key))
+			continue;
+		adapter->fw_boot_deadline = entry->deadline;
+		adapter->fw_boot_reset_attempts = entry->attempts;
+		adapter->fw_boot_attempt_id = entry->attempt_id;
+		adapter->fw_recovery_backoff_ms = entry->backoff_ms;
+		adapter->state_flags |= entry->flags;
+		if (slot->identity_known && entry->identity_known) {
+			adapter->radio_service_desired = entry->radio_service_desired;
+			adapter->radio_service_request_generation = entry->radio_service_request_generation;
+			kfree(xchg(&adapter->ota_path, entry->ota_path));
+			entry->ota_path = NULL;
+		}
+		list_del(&entry->node);
+		esp_free_reprobe_entry(entry);
+	}
+}
+
+/* Called after transport and adapter work have drained and registry removal
+ * has fenced policy writes. Carry reset accounting and, only for an identified
+ * device, the requested radio policy. Never carry applied state or endpoints.
+ */
+static void esp_save_reprobe_state(struct esp_adapter *adapter)
+{
+	struct esp_reprobe_state *slot = adapter->reprobe;
+	struct esp_reprobe_state *entry, *tmp;
+	unsigned long flags;
+
+	if (!slot || esp_binding_shutdown)
+		return;
+
+	spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
+	/* WLAN publication clears RESET_EXPECTED before radio publication
+	 * settles the attempt. Preserve the counted budget until that commit.
+	 */
+	if (!adapter->fw_boot_reset_attempts ||
+	    test_bit(ESP_FW_RECOVERY_EXHAUSTED, &adapter->state_flags) ||
+	    (!adapter->fw_boot_deadline &&
+	     !esp_restart_pending_locked(adapter))) {
+		spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
+		return;
+	}
+	slot->deadline = adapter->fw_boot_deadline;
+	/* A watchdog may have expired the old deadline just before removal,
+	 * while the next counted restart is pending. Keep that retry intent.
+	 */
+	slot->expires = (slot->deadline ?: jiffies) +
+		msecs_to_jiffies(ESP_REPROBE_GRACE_MS);
+	slot->attempts = adapter->fw_boot_reset_attempts;
+	slot->attempt_id = adapter->fw_boot_attempt_id;
+	slot->backoff_ms = adapter->fw_recovery_backoff_ms;
+	if (slot->identity_known) {
+		slot->radio_service_desired = adapter->radio_service_desired;
+		slot->radio_service_request_generation = adapter->radio_service_request_generation;
+		/* An image queued for this reset belongs to the same chip. */
+		slot->ota_path = xchg(&adapter->ota_path, NULL);
+	}
+	/* A new physical context has no recoverable live session. */
+	slot->flags = (adapter->state_flags & ESP_REPROBE_FLAGS) |
+		BIT(ESP_FW_RECOVERY_PENDING) | BIT(ESP_FW_RESET_EXPECTED);
+	spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
+	list_for_each_entry_safe(entry, tmp, &esp_reprobe_states, node) {
+		if (time_after(jiffies, entry->expires) ||
+		    (slot->transport_type == entry->transport_type &&
+		     !strcmp(slot->key, entry->key))) {
+			list_del(&entry->node);
+			esp_free_reprobe_entry(entry);
+		}
+	}
+	adapter->reprobe = NULL;
+	list_add_tail(&slot->node, &esp_reprobe_states);
+}
+
+static void esp_free_reprobe_states(void)
+{
+	struct esp_reprobe_state *entry, *tmp;
+
+	list_for_each_entry_safe(entry, tmp, &esp_reprobe_states, node) {
+		list_del(&entry->node);
+		esp_free_reprobe_entry(entry);
+	}
+}
+
+struct esp_adapter *esp_alloc_binding_adapter(u8 transport_type, const char *reprobe_key,
+					      const char *identity)
+{
+	struct esp_adapter *adapter;
+
+	if (transport_type != ESP_IF_TYPE_SPI &&
+	    transport_type != ESP_IF_TYPE_SDIO &&
+	    transport_type != ESP_IF_TYPE_USB)
+		return NULL;
+	mutex_lock(&esp_binding_lock);
+	if (esp_binding_shutdown) {
+		mutex_unlock(&esp_binding_lock);
+		return NULL;
+	}
+	atomic_inc(&esp_binding_probe_inflight);
+	mutex_unlock(&esp_binding_lock);
+
+	adapter = esp_alloc_adapter();
+	if (!adapter)
+		goto fail_probe;
+	if (reprobe_key) {
+		bool identified = identity && *identity;
+		size_t len = strlen(reprobe_key) + 1;
+
+		if (identified)
+			len += strlen(identity) + 1;
+		adapter->reprobe = kzalloc(sizeof(*adapter->reprobe) + len, GFP_KERNEL);
+		if (!adapter->reprobe)
+			goto fail_adapter;
+		adapter->reprobe->transport_type = transport_type;
+		adapter->reprobe->identity_known = identified;
+		if (identified)
+			snprintf(adapter->reprobe->key, len, "%s/%s", reprobe_key, identity);
+		else
+			memcpy(adapter->reprobe->key, reprobe_key, len);
+	}
+
+	mutex_lock(&esp_binding_lock);
+	if (esp_binding_shutdown) {
+		mutex_unlock(&esp_binding_lock);
+		goto fail_adapter;
+	}
+	/* The new object has no published context or outstanding callbacks. */
+	mutex_lock(&esp_management_lock);
+	adapter->radio_service_desired = radio_service_desired;
+	adapter->radio_service_request_generation = radio_service_policy_generation;
+	esp_restore_reprobe_state(adapter);
+	adapter->binding_probe_inflight = true;
+	adapter->binding_active = true;
+	esp_bound_count++;
+	WRITE_ONCE(adapter->raw_tp_mode, raw_tp_mode);
+	mutex_unlock(&esp_management_lock);
+	mutex_unlock(&esp_binding_lock);
+	return adapter;
+
+fail_adapter:
+	esp_registry_remove(adapter);
+	esp_free_adapter(adapter);
+fail_probe:
+	esp_binding_probe_put();
+	return NULL;
+}
+
+void esp_free_binding_adapter(struct esp_adapter *adapter)
+{
+	bool probe_inflight;
+
+	if (!adapter)
+		return;
+	esp_unregister_device_identity(adapter);
+	mutex_lock(&esp_binding_lock);
+	probe_inflight = adapter->binding_probe_inflight;
+	adapter->binding_probe_inflight = false;
+	WRITE_ONCE(adapter->management_ready, false);
+	down_write(&adapter->binding_sem);
+	esp_registry_remove(adapter);
+	esp_save_reprobe_state(adapter);
+	WRITE_ONCE(adapter->if_context, NULL);
+	WRITE_ONCE(adapter->if_ops, NULL);
+	WRITE_ONCE(adapter->dev, NULL);
+	up_write(&adapter->binding_sem);
+	mutex_unlock(&esp_binding_lock);
+	esp_free_adapter(adapter);
+	if (probe_inflight)
+		esp_binding_probe_put();
+}
+
+/* All callers must retire registry membership and any published transport
+ * before releasing the adapter's private resources. */
+static void esp_free_adapter(struct esp_adapter *adapter)
+{
+	esp_cancel_endpoint_control_work(adapter);
+	cancel_delayed_work_sync(&adapter->fw_recovery_work);
+	/* RX/event callbacks must drain before the raw stats object is freed. */
+	if (adapter->if_rx_workqueue)
+		cancel_work_sync(&adapter->if_rx_work);
+	if (adapter->events_wq)
+		cancel_work_sync(&adapter->events_work);
+	esp_raw_tp_state_destroy(adapter);
+	esp_rcp_ref_destroy(adapter);
+	skb_queue_purge(&adapter->events_skb_q);
+	skb_queue_purge(&adapter->rcp_boot.early_q);
+	if (adapter->events_wq)
+		destroy_workqueue(adapter->events_wq);
+	if (adapter->if_rx_workqueue)
+		destroy_workqueue(adapter->if_rx_workqueue);
+	kfree(xchg(&adapter->ota_path, NULL));
+	esp_free_reprobe_entry(adapter->reprobe);
+	adapter->reprobe = NULL;
+	/* A command node orphaned by a bounded teardown may still pin it. */
+	esp_adapter_put(adapter);
+}
+
+static void esp_adapter_release(struct kref *ref)
+{
+	kfree(container_of(ref, struct esp_adapter, refs));
+}
+
+void esp_adapter_get(struct esp_adapter *adapter)
+{
+	kref_get(&adapter->refs);
+}
+
+void esp_adapter_put(struct esp_adapter *adapter)
+{
+	kref_put(&adapter->refs, esp_adapter_release);
+}
+
+static struct esp_adapter *esp_alloc_adapter(void)
+{
+	struct esp_adapter *adapter;
+
+	adapter = kzalloc(sizeof(*adapter), GFP_KERNEL);
+	if (!adapter)
+		return NULL;
+
+	kref_init(&adapter->refs);
+	init_rwsem(&adapter->binding_sem);
+	init_waitqueue_head(&adapter->wait_for_cmd_resp);
+	spin_lock_init(&adapter->cmd_lock);
+	spin_lock_init(&adapter->cmd_pending_queue_lock);
+	spin_lock_init(&adapter->cmd_free_queue_lock);
+	INIT_LIST_HEAD(&adapter->cmd_pending_queue);
+	INIT_LIST_HEAD(&adapter->cmd_free_queue);
+	esp_regulatory_init(adapter);
+	INIT_WORK(&adapter->radio_service_work, esp_radio_service_work);
+	skb_queue_head_init(&adapter->events_skb_q);
+	skb_queue_head_init(&adapter->rcp_boot.early_q);
+	INIT_DELAYED_WORK(&adapter->fw_recovery_work, esp_fw_recovery_work);
+	spin_lock_init(&adapter->fw_recovery_lock);
+	spin_lock_init(&adapter->identity_lock);
+	spin_lock_init(&adapter->firmware_version_lock);
+	WRITE_ONCE(adapter->log_level_override, -1);
+	adapter->fw_recovery_backoff_ms = ESP_FW_RECOVERY_QUIET_MS;
+	INIT_WORK(&adapter->if_rx_work, esp_if_rx_work);
+	INIT_WORK(&adapter->events_work, esp_events_work);
+	INIT_WORK(&adapter->mac_filter_work, update_mac_filter);
+
+	adapter->if_rx_workqueue =
+		alloc_workqueue("ESP_IF_RX_WORK_QUEUE", WQ_HIGHPRI, 0);
+	if (!adapter->if_rx_workqueue)
+		goto fail;
+
+	adapter->events_wq =
+		alloc_workqueue("ESP_EVENTS_WORKQUEUE", WQ_HIGHPRI, 0);
+	if (!adapter->events_wq)
+		goto fail;
+
+	if (esp_raw_tp_state_init(adapter))
+		goto fail;
+
+	/* Registry admission is last, after all observable works exist. */
+	if (esp_registry_add(adapter))
+		goto fail;
+	if (esp_rcp_ref_init(adapter))
+		goto fail;
+	return adapter;
+
+fail:
+	esp_registry_remove(adapter);
+	esp_free_adapter(adapter);
+	return NULL;
 }
 
 static int __init esp_init(void)
 {
-	int ret = 0;
-	struct esp_adapter *adapter = NULL;
+	int ret;
 
-	adapter = init_adapter();
-	if (!adapter)
-		return -EFAULT;
-
-	ret = esp_init_interface_layer(adapter, clockspeed);
-	if (ret != 0) {
-		deinit_adapter();
-		return ret;
-	}
-
+	WRITE_ONCE(esp_module_started, true);
 	if (debugfs_init())
 		esp_warn("debugfs unavailable\n");
-	return 0;
+
+	ret = esp_init_interface_layer(clockspeed);
+	if (ret) {
+		esp_stop_binding_admission();
+		debugfs_exit();
+		esp_free_reprobe_states();
+		ida_destroy(&esp_adapter_ids);
+	}
+	return ret;
+}
+
+void esp_prepare_adapter_for_remove(struct esp_adapter *adapter)
+{
+	uint8_t iface_idx;
+	struct esp_wifi_device *priv;
+	bool can_deinit_fw;
+
+	if (!adapter || !READ_ONCE(adapter->binding_active) ||
+	    !test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags) ||
+	    test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags))
+		return;
+
+	/* Called by the physical bus remove owner before draining its datapath.
+	 * A concurrent disconnect cannot tear down this binding a second time.
+	 * UNLOADING is already visible; join any admitted physical controls
+	 * before using the bus for the final firmware deinit.
+	 */
+	esp_cmd_abort_waiters(adapter);
+	down_write(&adapter->binding_sem);
+	up_write(&adapter->binding_sem);
+	esp_stop_adapter_control_work(adapter);
+	skb_queue_purge(&adapter->events_skb_q);
+	test_raw_tp_cleanup(adapter);
+
+	can_deinit_fw = test_bit(ESP_INIT_DONE, &adapter->state_flags) &&
+		READ_ONCE(adapter->fw_publication) == ESP_BOOT_IDLE &&
+		!READ_ONCE(adapter->fw_boot_deadline) &&
+		atomic_read(&adapter->state) >= ESP_CONTEXT_READY &&
+		!test_bit(ESP_FW_RECOVERY_PENDING, &adapter->state_flags) &&
+		!test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags) &&
+		!test_bit(ESP_OTA_IN_PROGRESS, &adapter->state_flags);
+
+	if (can_deinit_fw)
+		set_bit(ESP_ALLOW_DEINIT, &adapter->state_flags);
+
+	for (iface_idx = 0; iface_idx < ESP_MAX_INTERFACE; iface_idx++) {
+		priv = adapter->priv[iface_idx];
+		if (!priv || !test_bit(ESP_INTERFACE_INITIALIZED, &priv->priv_flags))
+			continue;
+		if (can_deinit_fw && cmd_deinit_interface(priv))
+			esp_adapter_warn(adapter,
+				"Failed to deinit interface %u on ESP side\n", iface_idx);
+		clear_bit(ESP_INTERFACE_INITIALIZED, &priv->priv_flags);
+	}
+	if (can_deinit_fw && READ_ONCE(adapter->if_context)) {
+		int ret = esp_transport_shutdown(adapter);
+
+		if (ret && ret != -EOPNOTSUPP)
+			esp_adapter_warn(adapter, "Transport close failed: %d\n", ret);
+	}
+
+	clear_bit(ESP_ALLOW_DEINIT, &adapter->state_flags);
+	set_bit(ESP_SKIP_FW_DEINIT, &adapter->state_flags);
+	set_bit(ESP_CLEANUP_IN_PROGRESS, &adapter->state_flags);
+	clear_bit(ESP_DRIVER_ACTIVE, &adapter->state_flags);
 }
 
 static void __exit esp_exit(void)
 {
-	uint8_t iface_idx = 0;
-	struct esp_wifi_device *priv;
-	bool can_deinit_fw;
+	/* Prevent hotplug callbacks on any still-registered backend from
+	 * claiming a new adapter while the unified-driver unwind is in flight. */
+	esp_stop_binding_admission();
+	/* Fence all live sessions before unregistering any transport. */
+	esp_mark_all_adapters_unloading();
 
-	set_bit(ESP_DRIVER_UNLOADING, &adapter.state_flags);
-	cancel_delayed_work_sync(&adapter.fw_recovery_work);
-	if (adapter.events_wq)
-		cancel_work_sync(&adapter.events_work);
-	skb_queue_purge(&adapter.events_skb_q);
-	cancel_work_sync(&adapter.mac_flter_work);
-	cancel_work_sync(&adapter.radio_service_work);
-
-	can_deinit_fw = test_bit(ESP_INIT_DONE, &adapter.state_flags) &&
-		atomic_read(&adapter.state) >= ESP_CONTEXT_RX_READY &&
-		!test_bit(ESP_FW_RESET_EXPECTED, &adapter.state_flags) &&
-		!test_bit(ESP_OTA_IN_PROGRESS, &adapter.state_flags);
-
-	if (can_deinit_fw)
-		set_bit(ESP_ALLOW_DEINIT, &adapter.state_flags);
-
-	if (can_deinit_fw) {
-		for (iface_idx = 0; iface_idx < ESP_MAX_INTERFACE; iface_idx++) {
-			priv = adapter.priv[iface_idx];
-			if (!priv || !test_bit(ESP_INTERFACE_INITIALIZED, &priv->priv_flags))
-				continue;
-			if (cmd_deinit_interface(priv))
-				esp_err("Failed to deinit interface %u on ESP side\n", iface_idx);
-			clear_bit(ESP_INTERFACE_INITIALIZED, &priv->priv_flags);
-		}
-		if (adapter.if_context)
-			generate_slave_intr(adapter.if_context, BIT(ESP_CLOSE_DATA_PATH));
-	} else {
-		for (iface_idx = 0; iface_idx < ESP_MAX_INTERFACE; iface_idx++) {
-			priv = adapter.priv[iface_idx];
-			if (priv)
-				clear_bit(ESP_INTERFACE_INITIALIZED, &priv->priv_flags);
-		}
-	}
-
-	clear_bit(ESP_ALLOW_DEINIT, &adapter.state_flags);
-	set_bit(ESP_SKIP_FW_DEINIT, &adapter.state_flags);
-	set_bit(ESP_CLEANUP_IN_PROGRESS, &adapter.state_flags);
-	set_bit(ESP_TRANSPORT_REMOVING, &adapter.state_flags);
-	clear_bit(ESP_INIT_DONE, &adapter.state_flags);
-	atomic_set(&adapter.state, ESP_CONTEXT_DISABLED);
-
-	if (adapter.events_wq)
-		cancel_work_sync(&adapter.events_work);
-	skb_queue_purge(&adapter.events_skb_q);
-#if TEST_RAW_TP
-	if (raw_tp_mode != 0)
-		test_raw_tp_cleanup();
-#endif
-	clear_bit(ESP_DRIVER_ACTIVE, &adapter.state_flags);
-	for (iface_idx = 0; iface_idx < ESP_MAX_INTERFACE; iface_idx++) {
-		priv = adapter.priv[iface_idx];
-		if (priv)
-			esp_mlme_cancel(priv);
-	}
-
+	/* Each bus unregister drains its own serialized remove callbacks. */
 	esp_deinit_interface_layer();
-	deinit_adapter();
-
 	debugfs_exit();
+	/* All probes and bus removals have drained. */
+	esp_free_reprobe_states();
+	ida_destroy(&esp_adapter_ids);
 }
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Amey Inamdar <amey.inamdar@espressif.com>");
 MODULE_AUTHOR("Mangesh Malusare <mangesh.malusare@espressif.com>");
 MODULE_AUTHOR("Yogesh Mantri <yogesh.mantri@espressif.com>");
 MODULE_AUTHOR("Kapil Gupta <kapil.gupta@espressif.com>");
-MODULE_DESCRIPTION("Wifi driver for ESP-Hosted solution");
+MODULE_DESCRIPTION("ESP-Hosted Linux connectivity driver");
 MODULE_VERSION(RELEASE_VERSION);
 module_init(esp_init);
 module_exit(esp_exit);

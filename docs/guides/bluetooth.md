@@ -20,7 +20,7 @@ echo bt | sudo tee /sys/module/esp32_usb/parameters/radio_service
 cat /sys/module/esp32_usb/parameters/radio_service_active
 ```
 
-Use the module for the selected transport: `esp32_sdio`, `esp32_spi`, `esp32_spi_hd` or `esp32_usb`. Once firmware confirms the service, the driver registers an HCI controller with the Linux Bluetooth stack.
+Use the module for the selected transport: `esp32_sdio`, `esp32_spi`, `esp32_spi_hd` or `esp32_usb`. Once firmware confirms the service, the driver registers an HCI controller with the Linux Bluetooth stack. With multiple adapters, use the intended binding's `esp_hosted_radio_service` and `esp_hosted_radio_service_active` files rather than the global runtime parameter; see [Multi-adapter operation](multi-adapter.md).
 
 ESP32 and ESP32-S31 provide BR/EDR + BLE dual-mode HCI. The other Bluetooth-capable targets in the supported-hardware table provide BLE HCI.
 

@@ -14,6 +14,8 @@
 #include <linux/fs.h>
 #include <linux/timer.h>
 #include <linux/mutex.h>
+#include <linux/idr.h>
+#include <linux/debugfs.h>
 
 /*
  * adapter.h is shared with ESP firmware, so on-wire fields use portable
@@ -182,32 +184,6 @@ static inline void *skb_put_zero(struct sk_buff *skb,
 }
 #endif
 
-/* esp_kernel_read() is currently used only by the OTA transaction. A local
- * read error after START has succeeded is still an ownership failure: the
- * firmware may hold a begun/partially-written OTA handle and there is no abort
- * command in the established ABI. Force a fresh firmware incarnation before
- * esp_start_ota() clears ESP_OTA_IN_PROGRESS. */
-struct esp_adapter *esp_get_adapter(void);
-void esp_schedule_fw_reset_recovery(struct esp_adapter *adapter);
-void esp_request_firmware_restart(struct esp_adapter *adapter);
-
-static inline void esp_ota_host_read_failed(ssize_t nread)
-{
-	struct esp_adapter *adapter;
-
-	if (nread >= 0)
-		return;
-	adapter = esp_get_adapter();
-	if (!adapter || !test_bit(ESP_OTA_IN_PROGRESS, &adapter->state_flags) ||
-	    test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags) ||
-	    test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags))
-		return;
-	if (!test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags)) {
-		esp_schedule_fw_reset_recovery(adapter);
-		esp_request_firmware_restart(adapter);
-	}
-}
-
 /* kernel_read() argument order changed in 4.14: offset moved last and became in/out. */
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 14, 0)
 static inline ssize_t esp_kernel_read(struct file *file, void *buf,
@@ -218,7 +194,6 @@ static inline ssize_t esp_kernel_read(struct file *file, void *buf,
 	nread = kernel_read(file, *pos, buf, count);
 	if (nread > 0)
 		*pos += nread;
-	esp_ota_host_read_failed(nread);
 	return nread;
 }
 #else
@@ -227,10 +202,28 @@ static inline ssize_t esp_kernel_read(struct file *file, void *buf,
 {
 	ssize_t nread = kernel_read(file, buf, count, pos);
 
-	esp_ota_host_read_failed(nread);
 	return nread;
 }
 #endif
+
+/* Linux 4.19 replaced the legacy ida_simple_* API with ida_alloc()/ida_free(). */
+static inline int esp_ida_alloc(struct ida *ida, gfp_t gfp)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0)
+	return ida_alloc(ida, gfp);
+#else
+	return ida_simple_get(ida, 0, 0, gfp);
+#endif
+}
+
+static inline void esp_ida_free(struct ida *ida, unsigned int id)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0)
+	ida_free(ida, id);
+#else
+	ida_simple_remove(ida, id);
+#endif
+}
 
 /*
  * timer_setup() replaced setup_timer() in 4.15. Some 4.9/4.14 LTS kernels

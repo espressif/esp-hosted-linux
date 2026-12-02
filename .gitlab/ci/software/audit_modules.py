@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Audit all four *built* ESP-Hosted modules; never count source-only checks as ABI PASS."""
+"""Audit all built ESP-Hosted module variants; never count source-only checks as ABI PASS."""
 import argparse
 import hashlib
 import json
@@ -9,7 +9,7 @@ import subprocess
 import sys
 import xml.etree.ElementTree as ET
 
-TRANSPORTS = ("sdio", "spi", "usb", "spi_hd")
+TRANSPORTS = ("sdio", "spi", "usb", "spi_hd", "hosted")
 MACHINES = {
     "x86": ("Advanced Micro Devices X86-64", "Intel 80386"),
     "arm": ("ARM",),
@@ -29,7 +29,8 @@ def command(argv):
 
 def audit_one(folder, transport, version, arch):
     errors = []
-    module = folder / transport / f"esp32_{transport}.ko"
+    module_name = "esp_hosted.ko" if transport == "hosted" else f"esp32_{transport}.ko"
+    module = folder / transport / module_name
     modinfo = folder / transport / "modinfo.txt"
     check = folder / transport / "sha256.txt"
     if not module.is_file() or module.stat().st_size == 0:

@@ -11,6 +11,8 @@
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 #include <linux/spinlock.h>
+#include <linux/mutex.h>
+#include <linux/list.h>
 #include "esp.h"
 
 /* Interrupt Status */
@@ -82,8 +84,46 @@
 #define ESP_DEVICE_ID_C5_C6_C61_1   0x6666
 #define ESP_DEVICE_ID_C5_C6_C61_2   0x7777
 
+struct mmc_card;
+
 struct esp_sdio_context {
+	struct list_head       binding_node;
+	struct mmc_card        *binding_card;
+	bool                   binding_claimed;
 	struct esp_adapter     *adapter;
+#ifdef ESP_DEBUG_STATS
+	/* Per-device diagnostic accounting (not shared with another SDIO slave). */
+	atomic_t              h2e_host_tx_queued;
+	atomic_t              h2e_host_tx_sent;
+	atomic_t              h2e_host_drop_queue_full;
+	atomic_t              h2e_host_drop_invalid;
+	atomic_t              h2e_host_drop_truncated;
+	atomic_t              h2e_host_no_credit_waits;
+	atomic_t              h2e_host_write_fail;
+	unsigned long         h2e_host_stats_jiffies;
+	int                   h2e_host_last_sent;
+	u64                   h2e_host_time_write_us;
+	u64                   h2e_host_time_credit_us;
+	u64                   h2e_host_time_aggr_us;
+#endif
+	/* The sole bound function owns its TX queues, credits and worker. */
+	atomic_t               tx_pending;
+	atomic_t               queue_items[MAX_PRIORITY_QUEUES];
+	u32                    buf_available;
+	struct task_struct     *tx_thread;
+	atomic_t               tx_in_flight;
+	/* Firmware incarnation and reset-request accounting. */
+	atomic_t               need_counter_rebase;
+	atomic_t               need_slave_reset;
+	/* Reset intent and execution tokens protected by fw_recovery_lock. */
+	u8                     reset_request;
+	u32                    reset_request_attempt;
+	u32                    soft_reset_attempt_id;
+	u32                    hard_reset_attempt_id;
+	atomic_t               hard_reset_unavailable;
+	u8                     reset_gen;
+	struct mutex           handshake_mutex;
+	atomic_t               stateful_write_ambiguous;
 	struct sdio_func       *func;
 	struct sk_buff_head    tx_q[MAX_PRIORITY_QUEUES];
 	struct sk_buff_head    rx_q;
@@ -95,6 +135,10 @@ struct esp_sdio_context {
 	atomic_t               tx_epoch;
 	bool                   irq_claimed;
 	u32			sdio_clk_mhz;
+	/* MMC host clock is shared controller state, not card-local. */
+	u32                    original_host_clock_hz;
+	u32                    applied_host_clock_hz;
+	bool                   host_clock_overridden;
 	/* TX kthread wakeup: enqueuing a skb wakes tx_process instead of
 	 * relying on its 10-20ms usleep poll. Driven by wake_up()/wait_event. */
 	wait_queue_head_t      tx_waitq;

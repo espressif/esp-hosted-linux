@@ -27,7 +27,9 @@
 #define SPIHD_CAP_TX_LEN_MIRROR          (1U << 8)
 #define SPIHD_CAP_DMA_APPEND             (1U << 9)
 #define SPIHD_CAP_PROTOCOL_V3            (1U << 12)
+#define SPIHD_CAP_PEER_RESTART           (1U << 13)
 #define SPIHD_CTRL_DATAPATH_ON          (1U << 0)
+#define SPIHD_CTRL_RESTART              (1U << 1)
 
 #define SPIHD_TX_BUF_LEN_MASK           0x00FFFFFFU
 #define SPIHD_INT_MASK                  (3U << 24)

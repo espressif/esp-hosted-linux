@@ -10,35 +10,89 @@
 
 #include "esp.h"
 
-extern volatile u8 host_sleep;
-
 struct esp_if_ops {
-	int (*init)(struct esp_adapter *adapter);
-	struct sk_buff* (*read)(struct esp_adapter *adapter);
+	const char *name; /* physical backend name, not the wire transport ID */
+	/* Immutable BOOT admission policy; the common core enforces it. */
+	u64 chipset_mask;
+	u32 wlan_cap;
+	u32 tx_aggregate_max;
+	u32 tx_aggregate_align;
+	/* Optional physical clock negotiation. */
+	int (*adjust_clock)(struct esp_adapter *adapter, u8 mhz);
+	/* Optional graceful close; physical remove must still be host-safe. */
+	int (*shutdown)(void *context);
+	/* read() transfers one skb to the common RX path; NULL means no packet.
+	 * write() consumes skb ownership on every return path, including errors. */
+	struct sk_buff *(*read)(struct esp_adapter *adapter);
 	int (*write)(struct esp_adapter *adapter, struct sk_buff *skb);
-	struct sk_buff* (*alloc_skb)(u32 len);
+	struct sk_buff *(*alloc_skb)(u32 len);
 	int (*quiesce_for_fw_reset)(struct esp_adapter *adapter);
 	int (*reinit_after_fw_reset)(struct esp_adapter *adapter);
-	/* Called only after Wi-Fi and secondary-radio publication succeeded. */
-	void (*commit_fw_recovery)(struct esp_adapter *adapter);
 	/*
-	 * Request the transport-owned hardware reset, when available.
+	 * Request the transport-owned hardware or acknowledged firmware reset.
 	 * Return 0 once the request is accepted; completion is asynchronous and
 	 * is observed through the normal firmware boot/recovery path.
 	 */
-	int (*reset_target)(struct esp_adapter *adapter);
+	int (*reset_target)(struct esp_adapter *adapter, u32 attempt_id);
 	/* <0 error; 0 waiting for a new boot TLV; >0 existing session restored. */
 	int (*recover_transport)(struct esp_adapter *adapter);
 	/* Host caused or observed a firmware reincarnation: rebase then OPEN. */
 	void (*note_fw_reset)(struct esp_adapter *adapter);
-	void (*flush_bt_traffic)(struct esp_adapter *adapter);
-	void (*flush_rcp_traffic)(struct esp_adapter *adapter);
-	int (*deinit)(struct esp_adapter *adapter);
+	/* Endpoint teardown owns binding lifetime; valid during removal. */
+	void (*flush_if_traffic)(struct esp_adapter *adapter, u8 if_type);
 	/* Keep validated RX queued during a live transport resync. */
 	bool rx_during_live_recovery;
 	/* Called only after generic recovery clears PENDING, to rearm missed work. */
 	void (*resume_after_live_recovery)(struct esp_adapter *adapter);
 };
+
+/* Publish immutable bus metadata before the context can be acquired. */
+static inline void esp_publish_transport(struct esp_adapter *adapter, u8 type,
+					 const struct esp_if_ops *ops, void *context)
+{
+	WRITE_ONCE(adapter->if_type, type);
+	WRITE_ONCE(adapter->if_ops, ops);
+	smp_store_release(&adapter->if_context, context);
+}
+
+/* The caller must already own the binding lifetime (worker, endpoint or
+ * binding_sem). This helper validates identity; it does not pin memory.
+ */
+static inline void *esp_transport_context(struct esp_adapter *adapter, u8 type,
+					  const struct esp_if_ops *ops)
+{
+	void *context;
+
+	if (!adapter)
+		return NULL;
+	context = smp_load_acquire(&adapter->if_context);
+	if (!context || READ_ONCE(adapter->if_type) != type ||
+	    READ_ONCE(adapter->if_ops) != ops)
+		return NULL;
+	return context;
+}
+
+/* A recovery callback already owns its context. Reject a retired binding,
+ * including SPI and SPI-HD contexts sharing the same wire transport ID.
+ * Backends retain their own cleanup and datapath admission rules.
+ */
+static inline bool esp_transport_recovery_bound(struct esp_adapter *adapter,
+						 void *context, u8 type,
+						 const struct esp_if_ops *ops)
+{
+	return context && esp_transport_context(adapter, type, ops) == context &&
+		!test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags) &&
+		!test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags);
+}
+
+static inline u8 esp_tx_priority(u8 if_type)
+{
+	if (if_type == ESP_INTERNAL_IF)
+		return PRIO_Q_HIGH;
+	if (if_type == ESP_HCI_IF || if_type == ESP_RCP_IF)
+		return PRIO_Q_MID;
+	return PRIO_Q_LOW;
+}
 
 static inline struct sk_buff *esp_if_alloc_skb(struct esp_adapter *adapter, u32 len)
 {
@@ -48,7 +102,13 @@ static inline struct sk_buff *esp_if_alloc_skb(struct esp_adapter *adapter, u32 
 	return adapter->if_ops->alloc_skb(len);
 }
 
-int esp_init_interface_layer(struct esp_adapter *adapter, u32 speed);
+static inline void esp_if_flush_traffic(struct esp_adapter *adapter, u8 if_type)
+{
+	if (adapter && adapter->if_ops && adapter->if_ops->flush_if_traffic)
+		adapter->if_ops->flush_if_traffic(adapter, if_type);
+}
+
+int esp_init_interface_layer(u32 speed);
 void esp_deinit_interface_layer(void);
 
 #endif

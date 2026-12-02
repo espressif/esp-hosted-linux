@@ -287,16 +287,44 @@ static void spi_hd_write_reg32(uint32_t addr, uint32_t value)
  * invalidate the advertised incarnation and restart. The host will
  * reconstruct only after receiving a new boot event with reset counters.
  */
-static void spi_hd_transport_fatal(const char *reason, esp_err_t err)
+static void spi_hd_restart_peer(void)
 {
-    ESP_LOGE(TAG, "SPI-HD transport fatal: %s (%s); restarting firmware",
-             reason, esp_err_to_name(err));
-    spi_hd_set_running(false);
+    bool restart;
+
+    /* Fatal RX/TX errors and a host request may arrive together. Elect
+     * one task to invalidate the session and restart the firmware. */
+    portENTER_CRITICAL(&s_lifecycle_lock);
+    restart = s_running;
+    s_running = false;
+    portEXIT_CRITICAL(&s_lifecycle_lock);
+    if (!restart)
+        return;
     spi_hd_set_data_ready(false);
     if (s_driver_initialized)
         spi_hd_write_reg32(SPIHD_REG_SLAVE_READY, 0);
     vTaskDelay(pdMS_TO_TICKS(20));
     esp_restart();
+}
+
+static void spi_hd_transport_fatal(const char *reason, esp_err_t err)
+{
+    ESP_LOGE(TAG, "SPI-HD transport fatal: %s (%s); restarting firmware",
+             reason, esp_err_to_name(err));
+    spi_hd_restart_peer();
+}
+
+/* The TX completion task checks this even when RX is blocked on a full
+ * Hosted queue. No new task or DMA allocation is required. */
+static void spi_hd_check_restart(void)
+{
+    uint32_t ctrl = 0;
+
+    spi_slave_hd_read_buffer(SPI_HD_HOST, SPIHD_REG_SLAVE_CTRL,
+                             (uint8_t *)&ctrl, sizeof(ctrl));
+    if (ctrl & SPIHD_CTRL_RESTART) {
+        ESP_LOGI(TAG, "SPI-HD host requested a fresh firmware session");
+        spi_hd_restart_peer();
+    }
 }
 
 static bool spi_hd_cb_tx_ready(void *arg, spi_slave_hd_event_t *event,
@@ -716,10 +744,16 @@ static void spi_hd_tx_done_task(void *arg)
     spi_slave_hd_data_t *ret_trans = NULL;
     spi_hd_tx_desc_t *desc;
     esp_err_t ret;
+    TickType_t last_control_check = xTaskGetTickCount();
 
     (void)arg;
 
     while (spi_hd_is_running()) {
+        if ((TickType_t)(xTaskGetTickCount() - last_control_check) >=
+            pdMS_TO_TICKS(100)) {
+            last_control_check = xTaskGetTickCount();
+            spi_hd_check_restart();
+        }
         ret_trans = NULL;
         ret = spi_hd_get_dma_result(SPI_SLAVE_CHAN_TX,
                                     &ret_trans, pdMS_TO_TICKS(100));
@@ -1287,7 +1321,7 @@ static interface_handle_t *esp_spi_hd_init(void)
                         CONFIG_ESP_SPI_HD_CONTROL_MAX_CLK_MHZ : CONFIG_ESP_SPI_HD_MAX_CLK_MHZ) * 1000000U);
     spi_hd_write_reg32(SPIHD_REG_PAYLOAD_MAX_HZ,
                        CONFIG_ESP_SPI_HD_MAX_CLK_MHZ * 1000000U);
-    value = SPIHD_STATE_SLAVE_READY | SPIHD_CAP_PROTOCOL_V3;
+    value = SPIHD_STATE_SLAVE_READY | SPIHD_CAP_PROTOCOL_V3 | SPIHD_CAP_PEER_RESTART;
 #ifdef CONFIG_ESP_SPI_HD_DMA_APPEND
     value |= SPIHD_CAP_DMA_APPEND;
 #endif

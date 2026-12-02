@@ -26,8 +26,8 @@ typedef uint32_t u32;
 #define SPIHD_SIO_HDR_MAX 3U
 #define SPIHD_BULK_MIN_BYTES 256U
 #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
-static struct { bool append_dma; void *spi; } spi_hd;
-static u32 spihd_rx_limit = 1600;
+struct esp_spi_hd_context { bool append_dma; void *spi; u32 rx_limit; };
+static struct esp_spi_hd_context spi_hd;
 static size_t transfer_limit = 3200, message_limit = 3209;
 static size_t spi_max_transfer_size(void *unused) { (void)unused; return transfer_limit; }
 static size_t spi_max_message_size(void *unused) { (void)unused; return message_limit; }
@@ -37,7 +37,7 @@ static size_t spi_max_message_size(void *unused) { (void)unused; return message_
 static void reset_config(void)
 {
     spi_hd.append_dma = false;
-    spihd_rx_limit = 1600;
+    spi_hd.rx_limit = 1600;
     transfer_limit = 3200;
     message_limit = 3209;
 }
@@ -45,16 +45,16 @@ static void reset_config(void)
 static void test_wrdma_batch_gating(void)
 {
     reset_config();
-    assert(spihd_combined_wrdma(260, 4));
-    assert(!spihd_combined_wrdma(256, 4));
-    assert(!spihd_combined_wrdma(258, 4));
-    assert(!spihd_combined_wrdma(260, 1));
+    assert(spihd_combined_wrdma(&spi_hd, 260, 4));
+    assert(!spihd_combined_wrdma(&spi_hd, 256, 4));
+    assert(!spihd_combined_wrdma(&spi_hd, 258, 4));
+    assert(!spihd_combined_wrdma(&spi_hd, 260, 1));
     message_limit = 265;
-    assert(!spihd_combined_wrdma(260, 4));
+    assert(!spihd_combined_wrdma(&spi_hd, 260, 4));
     message_limit = 266;
-    assert(spihd_combined_wrdma(260, 4));
+    assert(spihd_combined_wrdma(&spi_hd, 260, 4));
     transfer_limit = 259;
-    assert(!spihd_combined_wrdma(260, 4));
+    assert(!spihd_combined_wrdma(&spi_hd, 260, 4));
 }
 
 static void test_phase_lane_capability_guards(void)
@@ -112,15 +112,28 @@ static void test_auto_segment_limits_follow_active_slave(void)
 static void test_ack_required_fail_closed(void)
 {
     reset_config();
-    assert(spihd_rx_ack_required(0, 1));
+    assert(spihd_rx_ack_required(&spi_hd, 0, 1));
     spi_hd.append_dma = true;
-    assert(!spihd_rx_ack_required(0, 1));
-    assert(!spihd_rx_ack_required(0, spihd_rx_limit));
-    assert(spihd_rx_ack_required(0, 0));
-    assert(spihd_rx_ack_required(0, spihd_rx_limit + 1));
-    assert(spihd_rx_ack_required(1, 1));
+    assert(!spihd_rx_ack_required(&spi_hd, 0, 1));
+    assert(!spihd_rx_ack_required(&spi_hd, 0, spi_hd.rx_limit));
+    assert(spihd_rx_ack_required(&spi_hd, 0, 0));
+    assert(spihd_rx_ack_required(&spi_hd, 0, spi_hd.rx_limit + 1));
+    assert(spihd_rx_ack_required(&spi_hd, 1, 1));
     spi_hd.append_dma = false;
-    assert(spihd_rx_ack_required(0, 1));
+    assert(spihd_rx_ack_required(&spi_hd, 0, 1));
+}
+
+static void test_independent_peer_limits(void)
+{
+    struct esp_spi_hd_context first = { .append_dma = true, .rx_limit = 1600 };
+    struct esp_spi_hd_context second = { .append_dma = false, .rx_limit = 3200 };
+
+    assert(!spihd_rx_ack_required(&first, 0, 1600));
+    assert(spihd_rx_ack_required(&first, 0, 1601));
+    assert(spihd_rx_ack_required(&second, 0, 1600));
+    second.append_dma = true;
+    assert(!spihd_rx_ack_required(&second, 0, 3200));
+    assert(spihd_rx_ack_required(&first, 0, 3200));
 }
 
 static void test_aligned_frame_spans(void)
@@ -190,6 +203,7 @@ int main(void)
     test_aligned_frame_spans();
     test_wrdma_batch_gating();
     test_ack_required_fail_closed();
+    test_independent_peer_limits();
     test_auto_segment_limits_follow_active_slave();
     test_directional_quad_negotiation();
     test_phase_lane_capability_guards();

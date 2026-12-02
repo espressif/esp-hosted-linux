@@ -1,6 +1,6 @@
 # ESP-Hosted Linux software-only CI.
 #
-# All 12 kernel SDKs compile four transports when host/build inputs change.
+# All 12 kernel SDKs compile four standalone transports plus esp_hosted.ko when host/build inputs change.
 # Dedicated espdevpool hardware is intentionally not used here.
 
 .linux_rules:

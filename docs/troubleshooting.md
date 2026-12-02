@@ -132,7 +132,7 @@ cat /sys/module/<esp32-module>/parameters/radio_service
 cat /sys/module/<esp32-module>/parameters/radio_service_active
 ```
 
-Replace `<esp32-module>` with `esp32_sdio`, `esp32_spi`, `esp32_spi_hd` or `esp32_usb`.
+Replace `<esp32-module>` with `esp32_sdio`, `esp32_spi`, `esp32_spi_hd`, `esp32_usb` or `esp_hosted` when exactly one adapter is bound. For multiple adapters, inspect the specific bus device's `esp_hosted_state`, `esp_hosted_firmware_version`, `esp_hosted_radio_service_status` and `esp_hosted_radio_service_active`; see [Multi-adapter operation](guides/multi-adapter.md).
 
 For UART HCI also check:
 
