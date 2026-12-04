@@ -47,6 +47,8 @@
 #define ESP_USB_CTRL_TIMEOUT_MS        1000
 
 #define ESP_USB_VENDOR_REQ_READY_REPLAY 0xA0
+/* READY_REPLAY wValue: new binding, firmware may drop stale RX bytes. */
+#define ESP_USB_READY_REPLAY_RESYNC_RX  0x0001
 #define ESP_USB_VENDOR_REQ_SOFT_RESET   0xA1
 #define ESP_USB_VENDOR_STATUS_OK        0
 #define ESP_USB_VENDOR_STATUS_NOT_READY 1
@@ -245,7 +247,8 @@ static u8 esp_usb_skb_if_type(const struct sk_buff *skb)
 	return hdr->if_type < ESP_MAX_IF ? hdr->if_type : ESP_MAX_IF;
 }
 
-static int esp_usb_vendor_request(struct esp_usb_context *ctx, u8 request)
+static int esp_usb_vendor_request(struct esp_usb_context *ctx, u8 request,
+				  u16 wvalue)
 {
 	__le32 *status;
 	u8 ifnum;
@@ -264,7 +267,7 @@ static int esp_usb_vendor_request(struct esp_usb_context *ctx, u8 request)
 	ret = usb_control_msg(ctx->udev, usb_rcvctrlpipe(ctx->udev, 0),
 			      request,
 			      USB_DIR_IN | USB_TYPE_VENDOR | USB_RECIP_INTERFACE,
-			      0, ifnum, status, sizeof(*status),
+			      wvalue, ifnum, status, sizeof(*status),
 			      ESP_USB_CTRL_TIMEOUT_MS);
 	if (ret < 0)
 		goto out;
@@ -1339,7 +1342,7 @@ static int esp_usb_recover_transport(struct esp_adapter *adapter)
 
 	/* READY replay publishes a fresh boot TLV asynchronously. Return zero so
 	 * the common recovery state machine waits for that event. */
-	return esp_usb_vendor_request(ctx, ESP_USB_VENDOR_REQ_READY_REPLAY);
+	return esp_usb_vendor_request(ctx, ESP_USB_VENDOR_REQ_READY_REPLAY, 0);
 }
 
 static void esp_usb_flush_if_traffic(struct esp_adapter *adapter, u8 if_type)
@@ -1628,7 +1631,11 @@ static int esp_usb_probe(struct usb_interface *intf,
 		goto fail_bound;
 
 
-	ret = esp_usb_vendor_request(ctx, ESP_USB_VENDOR_REQ_READY_REPLAY);
+	/* A previous binding may have been unbound with a bulk-OUT URB cut
+	 * mid-record and no USB detach. Nothing is sent on bulk OUT before
+	 * the READY event, so firmware can drop its stale partial tail. */
+	ret = esp_usb_vendor_request(ctx, ESP_USB_VENDOR_REQ_READY_REPLAY,
+				     ESP_USB_READY_REPLAY_RESYNC_RX);
 	if (ret)
 		dev_dbg(&intf->dev,
 			"USB READY replay request unavailable at probe: %d\n", ret);
@@ -1685,7 +1692,7 @@ static struct usb_driver esp_usb_driver = {
 
 static int esp_usb_shutdown(void *context)
 {
-	return esp_usb_vendor_request(context, ESP_USB_VENDOR_REQ_SOFT_RESET);
+	return esp_usb_vendor_request(context, ESP_USB_VENDOR_REQ_SOFT_RESET, 0);
 }
 
 static int esp_usb_reset_target(struct esp_adapter *adapter, u32 attempt_id)

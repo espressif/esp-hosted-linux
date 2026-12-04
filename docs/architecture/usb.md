@@ -71,6 +71,8 @@ The host initiates vendor, interface-recipient control transfers on endpoint 0. 
 
 `READY_REPLAY` is used after probe to obtain the boot event without an external reset line. `SOFT_RESET` is not only a USB endpoint reset; it restarts the ESP firmware.
 
+At probe the host sets `wValue` bit 0 (`ESP_USB_READY_REPLAY_RESYNC_RX`) on `READY_REPLAY`. A previous host binding can be unbound with a bulk-OUT URB cut mid-record and no USB detach; the host sends no bulk-OUT data before the READY event, so firmware drops any staged H2E bytes before replaying READY instead of parsing the new session's frames into a truncated record. Recovery-time `READY_REPLAY` keeps `wValue = 0`, because bulk OUT may still be in flight. Older firmware ignores `wValue`; older hosts send 0.
+
 Firmware waits for enough IN FIFO space for a complete E2H record (including any pad) when it fits the configured FIFO. A timeout before any record byte is accepted is a clean drop at the USB transport layer; a failure after bytes have been accepted on a still-mounted interface requests firmware restart to protect byte-stream framing. Larger records may stream across FIFO writes. RCP delivery failure remains fail-closed in the common send path.
 
 ## Recovery behavior

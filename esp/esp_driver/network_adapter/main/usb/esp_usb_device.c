@@ -81,6 +81,9 @@ _Static_assert(ESP_USB_RX_STREAM_CAP >= ESP_USB_MAX_XFER,
 #define ESP_USB_SERIAL_STRING_MAX       24
 
 #define ESP_USB_VENDOR_REQ_READY_REPLAY 0xA0
+/* READY_REPLAY wValue bit: a new host binding with no bulk OUT in flight.
+ * Older hosts send wValue 0; older firmware ignores wValue. */
+#define ESP_USB_READY_REPLAY_RESYNC_RX  0x0001
 #define ESP_USB_VENDOR_REQ_SOFT_RESET   0xA1
 #define ESP_USB_VENDOR_STATUS_OK        0
 #define ESP_USB_VENDOR_STATUS_NOT_READY 1
@@ -105,6 +108,7 @@ typedef struct {
     volatile bool soft_reset_pending;
     volatile bool detached_pending;
     volatile bool rx_discarding;
+    volatile bool rx_resync_pending;
 } esp_usb_device_ctx_t;
 
 static esp_usb_device_ctx_t s_usb;
@@ -591,6 +595,23 @@ static void usb_service_control_requests(void)
         return;
     }
 
+    if (s_usb.rx_resync_pending) {
+        /* A previous host binding can stop mid-record (rmmod or quiesce
+         * killing a bulk-OUT URB) without a USB detach. The new binding
+         * sends nothing until our READY event, so every byte held now is
+         * from the old binding: drop the possibly truncated tail rather
+         * than parse the next session's frames into it and reset. Complete
+         * frames already queued to the consumer are kept. */
+        size_t stale = s_usb.rx_stream_len + tud_vendor_n_available(0);
+
+        s_usb.rx_resync_pending = false;
+        if (stale)
+            ESP_LOGI(TAG, "USB RX resync: dropping %u stale byte(s)",
+                     (unsigned)stale);
+        s_usb.rx_stream_len = 0;
+        tud_vendor_n_read_flush(0);
+    }
+
     if (s_usb.ready_replay_pending && s_usb.boot_cap_valid) {
         esp_err_t ret = send_bootup_event_to_host(s_usb.boot_cap, s_usb.boot_ext_cap);
 
@@ -617,7 +638,8 @@ static void usb_rx_task(void *arg)
         }
 
         while (s_usb.running && !s_usb.detached_pending &&
-               !s_usb.soft_reset_pending && drained < ESP_USB_RX_DRAIN_BURST &&
+               !s_usb.soft_reset_pending && !s_usb.rx_resync_pending &&
+               drained < ESP_USB_RX_DRAIN_BURST &&
                (ret = usb_read_available_once()) == ESP_OK)
             drained++;
 
@@ -661,6 +683,8 @@ bool tud_vendor_control_xfer_cb(uint8_t rhport, uint8_t stage,
 
     switch (request->bRequest) {
     case ESP_USB_VENDOR_REQ_READY_REPLAY:
+        if (request->wValue & ESP_USB_READY_REPLAY_RESYNC_RX)
+            s_usb.rx_resync_pending = true;
         s_usb.ready_replay_pending = true;
         s_usb_ctrl_status = htole32(ESP_USB_VENDOR_STATUS_OK);
         usb_wake_rx_task();
