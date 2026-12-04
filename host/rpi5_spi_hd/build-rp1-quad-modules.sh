@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-only
-# Build the pinned quad controller support against the running Pi kernel.
+# Build the upstream-derived enhanced SPI controller against the running Pi kernel.
 set -euo pipefail
 
 helper_dir="$(cd -- "$(dirname -- "$0")" && pwd)"
@@ -11,17 +11,45 @@ export CACHE_DIR="${CACHE_DIR:-$HOME/.cache/esp-hosted-rpi5-spi-hd}"
 repo="$CACHE_DIR/linux"
 out="${SPI_DW_OUT_DIR:-$CACHE_DIR/qspi-modules-$kernel_release}"
 obj="${SPI_DW_WORK_DIR:-$CACHE_DIR/qspi-obj-$kernel_release}"
-quad_ref=81a76dd2284e09547cc5a9eeb88b174fea5a819a
 test -d "$kdir"
+# The build ABI must always match, including when explicitly backporting
+# controller sources from another release.
+krel_file="$kdir/include/config/kernel.release"
+if [[ ! -r "$krel_file" || "$(cat "$krel_file")" != "$kernel_release" ]]; then
+    echo "Prepared kernel build tree must match $kernel_release" >&2
+    exit 1
+fi
+if [[ "${SPI_DW_ALLOW_SOURCE_BACKPORT:-0}" == 1 &&
+      -z "${SPI_DW_SOURCE_DIR:-}" && -z "${SPI_DW_BASE_REF:-}" ]]; then
+    echo "Explicit backport requires SPI_DW_SOURCE_DIR or SPI_DW_BASE_REF" >&2
+    exit 1
+fi
 mkdir -p "$CACHE_DIR" "$out" "$obj"
-if [[ ! -d "$repo/.git" ]]; then
+export KERNEL_RELEASE="$kernel_release"
+# Prefer the matching full source tree over a moving upstream branch.
+# Header-only packages may require an explicit source directory or ref.
+if [[ -z "${SPI_DW_SOURCE_DIR:-}" && -z "${SPI_DW_BASE_REF:-}" ]]; then
+    for candidate in "/lib/modules/$kernel_release/source" "$kdir"; do
+        if [[ -s "$candidate/drivers/spi/spi-dw-core.c" &&
+              -s "$candidate/drivers/spi/spi-dw.h" &&
+              -s "$candidate/drivers/spi/spi-dw-dma.c" &&
+              -s "$candidate/drivers/spi/spi-dw-mmio.c" &&
+              -s "$candidate/drivers/spi/internals.h" ]]; then
+            export SPI_DW_SOURCE_DIR="$(realpath "$candidate")"
+            break
+        fi
+    done
+fi
+if [[ -z "${SPI_DW_SOURCE_DIR:-}" && ! -d "$repo/.git" ]]; then
     git clone --filter=blob:none --depth=1 --branch "rpi-$kernel_mm.y" \
         https://github.com/raspberrypi/linux.git "$repo"
 fi
-if ! git -C "$repo" cat-file -e "$quad_ref^{commit}" 2>/dev/null; then
-    git -C "$repo" fetch --no-tags --depth=2 origin "$quad_ref"
+if [[ -z "${SPI_DW_SOURCE_DIR:-}" && -n "${SPI_DW_BASE_REF:-}" ]] &&
+   ! git -C "$repo" rev-parse --verify "${SPI_DW_BASE_REF}^{commit}" >/dev/null 2>&1; then
+    git -C "$repo" fetch --no-tags --depth=1 origin "$SPI_DW_BASE_REF"
+    export SPI_DW_BASE_REF="$(git -C "$repo" rev-parse --verify 'FETCH_HEAD^{commit}')"
 fi
-# The staging helper reads git objects; it never resets or patches this checkout.
+# The staging helper copies sources; it never modifies the source tree.
 source_log="$(python3 "$helper_dir/prepare-rp1-quad-source.py")"
 printf '%s\n' "$source_log"
 src="$(printf '%s\n' "$source_log" | tail -n 1)"
@@ -43,6 +71,13 @@ else
     rm "$obj/Makefile.new"
 fi
 make -C "$kdir" M="$obj" modules
+for name in spi-dw spi-dw-mmio; do
+    vermagic="$(modinfo -F vermagic "$obj/$name.ko")"
+    if [[ "$vermagic" != "$kernel_release "* ]]; then
+        echo "$name vermagic mismatch: $vermagic" >&2
+        exit 1
+    fi
+done
 cp "$obj/spi-dw.ko" "$obj/spi-dw-mmio.ko" "$out/"
 printf 'Built controller modules: %s\n' "$out"
 
@@ -108,13 +143,11 @@ if [[ "${1:-}" == --load ]]; then
         }
         installed_path="$(modinfo -n "$name" 2>/dev/null || true)"
         # Kernel module names use underscores; kbuild emits hyphenated .ko
-        # filenames. A nonexistent underscore path previously rejected the
-        # exact matching rollback image even when it was in $out.
+        # filenames.
         filename="${name//_/-}.ko"
         chosen=""
-        # The runner's verified previous controller lives outside the new
-        # build directory. The frozen benchmark's restore helper uses this
-        # known-good cache, so include it before relying on any staged output.
+        # Include retained controller modules when locating the exact
+        # loaded version for rollback.
         for candidate in "$CACHE_DIR/modules-$kernel_release/$filename" \
                          "$out/$filename" "$obj/$filename" "$installed_path"; do
             [[ -f "$candidate" ]] || continue
@@ -145,7 +178,7 @@ if [[ "${1:-}" == --load ]]; then
             exit 1
         fi
     done
-    for name in esp32_spi_hd spi_dw_mmio spi_dw; do
+    for name in esp32_spi esp32_spi_hd spi_dw_mmio spi_dw; do
         if module_loaded "$name"; then
             run_root rmmod "$name"
             if [[ "$name" == spi_dw_mmio || "$name" == spi_dw ]]; then
