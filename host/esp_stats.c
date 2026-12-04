@@ -29,6 +29,12 @@
 #define esp_del_timer_sync del_timer_sync
 #endif
 
+#define RAW_TP_HISTORY_MAX 256
+struct raw_tp_sample {
+	u32 interval, completed, expected, run, limit;
+	unsigned long rate, failed, enqueue_failed, total, lost, dup, reorder, bad;
+};
+
 /* All synthetic-throughput state is session-owned. */
 struct esp_raw_tp_state {
 	struct esp_adapter *adapter;
@@ -56,6 +62,9 @@ struct esp_raw_tp_state {
 	atomic_t raw_tp_queue_paused;
 	spinlock_t pause_lock;
 	bool stopping;
+	struct raw_tp_sample *history;
+	unsigned int history_count;
+	bool history_overflow;
 };
 
 /* Raw benchmark v2: changing bytes expose insertion/repetition in DMA. */
@@ -96,7 +105,9 @@ static bool raw_tp_pattern_valid(const u8 *data, size_t len, u32 seq, u32 run_id
 
 static void raw_tp_reset_stats(struct esp_raw_tp_state *tp)
 {
-	spin_lock_bh(&tp->raw_tp_rx_stats_lock);
+	unsigned long flags;
+
+	spin_lock_irqsave(&tp->raw_tp_rx_stats_lock, flags);
 	atomic_long_set(&tp->test_raw_tp_len, 0);
 	tp->raw_tp_timer_count = 0;
 	atomic_set(&tp->raw_tp_tx_seq, 0);
@@ -111,7 +122,10 @@ static void raw_tp_reset_stats(struct esp_raw_tp_state *tp)
 	tp->raw_tp_rx_bad_payload = 0;
 	atomic_long_set(&tp->raw_tp_tx_failed_frames, 0);
 	atomic_long_set(&tp->raw_tp_tx_enqueue_failed, 0);
-	spin_unlock_bh(&tp->raw_tp_rx_stats_lock);
+	/* History is per run: a new run starts with an empty sample log. */
+	tp->history_count = 0;
+	tp->history_overflow = false;
+	spin_unlock_irqrestore(&tp->raw_tp_rx_stats_lock, flags);
 }
 
 void esp_raw_tp_set_seq(struct esp_payload_header *header, u32 seq)
@@ -132,25 +146,51 @@ u32 esp_raw_tp_tx_seq_get(struct esp_adapter *adapter)
 	return (u32)atomic_read(&tp->raw_tp_tx_seq);
 }
 
-void esp_raw_tp_tx_failed(struct esp_adapter *adapter, u32 frame_count)
+u32 esp_raw_tp_skb_run_id(const struct sk_buff *skb)
 {
-	struct esp_raw_tp_state *tp = adapter->raw_tp_state;
+	const struct esp_payload_header *header;
+	const struct raw_tp_packet *pkt;
+	u16 off;
 
-	atomic_long_add(frame_count, &tp->raw_tp_tx_failed_frames);
+	if (!skb || skb_headlen(skb) < sizeof(*header))
+		return 0;
+	header = (const void *)skb->data;
+	off = esp_wire_le16_to_cpu(header->offset);
+	if (header->if_type != ESP_TEST_IF || !ESP_OFFSET_VALID(off) ||
+	    off + sizeof(*pkt) > skb_headlen(skb))
+		return 0;
+	pkt = (const void *)(skb->data + off);
+	return esp_wire_le32_to_cpu(pkt->run_id);
+}
+
+void esp_raw_tp_tx_failed_run(struct esp_adapter *adapter, u32 run_id, u32 frame_count)
+{
+	struct esp_raw_tp_state *tp = adapter ? adapter->raw_tp_state : NULL;
+	unsigned long flags;
+
+	if (!tp || !run_id)
+		return;
+	spin_lock_irqsave(&tp->raw_tp_rx_stats_lock, flags);
+	if (run_id == tp->host_raw_tp_run_id)
+		atomic_long_add(frame_count, &tp->raw_tp_tx_failed_frames);
+	spin_unlock_irqrestore(&tp->raw_tp_rx_stats_lock, flags);
 }
 
 u32 esp_raw_tp_alloc_run_id(struct esp_adapter *adapter)
 {
 	struct esp_raw_tp_state *tp = adapter->raw_tp_state;
 	u32 run_id;
+	unsigned long flags;
 
 	/* A firmware FIFO can outlive module removal or a host binding.
 	 * Do not reuse a deterministic per-allocation run ID (notably 1).
 	 * Fence stale packets before their sequence seeds the new tracker. */
 	do {
 		get_random_bytes(&run_id, sizeof(run_id));
-	} while (!run_id || run_id == tp->host_raw_tp_run_id);
+	} while (!run_id || run_id == READ_ONCE(tp->host_raw_tp_run_id));
+	spin_lock_irqsave(&tp->raw_tp_rx_stats_lock, flags);
 	tp->host_raw_tp_run_id = run_id;
+	spin_unlock_irqrestore(&tp->raw_tp_rx_stats_lock, flags);
 	return run_id;
 }
 
@@ -175,11 +215,17 @@ static u32 raw_tp_get_seq(const struct esp_payload_header *header)
 
 void esp_raw_tp_tx_complete(struct esp_adapter *adapter, u32 run_id, u32 frame_count)
 {
-	struct esp_raw_tp_state *tp = adapter->raw_tp_state;
-	if (run_id && run_id != tp->host_raw_tp_run_id)
+	struct esp_raw_tp_state *tp = adapter ? adapter->raw_tp_state : NULL;
+	unsigned long flags;
+
+	if (!tp || !run_id)
 		return;
-	atomic_add(frame_count, &tp->raw_tp_tx_seq);
-	atomic_long_add((long)frame_count * TEST_RAW_TP__BUF_SIZE, &tp->test_raw_tp_len);
+	spin_lock_irqsave(&tp->raw_tp_rx_stats_lock, flags);
+	if (run_id == tp->host_raw_tp_run_id) {
+		atomic_add(frame_count, &tp->raw_tp_tx_seq);
+		atomic_long_add((long)frame_count * TEST_RAW_TP__BUF_SIZE, &tp->test_raw_tp_len);
+	}
+	spin_unlock_irqrestore(&tp->raw_tp_rx_stats_lock, flags);
 }
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 15, 0))
@@ -202,7 +248,8 @@ static void log_raw_tp_stats_timer_cb(unsigned long data)
 	unsigned long rx_bad_payload;
 	long bytes_completed = 0;
 	u32 tx_completed;
-	u32 interval;
+	u32 interval, expected, run, limit;
+	unsigned long flags;
 	u64 now_ns, elapsed_ns;
 
 	if (!tp || !READ_ONCE(tp->log_raw_tp_stats_timer_running))
@@ -212,29 +259,46 @@ static void log_raw_tp_stats_timer_cb(unsigned long data)
 	now_ns = ktime_get_ns();
 	elapsed_ns = now_ns - tp->raw_tp_last_stats_ns;
 	tp->raw_tp_last_stats_ns = now_ns;
+	spin_lock_irqsave(&tp->raw_tp_rx_stats_lock, flags);
 	bytes_completed = atomic_long_xchg(&tp->test_raw_tp_len, 0);
 	tx_completed = (u32)atomic_read(&tp->raw_tp_tx_seq);
 	tx_failed = (unsigned long)atomic_long_read(&tp->raw_tp_tx_failed_frames);
 	enqueue_failed =
 		(unsigned long)atomic_long_read(&tp->raw_tp_tx_enqueue_failed);
-	spin_lock_bh(&tp->raw_tp_rx_stats_lock);
 	interval = tp->raw_tp_timer_count++;
 	rx_total = tp->raw_tp_rx_total;
 	rx_lost = tp->raw_tp_rx_lost;
 	rx_dup = tp->raw_tp_rx_dup;
 	rx_reorder = tp->raw_tp_rx_reorder;
 	rx_bad_payload = tp->raw_tp_rx_bad_payload;
-	spin_unlock_bh(&tp->raw_tp_rx_stats_lock);
+	expected = tp->raw_tp_rx_expected_seq;
+	run = tp->host_raw_tp_run_id;
+	limit = tp->adapter->raw_tp_frames;
 	if (bytes_completed > 0 && elapsed_ns)
 		actual_bandwidth = div64_u64((u64)bytes_completed * 8 * 1000000ULL,
 					    elapsed_ns);
+	if (tp->history) {
+		if (tp->history_count == RAW_TP_HISTORY_MAX)
+			tp->history_overflow = true;
+		else
+			tp->history[tp->history_count++] = (struct raw_tp_sample) {
+				.interval = interval, .completed = tx_completed,
+				.expected = expected, .run = run, .limit = limit,
+				.rate = actual_bandwidth, .failed = tx_failed,
+				.enqueue_failed = enqueue_failed, .total = rx_total,
+				.lost = rx_lost, .dup = rx_dup, .reorder = rx_reorder,
+				.bad = rx_bad_payload,
+			};
+	}
+	spin_unlock_irqrestore(&tp->raw_tp_rx_stats_lock, flags);
 	esp_adapter_info(tp->adapter,
 		"RAW_TP %u-%u sec %lu kbits/sec tx_completed=%u tx_failed=%lu "
-		"enqueue_failed=%lu seq_total=%lu lost=%lu dup=%lu reorder=%lu bad_payload=%lu\n\r",
+		"enqueue_failed=%lu seq_total=%lu lost=%lu dup=%lu reorder=%lu bad_payload=%lu "
+		"run_id=%u limit=%u expected=%u\n\r",
 		interval, interval + 1,
 		actual_bandwidth, tx_completed, tx_failed,
 		enqueue_failed, rx_total, rx_lost,
-		rx_dup, rx_reorder, rx_bad_payload);
+		rx_dup, rx_reorder, rx_bad_payload, run, limit, expected);
 }
 
 static int raw_tp_tx_process(void *data)
@@ -257,6 +321,10 @@ static int raw_tp_tx_process(void *data)
 	msleep(2000);
 
 	while (!kthread_should_stop() && !READ_ONCE(tp->stopping)) {
+		if (adapter->raw_tp_frames && tp->raw_tp_tx_seq_local >= adapter->raw_tp_frames) {
+			msleep(100);
+			continue;
+		}
 		if (atomic_read(&tp->raw_tp_queue_paused)) {
 			wait_for_completion_interruptible(&tp->traffic_open);
 			continue;
@@ -421,6 +489,7 @@ void update_test_raw_tp_rx_stats(struct esp_adapter *adapter,
 	s32 diff;
 	bool payload_valid;
 	u16 offset;
+	unsigned long flags;
 	const struct raw_tp_packet *tp_pkt;
 
 	if (!tp || !header ||
@@ -444,7 +513,7 @@ void update_test_raw_tp_rx_stats(struct esp_adapter *adapter,
 	payload_valid = len == TEST_RAW_TP__BUF_SIZE &&
 		raw_tp_pattern_valid((const u8 *)header + offset, len, seq, run_id);
 
-	spin_lock_bh(&tp->raw_tp_rx_stats_lock);
+	spin_lock_irqsave(&tp->raw_tp_rx_stats_lock, flags);
 	if (!READ_ONCE(tp->log_raw_tp_stats_timer_running) ||
 	    run_id != tp->host_raw_tp_run_id)
 		goto out;
@@ -455,7 +524,7 @@ void update_test_raw_tp_rx_stats(struct esp_adapter *adapter,
 
 	/* The firmware may start E2H before host publication. Synchronize once
 	 * to the first valid accepted packet; every later gap remains counted. */
-	if (!tp->raw_tp_rx_total) {
+	if (!adapter->raw_tp_frames && !tp->raw_tp_rx_total) {
 		tp->raw_tp_rx_expected_seq = seq;
 		esp_adapter_info(adapter,
 			"RAW_TP_RX_FIRST_ACCEPTED_SEQ seq=%u run_id=%u\n",
@@ -520,7 +589,57 @@ void update_test_raw_tp_rx_stats(struct esp_adapter *adapter,
 		tp->raw_tp_rx_dup++;
 	}
 out:
-	spin_unlock_bh(&tp->raw_tp_rx_stats_lock);
+	spin_unlock_irqrestore(&tp->raw_tp_rx_stats_lock, flags);
+}
+/* Sysfs group removal drains readers before state destruction. Copy the
+ * append-only history under its lock; no raw state pointer escapes. */
+ssize_t esp_raw_tp_history_read(struct esp_adapter *adapter, char *buf,
+				loff_t off, size_t count)
+{
+	struct esp_raw_tp_state *tp = adapter ? adapter->raw_tp_state : NULL;
+	struct raw_tp_sample *snapshot;
+	unsigned long flags;
+	unsigned int n, i;
+	bool overflow;
+	size_t pos = 0, copied = 0;
+
+	if (!tp || off < 0)
+		return -EINVAL;
+	snapshot = kcalloc(RAW_TP_HISTORY_MAX, sizeof(*snapshot), GFP_KERNEL);
+	if (!snapshot)
+		return -ENOMEM;
+	spin_lock_irqsave(&tp->raw_tp_rx_stats_lock, flags);
+	n = tp->history_count;
+	overflow = tp->history_overflow;
+	if (n)
+		memcpy(snapshot, tp->history, n * sizeof(*snapshot));
+	spin_unlock_irqrestore(&tp->raw_tp_rx_stats_lock, flags);
+	if (overflow) {
+		kfree(snapshot);
+		return -EOVERFLOW;
+	}
+	for (i = 0; i < n && copied < count; i++) {
+		const struct raw_tp_sample *s = &snapshot[i];
+		char line[320];
+		size_t len, start, take;
+
+		len = scnprintf(line, sizeof(line),
+			"RAW_TP %u-%u sec %lu kbits/sec tx_completed=%u tx_failed=%lu "
+			"enqueue_failed=%lu seq_total=%lu lost=%lu dup=%lu reorder=%lu "
+			"bad_payload=%lu run_id=%u limit=%u expected=%u\n",
+			s->interval, s->interval + 1, s->rate, s->completed,
+			s->failed, s->enqueue_failed, s->total, s->lost, s->dup,
+			s->reorder, s->bad, s->run, s->limit, s->expected);
+		if ((u64)off < pos + len) {
+			start = (u64)off > pos ? (size_t)off - pos : 0;
+			take = min(count - copied, len - start);
+			memcpy(buf + copied, line + start, take);
+			copied += take;
+		}
+		pos += len;
+	}
+	kfree(snapshot);
+	return copied;
 }
 #endif
 
@@ -535,6 +654,15 @@ int process_test_capabilities(struct esp_adapter *adapter, u32 raw_tp_mode)
 		return -EINVAL;
 
 	test_raw_tp_cleanup(adapter);
+	if (adapter->raw_tp_frames && !tp->history) {
+		struct raw_tp_sample *history = kcalloc(RAW_TP_HISTORY_MAX, sizeof(*history), GFP_KERNEL);
+
+		if (!history)
+			return -ENOMEM;
+		spin_lock_irqsave(&tp->raw_tp_rx_stats_lock, flags);
+		tp->history = history;
+		spin_unlock_irqrestore(&tp->raw_tp_rx_stats_lock, flags);
+	}
 	if (!tp->host_raw_tp_run_id)
 		tp->host_raw_tp_run_id = 1;
 	raw_tp_reset_stats(tp);
@@ -601,6 +729,7 @@ void esp_raw_tp_state_destroy(struct esp_adapter *adapter)
 	tp = adapter->raw_tp_state;
 	test_raw_tp_cleanup(adapter);
 	adapter->raw_tp_state = NULL;
+	kfree(tp->history);
 	kfree(tp);
 }
 #else

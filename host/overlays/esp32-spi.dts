@@ -25,6 +25,7 @@
 				compatible = "espressif,esp32-spi";
 				reg = <0>;
 				spi-max-frequency = <30000000>;
+				rx-sample-delay-ns = <0>;
 
 				/* ESP-Hosted default is SPI mode 2: CPOL=1, CPHA=0. */
 				spi-cpol;
@@ -62,6 +63,8 @@
 	};
 
 	__overrides__ {
+		runtime_cpol = <&esp_spi>,"spi-cpol?";
+		runtime_cpha = <&esp_spi>,"spi-cpha?";
 		resetgpio = <&esp_spi>,"reset-gpios:4",
 			    <&esp_spi_pins>,"brcm,pins:0";
 		handshakegpio = <&esp_spi>,"handshake-gpios:4",
@@ -69,5 +72,6 @@
 		datareadygpio = <&esp_spi>,"data-ready-gpios:4",
 				<&esp_spi_pins>,"brcm,pins:8";
 		max_frequency = <&esp_spi>,"spi-max-frequency:0";
+		rx_sample_delay_ns = <&esp_spi>,"rx-sample-delay-ns:0";
 	};
 };

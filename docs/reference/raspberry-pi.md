@@ -161,7 +161,7 @@ echo bt+154 | sudo tee /sys/module/esp32_usb/parameters/radio_service
 cat /sys/module/esp32_usb/parameters/radio_service_active
 ```
 
-Use `esp32_sdio`, `esp32_spi`, `esp32_spi_hd` or `esp32_usb` in the path for the selected transport.
+Use `esp32_sdio`, `esp32_spi` (FD or HD) or `esp32_usb` in the path for the selected transport.
 
 ## Verify bring-up
 

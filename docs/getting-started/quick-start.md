@@ -64,7 +64,7 @@ Use [Hardware setup](hardware-setup.md) for signal requirements and [Porting](..
 
 ## 3. Build and load the host driver
 
-From `host/`, set `transport` to `sdio`, `spi`, `spi_hd` or `usb` to match the firmware. For example:
+From `host/`, set `transport` to `sdio`, `spi` or `usb` to match the firmware. For example:
 
 ```sh
 transport=sdio

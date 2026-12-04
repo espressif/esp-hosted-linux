@@ -164,3 +164,9 @@ D0–D3, CLK, CS and Data Ready; it does not use the full-duplex handshake line.
 
 See [QSPI setup and tested profile](../../docs/rpi5-spi-hd-qio.md) for wiring,
 firmware configuration, runtime setup and qualification scope.
+
+## Runtime SPI configuration
+
+All three hardware SPI overlays use the unified `esp32_spi.ko` module. Existing compatible strings select the engine. Override CPOL/CPHA using `runtime_cpol` and `runtime_cpha`; set `rx_sample_delay_ns` only when needed by the host controller and board. Existing defaults are unchanged. Use `rpi_init.sh spi runtime_spi_mode=2` or `rpi_init.sh spi_hd runtime_spi_mode=3` as appropriate.
+
+For GPIO SPI, build `esp32-spi-gpio.dtbo`, install it in the boot overlays directory and select it instead of conflicting SPI/SDIO overlays. This example uses BCM10/9/11/8 and defaults to firmware mode 2 and 1 MHz maximum. The board must own the pinmux and set the matching sideband GPIOs in boot DT. After reboot run `./rpi_init.sh spi spi_controller=gpio`. No live controller takeover or ROM provisioning is supported by this profile.

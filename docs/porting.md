@@ -36,7 +36,7 @@ Required and optional properties:
 
 - `compatible`: Must be `"espressif,esp32-spi"`.
 - `reg`: The chip-select index on the SPI bus.
-- `spi-max-frequency`: The maximum bus clock rate in Hz (capped at 40 MHz by protocol).
+- `spi-max-frequency`: The maximum bus clock rate in Hz (capped at 60 MHz by protocol). The host runs at the lowest of this board ceiling, the controller limit and the firmware-advertised clock (or a lower `clockspeed=` request).
 - `spi-cpol`: Present to select SPI mode 2 (CPOL=1, CPHA=0).
 - `reset-gpios`: GPIO descriptor connected to ESP EN (active-low). Recommended for board-level reset and recovery; optional for runtime operation with matching firmware.
 - `handshake-gpios` (required): Interrupt-capable input GPIO descriptor for ESP Handshake (active-high).
@@ -150,7 +150,7 @@ make -C host target=sdio \
   KERNEL=/path/to/kernel/build
 ```
 
-Set `target` to `sdio`, `spi`, `spi_hd` or `usb`.
+Set `target` to `sdio`, `spi` or `usb`.
 
 The kernel build directory must be prepared for external modules and match the module ABI used on the target. [Supported hardware](reference/supported-hardware.md#kernel-compatibility) lists the source-compatibility range.
 

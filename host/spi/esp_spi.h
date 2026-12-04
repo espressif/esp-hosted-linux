@@ -37,6 +37,7 @@ struct esp_spi_context {
 	bool                         spi_setup_attempted;
 	atomic_t                     tx_pending;
 	atomic_t                     handshake_generation;
+	u32                          consumed_handshake_generation;
 	struct mutex                 reset_lock;
 	atomic_t                     reboot_cmd_seq;
 	struct spi_device           *esp_spi_dev;
@@ -55,6 +56,8 @@ struct esp_spi_context {
 	int                         handshake_irq;
 	int                         data_ready_irq;
 	u32                         spi_max_hz;
+	u32                         logged_request_hz;
+	u32                         logged_effective_hz;
 	uint8_t                     requested_clk_mhz;
 	uint8_t                     spi_clk_mhz;
 	uint8_t                     reserved;

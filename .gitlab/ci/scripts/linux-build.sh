@@ -50,7 +50,7 @@ require_kconfig CONFIG_MMC
 require_kconfig CONFIG_SPI
 require_kconfig CONFIG_USB
 
-mkdir -p "${OUT_ROOT}/sdio" "${OUT_ROOT}/spi" "${OUT_ROOT}/usb" "${OUT_ROOT}/spi_hd" "${OUT_ROOT}/hosted"
+mkdir -p "${OUT_ROOT}/sdio" "${OUT_ROOT}/spi" "${OUT_ROOT}/usb" "${OUT_ROOT}/hosted"
 
 build_transport() {
     local transport="$1"
@@ -102,7 +102,6 @@ build_transport sdio
 build_transport spi
 build_transport usb
 # Same compatibility matrix for QSPI as all other host transports.
-build_transport spi_hd
 # Unified multi-adapter output must satisfy the same kernel matrix.
 build_transport hosted
 

@@ -74,7 +74,7 @@ class AuditModuleTests(unittest.TestCase):
                 return "   12: 00000000 0 NOTYPE GLOBAL DEFAULT UND __aeabi_uldivmod\n"
             return self.fake_command(args)
         with patch.object(mod, "command", division):
-            errors = mod.audit_one(self.root, "spi_hd", "6.1.184", "arm")
+            errors = mod.audit_one(self.root, "spi", "6.1.184", "arm")
         self.assertTrue(any("__aeabi_uldivmod" in e for e in errors))
 
     def test_native_x86_does_not_receive_arm_undefined_symbol_policy(self):
@@ -85,7 +85,7 @@ class AuditModuleTests(unittest.TestCase):
                 return "6.12.105 SMP\n"
             return self.fake_command(args)
         with patch.object(mod, "command", x86):
-            self.assertEqual(mod.audit_one(self.root, "spi_hd", "6.12.105", "x86"), [])
+            self.assertEqual(mod.audit_one(self.root, "spi", "6.12.105", "x86"), [])
 
     def test_cli_nonzero_and_machine_readelf_errors(self):
         # The directory is intentionally not an ELF: real readelf must reject

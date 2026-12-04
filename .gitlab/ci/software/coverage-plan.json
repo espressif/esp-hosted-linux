@@ -42,7 +42,7 @@
     },
     "spi_hd": {
       "source": "host/spi_hd/esp_spi_hd.c",
-      "build": "esp32_spi_hd.ko",
+      "build": "esp32_spi.ko",
       "planned": [
         "sio_qio_phases",
         "bpw_limits",

@@ -3,11 +3,11 @@
 # Capture transport configuration and existing logs without changing the device.
 set -euo pipefail
 
-module_path=/sys/module/esp32_spi_hd
+module_path=/sys/module/esp32_spi
 output=${1:-qspi-debug-$(date -u +%Y%m%dT%H%M%SZ)}
 kernel_log=${2:-}
 if [[ ! -d "$module_path" ]]; then
-    echo 'esp32_spi_hd is not loaded.' >&2
+    echo 'esp32_spi is not loaded.' >&2
     exit 1
 fi
 mkdir -- "$output"
@@ -18,7 +18,7 @@ mkdir -- "$output"
     if [[ -r /sys/firmware/devicetree/base/model ]]; then
         tr '\0' '\n' </sys/firmware/devicetree/base/model
     fi
-    modinfo esp32_spi_hd 2>/dev/null || true
+    modinfo esp32_spi 2>/dev/null || true
     for attribute in version srcversion taint coresize initsize; do
         [[ -r "$module_path/$attribute" ]] || continue
         printf '%s=' "$attribute"
@@ -42,7 +42,9 @@ fi
 for device in /sys/bus/spi/devices/*; do
     [[ -L "$device/driver" ]] || continue
     driver=$(readlink -f "$device/driver")
-    [[ ${driver##*/} == esp_spi_hd ]] || continue
+    [[ ${driver##*/} == esp_spi ]] || continue
+    [[ -r "$device/of_node/compatible" ]] || continue
+    tr '\0' '\n' <"$device/of_node/compatible" | grep -qx espressif,esp32-spi-hd || continue
     name=${device##*/}
     controller=$(dirname "$(readlink -f "$device")")
     {

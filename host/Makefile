@@ -18,8 +18,8 @@ endif
 # Transport/module selection. "hosted" is the unified multi-adapter driver
 # including full-duplex SPI, SPI-HD/QSPI, SDIO and USB.
 target ?= sdio
-ifneq ($(filter $(target),spi sdio usb spi_hd hosted),$(target))
-$(error Unsupported transport target=$(target); use spi/sdio/usb/spi_hd/hosted)
+ifneq ($(filter $(target),spi sdio usb hosted),$(target))
+$(error Unsupported transport target=$(target); use spi/sdio/usb/hosted)
 endif
 ifeq ($(target),hosted)
     MODULE_NAME := esp_hosted
@@ -29,7 +29,7 @@ endif
 
 # Device Tree overlay compiler and generated Raspberry Pi SPI overlays.
 DTC ?= dtc
-SPI_DTBOS := spidev_disabler.dtbo overlays/esp32-spi.dtbo overlays/esp32-spi-rpi3b-plus.dtbo overlays/esp32-spi-hd-rpi5.dtbo
+SPI_DTBOS := spidev_disabler.dtbo overlays/esp32-spi.dtbo overlays/esp32-spi-rpi3b-plus.dtbo overlays/esp32-spi-hd-rpi5.dtbo overlays/esp32-spi-gpio.dtbo
 SDIO_DTBOS := overlays/esp32-sdio-pwrseq.dtbo
 
 # AP/debug feature defines belong in ccflags-y so every supported kbuild
@@ -54,20 +54,15 @@ ifneq ($(filter sdio hosted,$(target)),)
 endif
 
 ifneq ($(filter spi hosted,$(target)),)
-    ccflags-y += -DESP_BUILD_SPI
-    ccflags-y += -I$(src)/spi
-    module_objects += spi/esp_spi.o
+    ccflags-y += -DESP_BUILD_SPI -DESP_BUILD_SPI_HD
+    ccflags-y += -I$(src)/spi -I$(src)/spi_hd
+    module_objects += spi/esp_spi_driver.o spi/esp_spi.o spi_hd/esp_spi_hd.o
 endif
 
 ifneq ($(filter usb hosted,$(target)),)
     ccflags-y += -DESP_BUILD_USB
     ccflags-y += -I$(src)/usb
     module_objects += usb/esp_usb.o
-endif
-
-ifneq ($(filter spi_hd hosted,$(target)),)
-    ccflags-y += -I$(src)/spi_hd -DESP_BUILD_SPI_HD
-    module_objects += spi_hd/esp_spi_hd.o
 endif
 
 # Common source files
@@ -107,6 +102,9 @@ overlays/esp32-spi-hd-rpi5.dtbo: overlays/esp32-spi-hd-rpi5.dts
 	$(DTC) -@ -I dts -O dtb -o $@ $<
 
 overlays/esp32-spi-rpi3b-plus.dtbo: overlays/esp32-spi-rpi3b-plus.dts
+	$(DTC) -@ -I dts -O dtb -o $@ $<
+
+overlays/esp32-spi-gpio.dtbo: overlays/esp32-spi-gpio.dts
 	$(DTC) -@ -I dts -O dtb -o $@ $<
 
 overlays/esp32-sdio-pwrseq.dtbo: overlays/esp32-sdio-pwrseq.dts

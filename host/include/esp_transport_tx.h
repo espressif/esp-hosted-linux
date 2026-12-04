@@ -133,7 +133,7 @@ static inline void esp_purge_tx_queue(struct esp_adapter *adapter,
 			const struct esp_payload_header *header = (const void *)skb->data;
 
 			if (header->if_type == ESP_TEST_IF)
-				esp_raw_tp_tx_failed(adapter, 1);
+				esp_raw_tp_tx_failed_run(adapter, esp_raw_tp_skb_run_id(skb), 1);
 		}
 #endif
 		dev_kfree_skb_any(skb);

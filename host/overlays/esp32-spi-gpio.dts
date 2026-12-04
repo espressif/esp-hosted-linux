@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Boot-time runtime-only GPIO SPI. Select instead of hardware SPI0.
+ * Match the ESP firmware SPI mode; verify pin ownership and board wiring.
+ */
+/dts-v1/;
+/plugin/;
+
+/ {
+	compatible = "brcm,bcm2835";
+
+	fragment@0 {
+		target = <&spi0>;
+		__overlay__ { status = "disabled"; };
+	};
+
+	fragment@1 {
+		target-path = "/";
+		__overlay__ {
+			esp_hosted_spi_gpio {
+				compatible = "spi-gpio";
+				#address-cells = <1>;
+				#size-cells = <0>;
+				sck-gpios = <&gpio 11 0>;
+				mosi-gpios = <&gpio 10 0>;
+				miso-gpios = <&gpio 9 0>;
+				cs-gpios = <&gpio 8 1>;
+				num-chipselects = <1>;
+				status = "okay";
+
+				esp_spi: esp_spi@0 {
+					compatible = "espressif,esp32-spi";
+					reg = <0>;
+					spi-max-frequency = <1000000>;
+					spi-cpol;
+					reset-gpios = <&gpio 6 1>;
+					handshake-gpios = <&gpio 22 0>;
+					data-ready-gpios = <&gpio 27 0>;
+					status = "okay";
+				};
+			};
+		};
+	};
+
+	__overrides__ {
+		runtime_cpol = <&esp_spi>,"spi-cpol?";
+		runtime_cpha = <&esp_spi>,"spi-cpha?";
+		resetgpio = <&esp_spi>,"reset-gpios:4";
+		handshakegpio = <&esp_spi>,"handshake-gpios:4";
+		datareadygpio = <&esp_spi>,"data-ready-gpios:4";
+		max_frequency = <&esp_spi>,"spi-max-frequency:0";
+	};
+};

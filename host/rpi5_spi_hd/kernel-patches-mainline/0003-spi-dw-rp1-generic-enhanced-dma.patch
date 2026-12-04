@@ -1,0 +1,404 @@
+spi: dw: add RP1 generic enhanced-message adapter and DMA clock gate
+
+Use upstream frame configuration and the shared mapped-SG DMA executor.
+Validate command/address/dummy/data phases at CS boundaries. Gate native
+SER until the DMA engine has populated the TX FIFO; retain the complete
+mapped payload. Admit only the identified RP1 SPI/DMA integration and
+leave stretch-dependent upstream mem_ops disabled when stretching is absent.
+
+diff --git a/drivers/spi/spi-dw-core.c b/drivers/spi/spi-dw-core.c
+--- a/drivers/spi/spi-dw-core.c
++++ b/drivers/spi/spi-dw-core.c
+@@ -10,5 +10,7 @@
+ #include <linux/dma-mapping.h>
+ #include <linux/interrupt.h>
++#include <linux/iopoll.h>
++#include <linux/version.h>
+ #include <linux/module.h>
+ #include <linux/preempt.h>
+ #include <linux/highmem.h>
+@@ -426,7 +428,7 @@
+ 		cr0 &= ~DW_HSSI_CTRLR0_SPI_FRF_MASK;
+ 		cr0 |= FIELD_PREP(DW_HSSI_CTRLR0_SPI_FRF_MASK,
+ 				  cfg->spi_frf);
+-	} else if (dw_spi_ver_is_ge(dws, PSSI, 400A)) {
++	} else if (dw_spi_ver_is_ge(dws, PSSI, 400A) || dws->rp1_enh) {
+ 		cr0 &= ~DW_PSSI_CTRLR0_SPI_FRF_MASK;
+ 		cr0 |= FIELD_PREP(DW_PSSI_CTRLR0_SPI_FRF_MASK,
+ 				  cfg->spi_frf);
+@@ -457,7 +459,7 @@
+ 	}
+ 
+ 	if (enh_cfg) {
+-		cr0 = DW_SPI_ENH_CTRLR0_CLK_STRETCH_EN;
++		cr0 = dws->rp1_enh ? 0 : DW_SPI_ENH_CTRLR0_CLK_STRETCH_EN;
+ 		cr0 |= FIELD_PREP(DW_SPI_ENH_CTRLR0_WAIT_CYCLE_MASK, enh_cfg->wait_c);
+ 		cr0 |= FIELD_PREP(DW_SPI_ENH_CTRLR0_INST_L_MASK, enh_cfg->inst_l);
+ 		cr0 |= FIELD_PREP(DW_SPI_ENH_CTRLR0_ADDR_L_MASK, enh_cfg->addr_l);
+@@ -559,6 +561,232 @@
+ 	return 0;
+ }
+ 
++/*
++ * Collect a single command/address/dummy/data frame, respecting CS
++ * boundaries. Validate all phases before acknowledging any prefix.
++ * The generic SPI core retains message, CS and DMA-map ownership.
++ */
++static int dw_spi_enh_collect(struct dw_spi *dws, struct spi_transfer *first)
++{
++	struct spi_transfer *data = first, *p;
++	struct list_head *head = &dws->host->cur_msg->transfers;
++	struct dw_spi_enh_cfg ecfg = {0};
++	u32 inst = 0, addr = 0;
++	unsigned int controls = 0, i, width, dummy_width = 0;
++	bool dummy = false;
++
++	while (!data->cs_change && !list_is_last(&data->transfer_list, head))
++		data = list_next_entry(data, transfer_list);
++
++	width = data->rx_buf ? data->rx_nbits : data->tx_nbits;
++	if (width <= SPI_NBITS_SINGLE)
++		return 0;
++	if (!dws->rp1_enh || width != SPI_NBITS_QUAD ||
++	    !(dws->host->mode_bits & (data->rx_buf ? SPI_RX_QUAD : SPI_TX_QUAD)) ||
++	    first == data || (!!data->tx_buf == !!data->rx_buf) ||
++	    !data->len || data->word_delay.value || data->cs_off ||
++	    (data->bits_per_word != 8 && data->bits_per_word != 32) ||
++	    data->len % roundup_pow_of_two(DIV_ROUND_UP(data->bits_per_word, BITS_PER_BYTE)))
++		return -EOPNOTSUPP;
++
++	for (p = first; p != data; p = list_next_entry(p, transfer_list)) {
++		const u8 *buf = p->tx_buf;
++		unsigned int lanes = p->tx_nbits ?: SPI_NBITS_SINGLE;
++
++		if (!buf || p->rx_buf || !p->len || p->bits_per_word != 8 ||
++		    p->speed_hz != data->speed_hz || p->cs_change || p->cs_off ||
++		    p->delay.value || p->word_delay.value || dummy)
++			return -EOPNOTSUPP;
++		if (p->dummy_data) {
++			if (!controls || (lanes != 1 && lanes != width) ||
++			    p->len > FIELD_MAX(DW_SPI_ENH_CTRLR0_WAIT_CYCLE_MASK) *
++				     lanes / BITS_PER_BYTE)
++				return -EOPNOTSUPP;
++			ecfg.wait_c = p->len * BITS_PER_BYTE / lanes;
++			dummy_width = lanes;
++			dummy = true;
++		} else if (!controls) {
++			if (lanes != 1 || p->len > 2)
++				return -EOPNOTSUPP;
++			ecfg.inst_l = p->len == 1 ? DW_SPI_ENH_CTRLR0_INST_L_INST_L8 :
++						   DW_SPI_ENH_CTRLR0_INST_L_INST_L16;
++			for (i = 0; i < p->len; i++)
++				inst = (inst << 8) | buf[i];
++			controls = 1;
++		} else if (controls == 1) {
++			if ((lanes != 1 && lanes != width) || p->len > sizeof(addr))
++				return -EOPNOTSUPP;
++			ecfg.addr_l = p->len * 2;
++			if (lanes == width)
++				ecfg.trans_t = DW_SPI_ENH_CTRLR0_TRANS_TYPE_TT1;
++			for (i = 0; i < p->len; i++)
++				addr = (addr << 8) | buf[i];
++			controls = 2;
++		} else {
++			return -EOPNOTSUPP;
++		}
++	}
++
++	/* WAIT_CYCLES are receive-only on this integration. Encode supported
++	 * single-lane TX dummy clocks in the address word, as in the legacy
++	 * controller. Do not silently remove or change requested clocks.
++	 */
++	if (data->tx_buf && ecfg.wait_c) {
++		if (dummy_width != 1 || ecfg.trans_t != DW_SPI_ENH_CTRLR0_TRANS_TYPE_TT0 ||
++		    (ecfg.wait_c & 3) || ecfg.addr_l * 4 + ecfg.wait_c > 32)
++			return -EOPNOTSUPP;
++		addr = ecfg.wait_c == 32 ? 0 : addr << ecfg.wait_c;
++		ecfg.addr_l += ecfg.wait_c / 4;
++		ecfg.wait_c = 0;
++		controls = 2;
++	}
++
++	dws->enh_data = data;
++	dws->enh_msg_cfg = ecfg;
++	dws->enh_inst = inst;
++	dws->enh_addr = addr;
++	dws->enh_ctrl_len = controls;
++	return 1;
++}
++
++/* RP1: start DMA while native SER is gated, and wait for FIFO occupancy
++ * before releasing clocks. DMA owns the complete payload, not a trimmed SG.
++ */
++static int dw_spi_enh_start(struct dw_spi *dws)
++{
++	u32 level;
++	int ret;
++
++	if (dws->tx_dir) {
++		ret = read_poll_timeout_atomic(dw_readl, level,
++				level >= dws->enh_prime_level, 1, 1000, false,
++				dws, DW_SPI_TXFLR);
++		if (ret) {
++			dev_err(&dws->host->dev, "enhanced DMA prefill timeout: %u/%u\n",
++				level, dws->enh_prime_level);
++			return ret;
++		}
++		dev_dbg(&dws->host->dev, "enhanced DMA prefill: %u/%u\n",
++			level, dws->fifo_len);
++	} else {
++		/* RP1 RX descriptor arm interval inherited from legacy path. */
++		udelay(5);
++	}
++	dw_writel(dws, DW_SPI_SER, dws->enh_ser);
++	return 0;
++}
++
++static int dw_spi_enh_transfer(struct dw_spi *dws, struct spi_device *spi,
++			       struct spi_transfer *xfer)
++{
++	struct dw_spi_cfg cfg = {
++		.dfs = xfer->bits_per_word,
++		.freq = xfer->speed_hz,
++		.spi_frf = DW_SPI_CTRLR0_SPI_FRF_QUAD_SPI,
++		.tmode = xfer->tx_buf ? DW_SPI_CTRLR0_TMOD_TO : DW_SPI_CTRLR0_TMOD_RO,
++	};
++	struct sg_table *sgt = xfer->tx_buf ? &xfer->tx_sg : &xfer->rx_sg;
++	unsigned int words, txburst, rxburst, burst;
++	u32 status;
++	int ret = 0;
++
++	dws->enh_data = NULL;
++	dws->n_bytes = roundup_pow_of_two(DIV_ROUND_UP(xfer->bits_per_word, BITS_PER_BYTE));
++	words = xfer->len / dws->n_bytes;
++	dws->tx_dir = !!xfer->tx_buf;
++	dws->tx = (void *)xfer->tx_buf;
++	dws->rx = xfer->rx_buf;
++	dws->tx_len = dws->tx_dir ? words : 0;
++	dws->rx_len = dws->tx_dir ? 0 : words;
++/* The SPI core moved DMA mapping ownership from message to transfer. */
++#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 11, 0)
++	dws->dma_mapped = dws->host->can_dma &&
++		dws->host->can_dma(dws->host, spi, xfer) &&
++		dws->host->cur_msg_mapped;
++#else
++	dws->dma_mapped = spi_xfer_is_dma_mapped(dws->host, spi, xfer);
++#endif
++	cfg.ndf = words;
++
++	if (words > DW_SPI_NDF_MASK + 1 || dws->enh_ctrl_len >= dws->fifo_len ||
++	    (!dws->dma_mapped && (dws->tx_dir ?
++	     words + dws->enh_ctrl_len > dws->fifo_len : words > dws->fifo_len)))
++		return -EOPNOTSUPP;
++	if (dws->dma_mapped && (!dws->dma_ops || !dws->dma_ops->dma_enh_run ||
++	    !sgt->nents || (dws->dma_sg_burst && sgt->nents > dws->dma_sg_burst)))
++		return -EOPNOTSUPP;
++
++	dws->enh_ser = dw_readl(dws, DW_SPI_SER);
++	if (!dws->enh_ser)
++		return -EOPNOTSUPP;
++
++	/* Establish the idle clock and load every control before wire activity. */
++	dw_writel(dws, DW_SPI_SER, 0);
++	dw_spi_enable_chip(dws, 0);
++	dw_spi_update_config(dws, spi, &cfg, &dws->enh_msg_cfg);
++	xfer->effective_speed_hz = dws->current_freq;
++	dw_spi_mask_intr(dws, 0xff);
++	dw_readl(dws, DW_SPI_ICR);
++	dw_spi_enable_chip(dws, 1);
++	dw_write_io_reg(dws, DW_SPI_DR, dws->enh_inst);
++	if (dws->enh_ctrl_len == 2)
++		dw_write_io_reg(dws, DW_SPI_DR, dws->enh_addr);
++
++	if (dws->dma_mapped) {
++		txburst = dws->txburst;
++		rxburst = dws->rxburst;
++		burst = min_t(unsigned int, 8, dws->fifo_len - dws->enh_ctrl_len);
++		if (dws->tx_dir)
++			dws->txburst = min(txburst, burst);
++		else if (dws->n_bytes == 1)
++			dws->rxburst = min(rxburst, burst);
++		if (!dws->txburst || !dws->rxburst) {
++			ret = -EINVAL;
++		} else {
++			dw_writel(dws, DW_SPI_DMATDLR, dws->fifo_len - dws->txburst);
++			dw_writel(dws, DW_SPI_DMARDLR, dws->rxburst - 1);
++			dws->enh_prime_level = min(words + dws->enh_ctrl_len,
++						  dws->fifo_len - dws->txburst + 1);
++			ret = dws->dma_ops->dma_enh_mem_setup(dws);
++			if (!ret)
++				ret = dws->dma_ops->dma_enh_run(dws, sgt, xfer,
++							       dw_spi_enh_start);
++		}
++		dws->txburst = txburst;
++		dws->rxburst = rxburst;
++		dw_writel(dws, DW_SPI_DMATDLR, txburst);
++		dw_writel(dws, DW_SPI_DMARDLR, rxburst - 1);
++	} else {
++		if (dws->tx_dir)
++			dw_writer(dws);
++		dw_writel(dws, DW_SPI_SER, dws->enh_ser);
++		if (!dws->tx_dir) {
++			ret = read_poll_timeout_atomic(dw_readl, status,
++					status >= words, 1, 1000, false,
++					dws, DW_SPI_RXFLR);
++			if (!ret)
++				dw_reader(dws);
++		}
++		if (!ret)
++			ret = read_poll_timeout_atomic(dw_readl, status,
++					(status & (DW_SPI_SR_BUSY | DW_SPI_SR_TF_EMPT)) ==
++					DW_SPI_SR_TF_EMPT, 1, 1000, false, dws, DW_SPI_SR);
++		if (!ret)
++			ret = dw_spi_check_status(dws, true);
++	}
++
++	if (ret) {
++		/* No partial frame may escape if descriptor setup/prefill failed. */
++		dw_spi_enable_chip(dws, 0);
++		dw_writel(dws, DW_SPI_SER, 0);
++		dw_spi_enable_chip(dws, 1);
++	} else {
++		dws->tx_len = 0;
++		dws->rx_len = 0;
++	}
++	return ret;
++}
++
+ static int dw_spi_transfer_one(struct spi_controller *host,
+ 			       struct spi_device *spi,
+ 			       struct spi_transfer *transfer)
+@@ -573,4 +801,19 @@
+ 	int buswidth;
+ 	int ret;
+ 
++	if (dws->rp1_enh) {
++		if (list_is_first(&transfer->transfer_list, &host->cur_msg->transfers))
++			dws->enh_data = NULL;
++		if (!dws->enh_data) {
++			ret = dw_spi_enh_collect(dws, transfer);
++			if (ret < 0)
++				return ret;
++		}
++		if (dws->enh_data)
++			return transfer == dws->enh_data ?
++				dw_spi_enh_transfer(dws, spi, transfer) : 0;
++	}
++	if (transfer->tx_nbits > 1 || transfer->rx_nbits > 1)
++		return -EOPNOTSUPP;
++
+ 	dws->dma_mapped = 0;
+@@ -629,6 +872,7 @@
+ {
+ 	struct dw_spi *dws = spi_controller_get_devdata(host);
+ 
++	dws->enh_data = NULL;
+ 	if (dws->dma_mapped)
+ 		dws->dma_ops->dma_stop(dws);
+ 
+@@ -1230,7 +1474,7 @@
+ 
+ 	if (dw_spi_ver_is_ge(dws, HSSI, 103A))
+ 		frf_shift = __bf_shf(DW_HSSI_CTRLR0_SPI_FRF_MASK);
+-	else if (dw_spi_ver_is_ge(dws, PSSI, 400A))
++	else if (dw_spi_ver_is_ge(dws, PSSI, 400A) || dws->rp1_enh)
+ 		frf_shift = __bf_shf(DW_PSSI_CTRLR0_SPI_FRF_MASK);
+ 	else
+ 		return 0;
+@@ -1268,7 +1512,10 @@
+ 		 * If clock stretching is not enabled then do not use
+ 		 * enhanced mode.
+ 		 */
+-		mode = 0;
++		/* RP1 has a separate, bounded generic-message DMA start path.
++		 * Do not enable the upstream stretch-dependent mem_ops engine.
++		 */
++		mode = dws->rp1_enh ? mode & (SPI_TX_QUAD | SPI_RX_QUAD) : 0;
+ 		goto disable_enh;
+ 	}
+ 
+diff --git a/drivers/spi/spi-dw-dma.c b/drivers/spi/spi-dw-dma.c
+--- a/drivers/spi/spi-dw-dma.c
++++ b/drivers/spi/spi-dw-dma.c
+@@ -286,12 +286,20 @@
+ {
+ 	struct dw_spi *dws = spi_controller_get_devdata(host);
+ 	enum dma_slave_buswidth dma_bus_width;
++	unsigned int nbytes = roundup_pow_of_two(DIV_ROUND_UP(xfer->bits_per_word, BITS_PER_BYTE));
++	unsigned int fifo_words = dws->fifo_len;
+ 
+-	if (xfer->len <= dws->fifo_len)
++	if (!nbytes)
+ 		return false;
+-
+-	dma_bus_width = dw_spi_dma_convert_width(dws->n_bytes);
++	if (dws->rp1_enh && xfer->tx_nbits > 1) {
++		if (fifo_words <= 2)
++			return false;
++		fifo_words -= 2;
++	}
++	if (xfer->len <= fifo_words * nbytes)
++		return false;
+ 
++	dma_bus_width = dw_spi_dma_convert_width(nbytes);
+ 	return dws->dma_addr_widths & BIT(dma_bus_width);
+ }
+ 
+diff --git a/drivers/spi/spi-dw.h b/drivers/spi/spi-dw.h
+--- a/drivers/spi/spi-dw.h
++++ b/drivers/spi/spi-dw.h
+@@ -196,6 +196,12 @@
+ 
+ struct dw_spi {
+ 	struct spi_controller	*host;
++	bool rp1_enh;
++	struct spi_transfer *enh_data;
++	struct dw_spi_enh_cfg enh_msg_cfg;
++	u32 enh_inst, enh_addr, enh_ser;
++	u8 enh_ctrl_len;
++	u32 enh_prime_level;
+ 
+ 	u32			ip;		/* Synopsys DW SSI IP-core ID */
+ 	u32			ver;		/* Synopsys component version */
+diff --git a/drivers/spi/spi-dw-mmio.c b/drivers/spi/spi-dw-mmio.c
+--- a/drivers/spi/spi-dw-mmio.c
++++ b/drivers/spi/spi-dw-mmio.c
+@@ -211,9 +211,38 @@
+ 	return 0;
+ }
+ 
++static bool dw_spi_rp1_dma_provider(struct device_node *np,
++				     struct device_node *clock, const char *name)
++{
++	struct of_phandle_args dma;
++	struct device_node *dma_clock;
++	bool matches;
++	int index;
++
++	index = of_property_match_string(np, "dma-names", name);
++	if (index < 0 || of_parse_phandle_with_args(np, "dmas", "#dma-cells",
++						    index, &dma))
++		return false;
++	dma_clock = of_parse_phandle(dma.np, "clocks", 0);
++	matches = dma_clock == clock &&
++		  of_device_is_compatible(dma.np, "snps,axi-dma-1.01a");
++	of_node_put(dma_clock);
++	of_node_put(dma.np);
++	return matches;
++}
++
+ static int dw_spi_pssi_init(struct platform_device *pdev,
+ 			    struct dw_spi_mmio *dwsmmio)
+ {
++	struct device_node *np = pdev->dev.of_node;
++	struct device_node *clock = of_parse_phandle(np, "clocks", 0);
++
++	if (clock && of_device_is_compatible(clock, "raspberrypi,rp1-clocks") &&
++	    dw_spi_rp1_dma_provider(np, clock, "tx") &&
++	    dw_spi_rp1_dma_provider(np, clock, "rx"))
++		dwsmmio->dws.rp1_enh = true;
++	of_node_put(clock);
++
+ 	dw_spi_dma_setup_generic(&dwsmmio->dws);
+ 
+ 	return 0;

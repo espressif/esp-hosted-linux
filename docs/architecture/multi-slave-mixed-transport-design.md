@@ -2,8 +2,10 @@
 
 The unified Linux module binds any number of supported physical ESP devices,
 subject to controller, kernel and system resource limits. Full-duplex SPI,
-SPI-HD/QSPI, SDIO and USB may coexist. Standalone module targets remain
-available for deployments using one transport.
+SPI-HD SIO/DIO/QSPI, SDIO and USB may coexist in arbitrary combinations and
+counts. There is no fixed adapter limit, no one-device-per-bus restriction,
+and no mutually exclusive FD/HD or HD lane selection. A transport-specific
+module has the same multi-device binding semantics within its bus family.
 
 ## Ownership
 
@@ -95,7 +97,7 @@ adapter-qualified. Compatibility module parameters must not silently select
 an arbitrary device when several bindings are present. Both unified and standalone modules may bind more than one device, so all
 reject insertion-time `ota_file=`. Use the device's `esp_hosted_ota_path`
 attribute; the legacy runtime module parameter requires exactly one ready
-binding. A queued path is consumed during the next BOOT reconstruction. `clockspeed=` is the shared initial-clock
+binding. A queued path is consumed during the next BOOT reconstruction. `clockspeed=` is the shared host-clock ceiling
 default; `spi_clockspeed=`, `spi_hd_clockspeed=` and `sdio_clockspeed=`
 override it per transport. A binding quarantined for a duplicate physical
 identity no longer counts as a live device. RCP file descriptors
@@ -103,8 +105,9 @@ and queued completions remain fenced to their original endpoint incarnation.
 Per-device management uses sysfs; the historical global debugfs version and
 log-level files are retained.
 
-Build `target=hosted` for the unified module; the existing `spi`, `spi_hd`,
-`sdio` and `usb` targets produce standalone modules. Do not bind two driver
+Build `target=hosted` for the unified module; `spi`, `sdio` and `usb`
+produce standalone modules. FD and HD share one Linux SPI driver and match
+their existing Device Tree compatibles; each binding owns its own context. Do not bind two driver
 modules to the same physical device.
 
 ## Resource and performance constraints

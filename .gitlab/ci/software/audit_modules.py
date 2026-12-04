@@ -9,7 +9,7 @@ import subprocess
 import sys
 import xml.etree.ElementTree as ET
 
-TRANSPORTS = ("sdio", "spi", "usb", "spi_hd", "hosted")
+TRANSPORTS = ("sdio", "spi", "usb", "hosted")
 MACHINES = {
     "x86": ("Advanced Micro Devices X86-64", "Intel 80386"),
     "arm": ("ARM",),

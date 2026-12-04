@@ -10,6 +10,8 @@
 #define SPIHD_CMD_WR_END                0x07
 #define SPIHD_CMD_INT0                  0x08
 #define SPIHD_CMD_INT1                  0x09
+#define SPIHD_DIO_MASK                  0x50
+#define SPIHD_DIO_DATA_ONLY_MASK        0x10
 #define SPIHD_QIO_MASK                  0xA0
 #define SPIHD_QIO_DATA_ONLY_MASK        0x20
 

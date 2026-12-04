@@ -152,6 +152,7 @@ enum ESP_EXT_CAPABILITIES {
 	ESP_EXT_CAP_RCP_AVAILABLE = (1u << 15),
 	/* Firmware can append host-provided IEs to active-scan probe requests. */
 	ESP_EXT_CAP_SCAN_IE = (1u << 16),
+	ESP_EXT_CAP_RAW_TP_FINITE = (1u << 22),
 };
 
 #define ESP_EXT_CAP_RCP_ANY (ESP_EXT_CAP_RCP | ESP_EXT_CAP_RCP_AVAILABLE)
@@ -397,6 +398,13 @@ struct raw_tp_packet {
 struct cmd_raw_tp {
 	struct command_header header;
 	uint32_t   run_id;
+} __packed;
+
+/* Optional, capability-gated extension; legacy command stays unchanged. */
+#define ESP_RAW_TP_MAX_FRAMES 1000000U
+struct cmd_raw_tp_finite {
+	struct cmd_raw_tp base;
+	uint32_t frame_count;
 } __packed;
 
 struct cmd_mgmt_tx {

@@ -2082,13 +2082,13 @@ static bool sdio_cmd_is_current(struct esp_adapter *adapter, u8 cmd_code,
 
 static void sdio_fail_abandoned_cmd(struct esp_adapter *adapter, bool has_cmd,
 				    u8 cmd_code, u16 cmd_seq, int error,
-				    u8 stateful_mask, u32 raw_tp_frames)
+				    u8 stateful_mask, u32 raw_tp_frames, u32 raw_tp_run_id)
 {
 	if (!adapter)
 		return;
 #if TEST_RAW_TP
 	if (raw_tp_frames)
-		esp_raw_tp_tx_failed(adapter, raw_tp_frames);
+		esp_raw_tp_tx_failed_run(adapter, raw_tp_run_id, raw_tp_frames);
 #endif
 	if (has_cmd && sdio_cmd_is_current(adapter, cmd_code, cmd_seq))
 		esp_cmd_transport_failed(adapter, cmd_code, cmd_seq, error);
@@ -2184,7 +2184,7 @@ static int tx_process(void *data)
 		aggr_frames = 0;
 		raw_tp_frames = 0;
 		raw_tp_run_id = 0;
-		raw_tp_first_seq = esp_raw_tp_tx_seq_get(context->adapter);
+		raw_tp_first_seq = 0;
 		aggr_has_cmd = false;
 		aggr_stateful_mask = 0;
 		aggr_cmd_code = 0;
@@ -2288,6 +2288,14 @@ static int tx_process(void *data)
 				}
 				continue;
 			}
+			/* Never combine raw frames from different runs under one completion. */
+#if TEST_RAW_TP
+			if (payload_header->if_type == ESP_TEST_IF && raw_tp_frames &&
+			    esp_raw_tp_skb_run_id(tx_skb) != raw_tp_run_id) {
+				spin_unlock_irqrestore(&context->tx_q[prio].lock, qflags);
+				break;
+			}
+#endif
 			len_to_send = (frame_len + 3) & ~3;
 			flush_after_pkt = esp_tx_get_cmd_info(tx_skb, &aggr_cmd_code,
 					&aggr_cmd_seq) ||
@@ -2359,9 +2367,10 @@ static int tx_process(void *data)
 					struct raw_tp_packet *tp_pkt =
 						(struct raw_tp_packet *)(aggr_buf + aggr_len + offset);
 					raw_tp_run_id = esp_wire_le32_to_cpu(tp_pkt->run_id);
+					if (!raw_tp_frames)
+						raw_tp_first_seq = esp_wire_le32_to_cpu(tp_pkt->seq);
 				}
-				esp_raw_tp_set_seq(aggr_header,
-					raw_tp_first_seq + raw_tp_frames);
+				/* The producer's sequence and payload remain immutable. */
 				if (adapter->capabilities & ESP_CHECKSUM_ENABLED) {
 					aggr_header->checksum = 0;
 					aggr_header->checksum = esp_wire_cpu_to_le16(compute_checksum(
@@ -2478,7 +2487,7 @@ static int tx_process(void *data)
 		if (kthread_should_stop()) {
 			sdio_fail_abandoned_cmd(adapter, aggr_has_cmd,
 					aggr_cmd_code, aggr_cmd_seq, -ESHUTDOWN,
-					aggr_stateful_mask, raw_tp_frames);
+					aggr_stateful_mask, raw_tp_frames, raw_tp_run_id);
 			break;
 		}
 		if (drop_stale_cmd) {
@@ -2487,7 +2496,7 @@ static int tx_process(void *data)
 				jiffies_to_msecs(jiffies - credit_wait_start),
 				buf_needed, credit_available);
 			sdio_fail_abandoned_cmd(adapter, false, 0, 0, -ETIMEDOUT,
-					aggr_stateful_mask, raw_tp_frames);
+					aggr_stateful_mask, raw_tp_frames, raw_tp_run_id);
 			context->buf_available = 0;
 			continue;
 		}
@@ -2497,7 +2506,7 @@ static int tx_process(void *data)
 			sdio_fail_abandoned_cmd(adapter, aggr_has_cmd,
 					aggr_cmd_code, aggr_cmd_seq,
 					ret < 0 ? ret : -EIO,
-					aggr_stateful_mask, raw_tp_frames);
+					aggr_stateful_mask, raw_tp_frames, raw_tp_run_id);
 			context->buf_available = 0;
 			continue;
 		}
@@ -2527,7 +2536,7 @@ static int tx_process(void *data)
 			/* The credit cache was reserved above, but this aggregate is not
 			 * written. Force the next TX to refresh authoritative TOKEN state. */
 			sdio_fail_abandoned_cmd(adapter, false, 0, 0, -EIO,
-					aggr_stateful_mask, raw_tp_frames);
+					aggr_stateful_mask, raw_tp_frames, raw_tp_run_id);
 			context->buf_available = 0;
 			continue;
 		}
@@ -2542,7 +2551,7 @@ static int tx_process(void *data)
 			sdio_fail_abandoned_cmd(adapter, aggr_has_cmd,
 					aggr_cmd_code, aggr_cmd_seq,
 					kthread_should_stop() ? -ESHUTDOWN : -EIO,
-					aggr_stateful_mask, raw_tp_frames);
+					aggr_stateful_mask, raw_tp_frames, raw_tp_run_id);
 			context->buf_available = 0;
 			continue;
 		}
@@ -2550,7 +2559,7 @@ static int tx_process(void *data)
 		if (!context->func) {
 			sdio_fail_abandoned_cmd(adapter, aggr_has_cmd,
 					aggr_cmd_code, aggr_cmd_seq, -ENODEV,
-					aggr_stateful_mask, raw_tp_frames);
+					aggr_stateful_mask, raw_tp_frames, raw_tp_run_id);
 			context->buf_available = 0;
 			continue;
 		}
@@ -2567,7 +2576,7 @@ static int tx_process(void *data)
 			atomic_set(&context->tx_in_flight, 0);
 			sdio_fail_abandoned_cmd(adapter, aggr_has_cmd,
 					aggr_cmd_code, aggr_cmd_seq, -EAGAIN,
-					aggr_stateful_mask, raw_tp_frames);
+					aggr_stateful_mask, raw_tp_frames, raw_tp_run_id);
 			context->buf_available = 0;
 			continue;
 		}
@@ -2603,7 +2612,7 @@ static int tx_process(void *data)
 			/* drop the packet */
 #if TEST_RAW_TP
 			if (raw_tp_frames) {
-				esp_raw_tp_tx_failed(context->adapter, raw_tp_frames);
+				esp_raw_tp_tx_failed_run(context->adapter, raw_tp_run_id, raw_tp_frames);
 				esp_err("RAW_TP_TX_FAILED: first_seq=%u frames=%u "
 					"CMD53_ret=%d\n", raw_tp_first_seq,
 					raw_tp_frames, ret);

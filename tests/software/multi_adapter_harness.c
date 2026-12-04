@@ -64,7 +64,142 @@ struct esp_adapter {
     unsigned long state_flags;
 };
 
+/* Simulate bus-device identities for the actual common SPI frontend.
+ * These callbacks are test doubles; real hardware/IRQ lifetime is not modeled. */
+#define SPI_TX_DUAL (1U << 8)
+#define SPI_TX_QUAD (1U << 9)
+#define SPI_RX_DUAL (1U << 10)
+#define SPI_RX_QUAD (1U << 11)
+typedef uintptr_t kernel_ulong_t;
+struct device { const char *compatible; };
+struct spi_device_id { const char *name; kernel_ulong_t driver_data; };
+struct of_device_id { const char *compatible; const void *data; };
+struct spi_device {
+    struct device dev;
+    const struct spi_device_id *id;
+    unsigned int engine, probes, removes;
+    bool fail_probe;
+};
+static const struct of_device_id *of_match_device(
+    const struct of_device_id *ids, const struct device *dev)
+{
+    if (!dev->compatible)
+        return NULL;
+    for (; ids->compatible; ids++)
+        if (!strcmp(ids->compatible, dev->compatible))
+            return ids;
+    return NULL;
+}
+static const struct spi_device_id *spi_get_device_id(struct spi_device *spi)
+{
+    return spi->id;
+}
+static int probe_engine(struct spi_device *spi, unsigned int engine)
+{
+    assert(!spi->engine);
+    if (spi->fail_probe)
+        return -ENOMEM;
+    spi->engine = engine;
+    spi->probes++;
+    return 0;
+}
+static void remove_engine(struct spi_device *spi, unsigned int engine)
+{
+    assert(spi->engine == engine);
+    spi->engine = 0;
+    spi->removes++;
+}
+static int esp_spi_fd_probe(struct spi_device *spi) { return probe_engine(spi, 1); }
+static int esp_spi_hd_probe(struct spi_device *spi) { return probe_engine(spi, 2); }
+static void esp_spi_fd_remove(struct spi_device *spi) { remove_engine(spi, 1); }
+static void esp_spi_hd_remove(struct spi_device *spi) { remove_engine(spi, 2); }
+
 #include "multi_adapter_extracted.h"
+
+static void test_arbitrary_mixed_bindings(void)
+{
+    /* 16 devices per class, 96 simultaneous logical bindings.
+     * This is a stress sample, not an implementation limit. */
+    enum { CLASSES = 6, COPIES = 16, TOTAL = CLASSES * COPIES };
+    const struct esp_if_ops ops[] = {
+        {.name = "fd"}, {.name = "hd"}, {.name = "sdio"}, {.name = "usb"}
+    };
+    const unsigned int op_index[] = {0, 1, 1, 1, 2, 3};
+    const u8 type[] = {2, 2, 2, 2, 1, 3};
+    const u32 modes[] = {0, 0, SPI_TX_DUAL | SPI_RX_DUAL,
+                         SPI_TX_QUAD | SPI_RX_QUAD};
+    const u8 widths[] = {1, 1, 2, 4};
+    struct esp_adapter adapters[TOTAL] = {0};
+    struct spi_device devices[TOTAL] = {0};
+    unsigned int contexts[TOTAL] = {0};
+    bool alive[TOTAL] = {0};
+
+    /* Interleave classes instead of registering them in transport blocks. */
+    for (unsigned int i = 0; i < TOTAL; i++) {
+        unsigned int c = i % CLASSES;
+        adapters[i].if_context = &contexts[i];
+        adapters[i].if_ops = &ops[op_index[c]];
+        adapters[i].if_type = type[c];
+        adapters[i].state = ESP_CONTEXT_READY;
+        adapters[i].state_flags = BIT(ESP_INIT_DONE);
+        alive[i] = true;
+        if (c < 4) {
+            struct spi_device *spi = &devices[i];
+            /* Alternate DT match and SPI ID fallback for each class. */
+            spi->id = &esp_spi_ids[c != 0];
+            if ((i / CLASSES) % 2 == 0)
+                spi->dev.compatible = esp_spi_of_match[c != 0].compatible;
+            assert(esp_spi_frontend_probe(spi) == 0);
+            assert(spi->engine == (c == 0 ? 1U : 2U));
+            assert(spihd_select_data_lines(modes[c], true, 4) == widths[c]);
+            assert(spihd_select_data_lines(modes[c], false, 4) == widths[c]);
+        }
+    }
+    /* A failed extra probe must not affect already bound peers. */
+    struct spi_device bad = {.id = &esp_spi_ids[1], .fail_probe = true};
+    assert(esp_spi_frontend_probe(&bad) == -ENOMEM);
+    struct spi_device unknown = {0};
+    assert(esp_spi_frontend_probe(&unknown) == -ENODEV);
+
+    for (unsigned int i = 0; i < TOTAL; i++) {
+        for (unsigned int j = 0; j < TOTAL; j++)
+            assert(esp_transport_recovery_bound(&adapters[i], &contexts[j],
+                adapters[j].if_type, adapters[j].if_ops) == (i == j));
+        assert(esp_data_session_ready(&adapters[i]));
+    }
+
+    /* Remove/reprobe one adapter at a time in a different order.
+     * All surviving bindings must remain independently admissible. */
+    for (unsigned int i = 0; i < TOTAL; i += 5) {
+        unsigned int c = i % CLASSES;
+        adapters[i].state_flags |= BIT(ESP_TRANSPORT_REMOVING);
+        if (c < 4)
+            esp_spi_frontend_remove_common(&devices[i]);
+        adapters[i].if_context = NULL;
+        alive[i] = false;
+        for (unsigned int j = 0; j < TOTAL; j++) {
+            assert(esp_transport_recovery_bound(&adapters[j], &contexts[j],
+                adapters[j].if_type, adapters[j].if_ops) == alive[j]);
+            if (alive[j] && j % CLASSES < 4)
+                assert(devices[j].engine == (j % CLASSES == 0 ? 1U : 2U));
+        }
+    }
+    for (unsigned int i = 0; i < TOTAL; i += 5) {
+        adapters[i].if_context = &contexts[i];
+        adapters[i].state_flags = BIT(ESP_INIT_DONE);
+        if (i % CLASSES < 4)
+            assert(esp_spi_frontend_probe(&devices[i]) == 0);
+        alive[i] = true;
+    }
+    for (unsigned int i = 0; i < TOTAL; i++) {
+        assert(esp_transport_recovery_bound(&adapters[i], &contexts[i],
+            adapters[i].if_type, adapters[i].if_ops));
+        if (i % CLASSES < 4) {
+            esp_spi_frontend_remove_common(&devices[i]);
+            assert(devices[i].probes == devices[i].removes);
+        }
+    }
+}
 
 static void test_context(void)
 {
@@ -263,6 +398,7 @@ int main(void)
     test_cmd_generation();
     test_mac_ranges();
     test_context();
+    test_arbitrary_mixed_bindings();
     test_admission();
     test_boot();
     puts("multi-adapter production logic: PASS");

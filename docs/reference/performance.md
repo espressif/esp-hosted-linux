@@ -69,6 +69,7 @@ Raw throughput testing requires `TEST_RAW_TP` in `host/include/esp_stats.h`. Bui
 |---:|---|
 | `1` | Host → ESP |
 | `2` | ESP → Host |
+| `3` | Simultaneous host ↔ ESP |
 
 For example:
 
@@ -76,4 +77,6 @@ For example:
 sudo insmod ./esp32_sdio.ko raw_tp_mode=1
 ```
 
-Use the module matching the selected transport (`esp32_sdio.ko`, `esp32_spi.ko`, `esp32_spi_hd.ko` or `esp32_usb.ko`). Configure the controller and GPIOs first as described in [Porting](../porting.md). The unified driver uses `target=hosted`; select a particular adapter with its `esp_hosted_raw_tp_mode` attribute (see [Multi-adapter operation](../guides/multi-adapter.md)). Raw throughput is diagnostic traffic, not Wi-Fi goodput.
+Use the module matching the selected transport (`esp32_sdio.ko`, `esp32_spi.ko` (FD or HD) or `esp32_usb.ko`). Configure the controller and GPIOs first as described in [Porting](../porting.md). The unified driver uses `target=hosted`; select a particular adapter with its `esp_hosted_raw_tp_mode` attribute (see [Multi-adapter operation](../guides/multi-adapter.md)). Raw throughput is diagnostic traffic, not Wi-Fi goodput.
+
+For exact finite qualification with a compatible firmware, set `raw_tp_frames=N` (1–1,000,000; 0 means continuous). A finite run requires the same run ID and exact contiguous frame totals at both endpoints. Read the host's binding-specific `esp_hosted_raw_tp_history` file and the ESP console; sender completion alone is not proof of delivery. For bidirectional mode, require exact TX and RX completion on both endpoints under the same run ID, with overlapping progress and no integrity errors.

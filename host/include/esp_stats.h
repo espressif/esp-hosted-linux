@@ -24,7 +24,9 @@ void esp_raw_tp_queue_pause(struct esp_adapter *adapter);
 u32 esp_raw_tp_tx_seq_get(struct esp_adapter *adapter);
 void esp_raw_tp_set_seq(struct esp_payload_header *header, u32 seq);
 void esp_raw_tp_tx_complete(struct esp_adapter *adapter, u32 run_id, u32 frame_count);
-void esp_raw_tp_tx_failed(struct esp_adapter *adapter, u32 frame_count);
+void esp_raw_tp_tx_failed_run(struct esp_adapter *adapter, u32 run_id, u32 frame_count);
+u32 esp_raw_tp_skb_run_id(const struct sk_buff *skb);
+ssize_t esp_raw_tp_history_read(struct esp_adapter *adapter, char *buf, loff_t off, size_t count);
 u32 esp_raw_tp_alloc_run_id(struct esp_adapter *adapter);
 u32 esp_raw_tp_get_run_id(struct esp_adapter *adapter);
 /* Start H2E after an E2H receiver has been armed for a combined run. */

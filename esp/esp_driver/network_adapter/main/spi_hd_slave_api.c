@@ -35,6 +35,7 @@
 #include "hal/spi_types.h"
 #include "soc/soc_caps.h"
 #include "interface.h"
+#include "hosted_spi_common.h"
 #include "stats.h"
 #include "endian.h"
 #include <rom/rtc.h>
@@ -49,6 +50,14 @@ _Static_assert(SPIHD_REGISTER_BYTES <= SOC_SPI_MAXIMUM_BUFFER_SIZE,
 #define SPI_HD_FRAME_BUF_SIZE          1600U
 #define SPI_HD_RX_QUEUE_SIZE           CONFIG_ESP_SPI_HD_RX_Q_SIZE
 #define SPI_HD_RX_SEGMENT_SIZE         CONFIG_ESP_SPI_HD_RX_SEGMENT_SIZE
+/* Two full frames per DMA segment plus an application-owned frame.
+ * Bound the shared pool independently of per-priority queue depths.
+ */
+#if CONFIG_IDF_TARGET_ESP32C2
+#define SPI_HD_RX_FRAME_POOL_SIZE      3U
+#else
+#define SPI_HD_RX_FRAME_POOL_SIZE      6U
+#endif
 
 _Static_assert((SPI_HD_RX_SEGMENT_SIZE % 4) == 0,
                "SPI-HD RX segment size must be a multiple of 4 for DMA");
@@ -132,6 +141,9 @@ static bool spi_hd_owned_rx_desc(const spi_slave_hd_data_t *trans)
     return false;
 }
 
+static QueueHandle_t s_rx_free_frames;
+static uint8_t *s_rx_frame_pool[SPI_HD_RX_FRAME_POOL_SIZE];
+static unsigned int s_rx_frame_pool_count;
 static uint8_t *s_frame_buf;
 static size_t s_frame_len;
 static size_t s_frame_expected;
@@ -435,10 +447,28 @@ static esp_err_t spi_hd_get_dma_result(spi_slave_chan_t chan,
 #endif
 }
 
+/* The assembly worker, queued frame, and application consumer transfer
+ * exclusive ownership of a pool entry; the final consumer returns it.
+ * Cleanup drains queued frames and waits for application-owned entries
+ * before deleting this queue or its backing storage.
+ */
+static void spi_hd_release_rx_frame(void *buffer)
+{
+    uint8_t *frame = buffer;
+
+    if (!frame)
+        return;
+    if (!s_rx_free_frames ||
+        xQueueSend(s_rx_free_frames, &frame, 0) != pdTRUE) {
+        ESP_LOGE(TAG, "SPI-HD RX frame pool ownership violation");
+        esp_restart();
+    }
+}
+
 static void spi_hd_reset_assembly(void)
 {
     if (s_frame_buf)
-        heap_caps_free(s_frame_buf);
+        spi_hd_release_rx_frame(s_frame_buf);
     s_frame_buf = NULL;
     s_frame_len = 0;
     s_frame_expected = 0;
@@ -486,7 +516,7 @@ static bool spi_hd_validate_complete_frame(uint8_t *frame, size_t frame_len,
     out->payload = frame;
     out->payload_len = frame_len;
     out->priv_buffer_handle = frame;
-    out->free_buf_handle = heap_caps_free;
+    out->free_buf_handle = spi_hd_release_rx_frame;
     return true;
 }
 
@@ -552,11 +582,12 @@ static void spi_hd_consume_segment(const uint8_t *data, size_t len)
         size_t target, count, padding;
 
         if (!s_frame_buf) {
-            s_frame_buf = heap_caps_malloc(SPI_HD_FRAME_BUF_SIZE, MALLOC_CAP_8BIT);
-            if (!s_frame_buf) {
-                spi_hd_transport_fatal("frame assembly allocation", ESP_ERR_NO_MEM);
+            /* The completed DMA descriptor remains owned by this worker.
+             * Do not publish another RX credit until a consumer releases
+             * a frame. Shutdown interrupts the bounded queue wait.
+             */
+            if (spi_hd_wait_queue_receive(s_rx_free_frames, &s_frame_buf) != pdTRUE)
                 return;
-            }
         }
         target = s_frame_expected ? s_frame_expected : sizeof(struct esp_payload_header);
         count = target - s_frame_len;
@@ -724,15 +755,8 @@ static void spi_hd_rx_task(void *arg)
                 spi_hd_transport_fatal("RX DMA descriptor requeue", ret);
             break;
         }
-        /* Continuous RX must leave an idle-task window for the watchdog.
-         * Yield after rearming DMA, at most once a second. taskYIELD alone
-         * cannot run a lower-priority idle task while RX remains ready.
-         */
-        if ((TickType_t)(xTaskGetTickCount() - last_idle_window) >=
-            pdMS_TO_TICKS(1000)) {
-            vTaskDelay(1);
-            last_idle_window = xTaskGetTickCount();
-        }
+        /* RX ownership has returned to DMA. */
+        esp_hosted_spi_idle_window(&last_idle_window);
     }
 
 out:
@@ -745,6 +769,7 @@ static void spi_hd_tx_done_task(void *arg)
     spi_hd_tx_desc_t *desc;
     esp_err_t ret;
     TickType_t last_control_check = xTaskGetTickCount();
+    TickType_t last_idle_window = last_control_check;
 
     (void)arg;
 
@@ -775,7 +800,7 @@ static void spi_hd_tx_done_task(void *arg)
             break;
         }
         if (desc->raw_tp)
-            debug_raw_tp_tx_complete(desc->raw_tp_frames);
+            debug_raw_tp_tx_complete(desc->raw_tp_run_id, desc->raw_tp_frames);
 #ifdef CONFIG_ESP_SPI_HD_TX_BATCH
         if (spi_hd_is_batch_desc(desc)) {
         } else
@@ -785,6 +810,7 @@ static void spi_hd_tx_done_task(void *arg)
             free(desc);
         }
         xSemaphoreGive(spi_hd_tx_sem);
+        esp_hosted_spi_idle_window(&last_idle_window);
     }
 
     spi_hd_task_exit(&spi_hd_tx_done_task_handle);
@@ -846,6 +872,7 @@ static void spi_hd_tx_batch_task(void *arg)
 {
     spi_hd_tx_slot_t *slot, *next;
     unsigned int frames, logs = 0;
+    TickType_t last_idle_window = xTaskGetTickCount();
     spi_hd_tx_desc_t *desc;
     esp_err_t ret;
     (void)arg;
@@ -893,7 +920,7 @@ static void spi_hd_tx_batch_task(void *arg)
         if (ret != ESP_OK) {
             spi_hd_release_tx_owner(desc);
             if (desc->raw_tp)
-                debug_raw_tp_tx_failed(desc->raw_tp_frames);
+                debug_raw_tp_tx_failed(desc->raw_tp_run_id, desc->raw_tp_frames);
             ESP_LOGE(TAG, "TX batch queue failed: %s", esp_err_to_name(ret));
             xSemaphoreGive(spi_hd_tx_sem);
             if (spi_hd_is_running())
@@ -903,6 +930,8 @@ static void spi_hd_tx_batch_task(void *arg)
         if (frames > 1 && logs++ < 3)
             ESP_LOGI(TAG, "SPI-HD TX batch: frames=%u bytes=%u",
                      frames, (unsigned int)desc->trans.len);
+        /* Descriptor has been handed to DMA. */
+        esp_hosted_spi_idle_window(&last_idle_window);
     }
     spi_hd_task_exit(&s_tx_batch_task_handle);
 }
@@ -973,7 +1002,7 @@ static int32_t spi_hd_write_active(interface_handle_t *handle,
 #endif
 
     if (ret != ESP_OK && raw_tp)
-        debug_raw_tp_tx_failed(1);
+        debug_raw_tp_tx_failed(buf_handle->raw_tp_run_id, 1);
     return ret == ESP_OK ? buf_handle->payload_len : ESP_FAIL;
 }
 
@@ -988,12 +1017,7 @@ static int spi_hd_read_active(interface_handle_t *handle,
     if (spi_hd_wait_sem(spi_hd_rx_sem) != pdTRUE)
         return ESP_FAIL;
 
-    if (uxQueueMessagesWaiting(spi_hd_rx_queue[PRIO_Q_HIGH]))
-        ret = xQueueReceive(spi_hd_rx_queue[PRIO_Q_HIGH], buf_handle, 0);
-    if (ret != pdTRUE && uxQueueMessagesWaiting(spi_hd_rx_queue[PRIO_Q_MID]))
-        ret = xQueueReceive(spi_hd_rx_queue[PRIO_Q_MID], buf_handle, 0);
-    if (ret != pdTRUE && uxQueueMessagesWaiting(spi_hd_rx_queue[PRIO_Q_LOW]))
-        ret = xQueueReceive(spi_hd_rx_queue[PRIO_Q_LOW], buf_handle, 0);
+    ret = esp_hosted_spi_queue_receive(spi_hd_rx_queue, buf_handle);
 
     return ret == pdTRUE ? buf_handle->payload_len : ESP_FAIL;
 }
@@ -1074,8 +1098,6 @@ static void spi_hd_slot_cfg(spi_slave_hd_slot_config_t *slot_cfg)
 
 static void spi_hd_cleanup_resources(void)
 {
-    interface_buffer_handle_t frame;
-    uint8_t q;
     int i;
 
     TickType_t started = xTaskGetTickCount();
@@ -1122,7 +1144,7 @@ static void spi_hd_cleanup_resources(void)
         if (!desc)
             continue;
         if (desc->raw_tp)
-            debug_raw_tp_tx_failed(desc->raw_tp_frames);
+            debug_raw_tp_tx_failed(desc->raw_tp_run_id, desc->raw_tp_frames);
 #ifdef CONFIG_ESP_SPI_HD_TX_BATCH
         if (!spi_hd_is_batch_desc(desc)) {
 #endif
@@ -1134,16 +1156,30 @@ static void spi_hd_cleanup_resources(void)
         s_tx_inflight[i] = NULL;
     }
 
-    for (q = 0; q < MAX_PRIORITY_QUEUES; q++) {
-        if (!spi_hd_rx_queue[q])
-            continue;
-        while (xQueueReceive(spi_hd_rx_queue[q], &frame, 0) == pdTRUE) {
-            if (frame.free_buf_handle && frame.priv_buffer_handle)
-                frame.free_buf_handle(frame.priv_buffer_handle);
+    esp_hosted_spi_queues_destroy(spi_hd_rx_queue);
+    spi_hd_reset_assembly();
+
+    if (s_rx_free_frames) {
+        /* esp_spi_hd_read() may have returned before process_rx_pkt()
+         * relinquishes the buffer. API users alone do not fence it.
+         */
+        started = xTaskGetTickCount();
+        while (uxQueueMessagesWaiting(s_rx_free_frames) != s_rx_frame_pool_count) {
+            if ((TickType_t)(xTaskGetTickCount() - started) >= SPI_HD_STOP_TICKS) {
+                ESP_LOGE(TAG, "SPI-HD RX frame consumer did not quiesce; restarting");
+                esp_restart();
+                return;
+            }
+            vTaskDelay(1);
         }
-        vQueueDelete(spi_hd_rx_queue[q]);
-        spi_hd_rx_queue[q] = NULL;
+        vQueueDelete(s_rx_free_frames);
+        s_rx_free_frames = NULL;
     }
+    for (unsigned int n = 0; n < s_rx_frame_pool_count; n++) {
+        heap_caps_free(s_rx_frame_pool[n]);
+        s_rx_frame_pool[n] = NULL;
+    }
+    s_rx_frame_pool_count = 0;
 
     if (spi_hd_rx_sem) {
         vSemaphoreDelete(spi_hd_rx_sem);
@@ -1178,7 +1214,6 @@ static void spi_hd_cleanup_resources(void)
         memset(&s_tx_batch_desc[i], 0, sizeof(s_tx_batch_desc[i]));
     }
 #endif
-    spi_hd_reset_assembly();
     s_tx_ready_bytes = 0;
     s_rx_ready_segments = 0;
     s_host_rx_max = 0;
@@ -1196,7 +1231,6 @@ static interface_handle_t *esp_spi_hd_init(void)
     };
     uint8_t zero_regs[SPIHD_REGISTER_BYTES] = {0};
     uint32_t value, session_lo, session_hi;
-    uint8_t q;
     int i;
     esp_err_t ret;
 
@@ -1240,12 +1274,23 @@ static interface_handle_t *esp_spi_hd_init(void)
     if (!spi_hd_rx_sem || !spi_hd_tx_sem)
         goto fail;
 
-    for (q = 0; q < MAX_PRIORITY_QUEUES; q++) {
-        spi_hd_rx_queue[q] =
-            xQueueCreate(SPI_HD_RX_QUEUE_SIZE, sizeof(interface_buffer_handle_t));
-        if (!spi_hd_rx_queue[q])
+    if (esp_hosted_spi_queues_create(spi_hd_rx_queue, SPI_HD_RX_QUEUE_SIZE) != ESP_OK)
+        goto fail;
+
+    s_rx_free_frames = xQueueCreate(SPI_HD_RX_FRAME_POOL_SIZE, sizeof(uint8_t *));
+    if (!s_rx_free_frames)
+        goto fail;
+    for (unsigned int n = 0; n < SPI_HD_RX_FRAME_POOL_SIZE; n++) {
+        uint8_t *frame = heap_caps_malloc(SPI_HD_FRAME_BUF_SIZE, MALLOC_CAP_8BIT);
+        if (!frame)
             goto fail;
+        if (xQueueSend(s_rx_free_frames, &frame, 0) != pdTRUE) {
+            heap_caps_free(frame);
+            goto fail;
+        }
+        s_rx_frame_pool[s_rx_frame_pool_count++] = frame;
     }
+    ESP_LOGI(TAG, "SPI-HD RX frame pool: slots=%u", s_rx_frame_pool_count);
 
     s_tx_ready_bytes = 0;
     s_rx_ready_segments = 0;

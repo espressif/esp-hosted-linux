@@ -11,6 +11,7 @@ cd "$SCRIPT_DIR"
 IF_TYPE="sdio"
 BT_INIT_SET="0"
 RAW_TP_MODE="0"
+RAW_TP_FRAMES="0"
 AP_SUPPORT="0"
 OTA_FILE=""
 
@@ -21,6 +22,14 @@ SPI_DATAREADYGPIO="27"
 SPI_DATAREADYGPIO_SET="0"
 SPI_MAX_FREQUENCY="30000000"
 SPI_CS_CHANGE="0"
+SPI_RUNTIME_MODE="auto"
+SPI_RX_SAMPLE_DELAY="0"
+SPI_CONTROLLER="hardware"
+SPI_BOARD_DEVICE=""
+SPI_CLOCK_MHZ="0"
+SPI_HD_TX_WIDTH="4"
+SPI_HD_RX_WIDTH="4"
+SPI_HD_CONTROL_MAX="20000000"
 
 if [ "$(id -u)" -eq 0 ]; then
     SUDO=()
@@ -286,9 +295,14 @@ rpi_sdio_conflicts_with_spi()
     # reset/handshake/data-ready pins. Refuse only on a real overlap; alternate
     # Raspberry Pi SDIO groups such as GPIO34..39 can coexist with SPI when
     # their pwrseq reset GPIO and the selected ESP control GPIOs are distinct.
+    local -a spi_pins=(7 8 9 10 11 "$SPI_RESETGPIO" "$SPI_DATAREADYGPIO")
+    if [ "$IF_TYPE" = spi_hd ]; then
+        spi_pins+=(0 1)
+    else
+        spi_pins+=("$SPI_HANDSHAKEGPIO")
+    fi
     for pin in $sdio_pins $reset_pins; do
-        for spi_pin in 7 8 9 10 11 \
-            "$SPI_RESETGPIO" "$SPI_HANDSHAKEGPIO" "$SPI_DATAREADYGPIO"; do
+        for spi_pin in "${spi_pins[@]}"; do
             [ "$pin" = "$spi_pin" ] && return 0
         done
     done
@@ -361,12 +375,13 @@ require_gpio()
 wait_for_spi_bind()
 {
     local expected_driver="$1"
+    local device="${2:-spi0.0}"
     local retries=20
     local driver=""
 
     while [ "$retries" -gt 0 ]; do
-        if [ -L /sys/bus/spi/devices/spi0.0/driver ]; then
-            driver="$(basename "$(readlink -f /sys/bus/spi/devices/spi0.0/driver)")"
+        if [ -L "/sys/bus/spi/devices/$device/driver" ]; then
+            driver="$(basename "$(readlink -f "/sys/bus/spi/devices/$device/driver")")"
             [ "$driver" = "$expected_driver" ] && return 0
         fi
         sleep 0.25
@@ -406,8 +421,10 @@ build_driver()
         arch_found="arm64"
     fi
 
+    local build_target="$IF_TYPE"
+    [ "$build_target" != spi_hd ] || build_target=spi
     make_args=(
-        "target=$IF_TYPE"
+        "target=$build_target"
         "KERNEL=/lib/modules/$(uname -r)/build"
         "ARCH=$arch_found"
     )
@@ -424,7 +441,9 @@ build_driver()
         make -j8 "${make_args[@]}"
     fi
 
-    if [ "$IF_TYPE" = "spi" ] || [ "$IF_TYPE" = "spi_hd" ]; then
+    if [ "$SPI_CONTROLLER" = gpio ]; then
+        return
+    elif [ "$IF_TYPE" = "spi" ] || [ "$IF_TYPE" = "spi_hd" ]; then
         require_rpi_overlay_host
         command -v dtc >/dev/null 2>&1 || die "dtc is required for SPI Device Tree setup"
         command -v dtoverlay >/dev/null 2>&1 || die "dtoverlay is required for SPI Device Tree setup"
@@ -463,10 +482,43 @@ unload_esp_modules()
     fi
 }
 
+append_runtime_mode()
+{
+    if [ "$SPI_RUNTIME_MODE" != auto ]; then
+        overlay_args+=("runtime_cpol=$((SPI_RUNTIME_MODE / 2))" "runtime_cpha=$((SPI_RUNTIME_MODE % 2))")
+    fi
+}
+
+# GPIO SPI is board-owned, configured at boot; never switch pinmux live.
+find_gpio_spi_hosted_device()
+{
+    local dev parent
+    local -a found=()
+    for dev in /sys/bus/spi/devices/spi*.*; do
+        [ -r "$dev/of_node/compatible" ] || continue
+        tr '\0' '\n' <"$dev/of_node/compatible" | grep -qx espressif,esp32-spi || continue
+        parent="$(dirname "$(readlink -f "$dev/of_node")")"
+        [ -r "$parent/compatible" ] || continue
+        tr '\0' '\n' <"$parent/compatible" | grep -qx spi-gpio || continue
+        found+=("${dev##*/}")
+    done
+    [ "${#found[@]}" -eq 1 ] || return 1
+    printf '%s\n' "${found[0]}"
+}
+
+setup_gpio_spi()
+{
+    local -a module_args=("raw_tp_mode=$RAW_TP_MODE" "raw_tp_frames=$RAW_TP_FRAMES" "clockspeed=$SPI_CLOCK_MHZ")
+    run_root insmod ./esp32_spi.ko "${module_args[@]}"
+    wait_for_spi_bind esp_spi "$SPI_BOARD_DEVICE" ||
+        die "esp32_spi failed to bind board GPIO SPI device $SPI_BOARD_DEVICE"
+}
+
 setup_spi()
 {
     local -a module_args
     local overlay_name
+    local -a overlay_args
 
     require_gpio resetgpio "$SPI_RESETGPIO"
     require_gpio handshakegpio "$SPI_HANDSHAKEGPIO"
@@ -482,8 +534,8 @@ setup_spi()
         ''|*[!0-9]*) die "max_frequency must be an integer in Hz" ;;
     esac
     [ "$SPI_MAX_FREQUENCY" -gt 0 ] || die "max_frequency must be greater than zero"
-    [ "$SPI_MAX_FREQUENCY" -le 40000000 ] ||
-        die "max_frequency exceeds the ESP-Hosted SPI 40 MHz limit"
+    [ "$SPI_MAX_FREQUENCY" -le 60000000 ] ||
+        die "max_frequency exceeds the ESP-Hosted SPI 60 MHz protocol limit"
 
     case "$SPI_CS_CHANGE" in
         0|1) ;;
@@ -496,9 +548,10 @@ setup_spi()
     overlay_name="$(spi_overlay_name)"
     remove_runtime_overlay esp32-spi
     remove_runtime_overlay esp32-spi-rpi3b-plus
+    remove_runtime_overlay esp32-spi-hd-rpi5
     remove_runtime_overlay spidev_disabler
 
-    module_args=("raw_tp_mode=$RAW_TP_MODE" "spi_cs_change=$SPI_CS_CHANGE")
+    module_args=("raw_tp_mode=$RAW_TP_MODE" "raw_tp_frames=$RAW_TP_FRAMES" "spi_cs_change=$SPI_CS_CHANGE" "clockspeed=$SPI_CLOCK_MHZ")
 
     # Register our freshly built driver before creating the DT child so udev
     # cannot win a modalias race with an older installed esp32_spi.ko.
@@ -510,7 +563,11 @@ setup_spi()
     echo "Applying ESP SPI Device Tree overlay:"
     echo "  overlay=$overlay_name"
     echo "  reset=$SPI_RESETGPIO handshake=$SPI_HANDSHAKEGPIO data-ready=$SPI_DATAREADYGPIO max-frequency=$SPI_MAX_FREQUENCY"
-    run_root dtoverlay -d "$SCRIPT_DIR/overlays" "$overlay_name"         "resetgpio=$SPI_RESETGPIO"         "handshakegpio=$SPI_HANDSHAKEGPIO"         "datareadygpio=$SPI_DATAREADYGPIO"         "max_frequency=$SPI_MAX_FREQUENCY"
+    overlay_args=("resetgpio=$SPI_RESETGPIO" "handshakegpio=$SPI_HANDSHAKEGPIO"
+                  "datareadygpio=$SPI_DATAREADYGPIO" "max_frequency=$SPI_MAX_FREQUENCY"
+                  "rx_sample_delay_ns=$SPI_RX_SAMPLE_DELAY")
+    append_runtime_mode
+    run_root dtoverlay -d "$SCRIPT_DIR/overlays" "$overlay_name" "${overlay_args[@]}"
 
     # Normally the driver core binds immediately when the DT child appears.
     # Give it a short chance, then issue one explicit probe for bring-up kernels
@@ -528,7 +585,7 @@ setup_spi()
 
 setup_spi_hd()
 {
-    local -a module_args
+    local -a module_args overlay_args
 
     if [ ! -r /proc/device-tree/compatible ] ||
        ! tr '\0' '\n' </proc/device-tree/compatible | grep -qx 'brcm,bcm2712'; then
@@ -558,18 +615,19 @@ setup_spi_hd()
 
     remove_runtime_overlay esp32-spi-hd-rpi5
     remove_runtime_overlay esp32-spi
+    remove_runtime_overlay esp32-spi-rpi3b-plus
     remove_runtime_overlay spidev_disabler
 
-    module_args=()
-    [ "$RAW_TP_MODE" = "0" ] || module_args+=("raw_tp_mode=$RAW_TP_MODE")
+    module_args=("clockspeed=$SPI_CLOCK_MHZ")
+    [ "$RAW_TP_MODE" = "0" ] || module_args+=("raw_tp_mode=$RAW_TP_MODE" "raw_tp_frames=$RAW_TP_FRAMES")
 
     if ! grep -qw spi_dw /proc/modules || ! grep -qw spi_dw_mmio /proc/modules; then
         echo "WARNING: DesignWare SPI modules are not loaded." >&2
     fi
-    echo "NOTE: Raspberry Pi kernel support equivalent to linux#7587 is required."
+    echo "NOTE: Raspberry Pi enhanced SPI controller support is required."
     echo "      Use: bash rpi5_spi_hd/build-rp1-quad-modules.sh --load"
 
-    run_root insmod ./esp32_spi_hd.ko "${module_args[@]}"
+    run_root insmod ./esp32_spi.ko "${module_args[@]}"
 
     echo "Disabling stock spidev0 Device Tree node"
     run_root dtoverlay -d "$SCRIPT_DIR" spidev_disabler
@@ -590,27 +648,28 @@ setup_spi_hd()
 
     echo "Applying Raspberry Pi 5 ESP SPI-HD/QIO overlay:"
     echo "  reset=$SPI_RESETGPIO data-ready=$SPI_DATAREADYGPIO max-frequency=$SPI_MAX_FREQUENCY"
-    run_root dtoverlay -d "$SCRIPT_DIR/overlays" esp32-spi-hd-rpi5 \
-        "resetgpio=$SPI_RESETGPIO" \
-        "datareadygpio=$SPI_DATAREADYGPIO" \
-        "max_frequency=$SPI_MAX_FREQUENCY"
+    overlay_args=("resetgpio=$SPI_RESETGPIO" "datareadygpio=$SPI_DATAREADYGPIO"
+                  "max_frequency=$SPI_MAX_FREQUENCY" "rx_sample_delay_ns=$SPI_RX_SAMPLE_DELAY")
+    overlay_args+=("tx_bus_width=$SPI_HD_TX_WIDTH" "rx_bus_width=$SPI_HD_RX_WIDTH" "control_max_frequency=$SPI_HD_CONTROL_MAX")
+    append_runtime_mode
+    run_root dtoverlay -d "$SCRIPT_DIR/overlays" esp32-spi-hd-rpi5 "${overlay_args[@]}"
 
-    if ! wait_for_spi_bind esp_spi_hd; then
+    if ! wait_for_spi_bind esp_spi; then
         if [ -e /sys/bus/spi/devices/spi0.0 ] &&
            [ -e /sys/bus/spi/drivers_probe ]; then
             printf 'spi0.0\n' | run_root tee /sys/bus/spi/drivers_probe >/dev/null || true
         fi
     fi
 
-    wait_for_spi_bind esp_spi_hd ||
-        die "esp32_spi_hd loaded but spi0.0 did not bind; check dmesg and verify the #7587-compatible RP1 modules are loaded"
+    wait_for_spi_bind esp_spi ||
+        die "esp32_spi loaded but spi0.0 did not bind; check dmesg and verify the enhanced RP1 controller modules are loaded"
 }
 
 setup_sdio()
 {
     local -a module_args
 
-    module_args=("raw_tp_mode=$RAW_TP_MODE")
+    module_args=("raw_tp_mode=$RAW_TP_MODE" "raw_tp_frames=$RAW_TP_FRAMES")
 
     run_root insmod ./esp32_sdio.ko "${module_args[@]}"
 
@@ -633,7 +692,7 @@ setup_usb()
 {
     local -a module_args
 
-    module_args=("raw_tp_mode=$RAW_TP_MODE")
+    module_args=("raw_tp_mode=$RAW_TP_MODE" "raw_tp_frames=$RAW_TP_FRAMES")
 
     # USB needs no Raspberry Pi GPIO or Device Tree setup. Loading the module
     # is sufficient; the USB core binds it when the ESP32-S31 enumerates as
@@ -647,7 +706,22 @@ wlan_init()
         require_rpi_overlay_host
     fi
 
-    if [ "$IF_TYPE" = "spi" ]; then
+    if [ "$SPI_CONTROLLER" = gpio ]; then
+        [ "$IF_TYPE" = spi ] || die "GPIO SPI supports full-duplex only"
+        SPI_BOARD_DEVICE="$(find_gpio_spi_hosted_device)" || die "Configure exactly one runtime Hosted spi-gpio child in boot DT and reboot"
+        if rpi_sdio_boot_overlay_active || esp_sdio_device_present || sdio_boot_full_chip_reset_declared; then
+            die "GPIO SPI requires exclusive boot pin ownership; disable conflicting SDIO configuration and reboot"
+        fi
+        for arg in "${ORIGINAL_ARGS[@]}"; do
+            case "$arg" in
+                resetgpio=*|resetpin=*|handshakegpio=*|datareadygpio=*|max_frequency=*|rx_sample_delay_ns=*|runtime_spi_mode=*|spi_cs_change=*|tx_bus_width=*|rx_bus_width=*|control_max_frequency=*)
+                    die "GPIO SPI takes pin, mode and controller frequency configuration from boot DT, not $arg" ;;
+            esac
+        done
+    elif [ "$IF_TYPE" = spi ] || [ "$IF_TYPE" = spi_hd ]; then
+        if find_gpio_spi_hosted_device >/dev/null; then
+            die "GPIO SPI already owns the board; select spi_controller=gpio or change boot DT and reboot"
+        fi
         # Refuse before unloading anything when the live SDIO boot pinmux or
         # pwrseq reset GPIO actually overlaps SPI0/control GPIOs. Alternate
         # Raspberry Pi SDIO pin groups may coexist when they are disjoint.
@@ -676,7 +750,7 @@ wlan_init()
 
     case "$IF_TYPE" in
         spi)
-            setup_spi
+            if [ "$SPI_CONTROLLER" = gpio ]; then setup_gpio_spi; else setup_spi; fi
             ;;
         spi_hd)
             setup_spi_hd
@@ -698,7 +772,9 @@ wlan_init()
     fi
 
     if [ -n "$OTA_FILE" ]; then
-        queue_ota_on_sole_binding "esp32_$IF_TYPE" "$OTA_FILE"
+        local ota_module="esp32_$IF_TYPE"
+        [ "$IF_TYPE" != spi_hd ] || ota_module=esp32_spi
+        queue_ota_on_sole_binding "$ota_module" "$OTA_FILE"
     fi
 
     echo "ESP32 host init completed"
@@ -727,6 +803,8 @@ Common options:
   btuart_2pins
   rawtp_host_to_esp
   rawtp_esp_to_host
+  rawtp_bidirectional
+  raw_tp_frames=N       Exact frames per active direction (0: continuous, max 1000000)
   ap_support
   ota_file=/path/to/file
 
@@ -735,6 +813,13 @@ SPI Device Tree options:
   handshakegpio=N       ESP handshake BCM GPIO (default: 22)
   datareadygpio=N       ESP data-ready BCM GPIO (SPI: 27; SPI-HD: 12)
   max_frequency=N       spi-max-frequency in Hz (default: 30000000)
+  runtime_spi_mode=auto|0|1|2|3  Match firmware CPOL/CPHA (auto: overlay default)
+  rx_sample_delay_ns=N  Controller RX sample delay in ns (default: 0)
+  clockspeed=N         Host runtime clock ceiling in MHz (0: auto)
+  spi_controller=hardware|gpio  GPIO controller uses preconfigured boot DT
+  tx_bus_width=1|2|4    SPI-HD transmit lanes (default: 4)
+  rx_bus_width=1|2|4    SPI-HD receive lanes (default: 4)
+  control_max_frequency=N  SPI-HD control clock ceiling in Hz (default: 20000000)
   spi_cs_change=0|1     Optional full-duplex controller workaround (default: 0)
 
 Legacy:
@@ -777,6 +862,35 @@ parse_arguments()
             max_frequency=*)
                 SPI_MAX_FREQUENCY="${1#*=}"
                 ;;
+            runtime_spi_mode=*)
+                SPI_RUNTIME_MODE="${1#*=}"
+                case "$SPI_RUNTIME_MODE" in auto|0|1|2|3) ;; *) die "runtime_spi_mode must be auto or 0..3" ;; esac
+                ;;
+            rx_sample_delay_ns=*)
+                SPI_RX_SAMPLE_DELAY="${1#*=}"
+                case "$SPI_RX_SAMPLE_DELAY" in ''|*[!0-9]*) die "rx_sample_delay_ns must be nonnegative" ;; esac
+                ;;
+            clockspeed=*)
+                SPI_CLOCK_MHZ="${1#*=}"
+                case "$SPI_CLOCK_MHZ" in ''|*[!0-9]*) die "clockspeed must be nonnegative" ;; esac
+                ;;
+            tx_bus_width=*)
+                SPI_HD_TX_WIDTH="${1#*=}"
+                case "$SPI_HD_TX_WIDTH" in 1|2|4) ;; *) die "tx_bus_width must be 1, 2 or 4" ;; esac
+                ;;
+            rx_bus_width=*)
+                SPI_HD_RX_WIDTH="${1#*=}"
+                case "$SPI_HD_RX_WIDTH" in 1|2|4) ;; *) die "rx_bus_width must be 1, 2 or 4" ;; esac
+                ;;
+            control_max_frequency=*)
+                SPI_HD_CONTROL_MAX="${1#*=}"
+                case "$SPI_HD_CONTROL_MAX" in ''|*[!0-9]*) die "control_max_frequency must be positive" ;; esac
+                [ "$SPI_HD_CONTROL_MAX" -gt 0 ] || die "control_max_frequency must be positive"
+                ;;
+            spi_controller=*)
+                SPI_CONTROLLER="${1#*=}"
+                case "$SPI_CONTROLLER" in hardware|gpio) ;; *) die "spi_controller must be hardware or gpio" ;; esac
+                ;;
             spi_cs_change=*)
                 SPI_CS_CHANGE="${1#*=}"
                 ;;
@@ -791,6 +905,17 @@ parse_arguments()
                 ;;
             rawtp_esp_to_host)
                 RAW_TP_MODE="2"
+                ;;
+            rawtp_bidirectional)
+                RAW_TP_MODE="3"
+                ;;
+            raw_tp_frames=*)
+                RAW_TP_FRAMES="${1#*=}"
+                case "$RAW_TP_FRAMES" in ''|*[!0-9]*) die "raw_tp_frames must be 0..1000000" ;; esac
+                # Reject overflow before arithmetic; use decimal (not octal).
+                [ "${#RAW_TP_FRAMES}" -le 7 ] || die "raw_tp_frames must be 0..1000000"
+                RAW_TP_FRAMES=$((10#$RAW_TP_FRAMES))
+                [ "$RAW_TP_FRAMES" -le 1000000 ] || die "raw_tp_frames must be 0..1000000"
                 ;;
             ap_support)
                 AP_SUPPORT="1"
@@ -808,7 +933,11 @@ parse_arguments()
     done
 }
 
+ORIGINAL_ARGS=("$@")
 parse_arguments "$@"
+if [ "$RAW_TP_FRAMES" != "0" ] && [ "$RAW_TP_MODE" = "0" ]; then
+    die "raw_tp_frames requires a raw throughput direction"
+fi
 
 # The existing full-duplex mating-board default is BCM27. QIO needs a
 # separate Data Ready line because SPI0 consumes the extra quad pins; use

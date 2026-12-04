@@ -108,13 +108,30 @@ Use the target and programming port for your board.
 ## Set up Raspberry Pi 5
 
 RP1 SPI0 needs a Linux controller driver with quad-transfer support.
-Build controller modules against the running kernel before loading
-ESP-Hosted:
+The helper uses an upstream enhanced SPI/DMA backport, a shared DMA
+execution extension and an RP1 generic-message adapter. RP1 enhanced
+messages support quad lanes; dual-lane operation is not advertised by this
+controller integration. Build against the headers and matching source of
+the running kernel before loading ESP-Hosted:
 
 ```sh
 cd host
 bash rpi5_spi_hd/build-rp1-quad-modules.sh --load
 ```
+
+The helper uses the kernel source tree associated with the installed
+headers when available. Otherwise, supply the matching kernel sources with
+`SPI_DW_SOURCE_DIR=/path/to/linux` or select the matching revision of the
+cached Raspberry Pi Linux repository using `SPI_DW_BASE_REF`. It checks
+the kernel release, applies patches only when their full context matches
+(or they are already present), and builds the modules against the selected
+kernel headers. Kernel API or source changes may require a backport update;
+a matching version number alone is not proof of compatibility. For an
+intentional controller-source backport, set `SPI_DW_ALLOW_SOURCE_BACKPORT=1`
+together with an explicit source directory or source revision. This does
+not change the required target kernel build headers or module ABI. Do not
+use this option as a substitute for reviewing controller and kernel API
+compatibility.
 
 This command replaces loaded SPI controller modules. Run it only when
 other devices on the same SPI bus are idle.
@@ -168,7 +185,7 @@ building the firmware from source.
 Check module load, SPI probe and Wi-Fi interface:
 
 ```sh
-lsmod | grep esp32_spi_hd
+lsmod | grep esp32_spi
 dmesg | grep -i -E 'spi.hd|esp32'
 iw dev
 ip link
@@ -177,3 +194,5 @@ ip link
 If the Wi-Fi interface is missing, check ESP UART log and host `dmesg`.
 Verify GPIOs, SPI mode, Data Ready signal, quad support and SPI0 driver
 ownership. See [Troubleshooting](troubleshooting.md).
+
+The `spi_hd` argument to `rpi_init.sh` is a board-setup selection, not a build target. Both SPI engines use `make target=spi` and `esp32_spi.ko`.

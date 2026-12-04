@@ -20,6 +20,7 @@
 #include "esp_kernel_port.h"
 #include "esp_host_wire_bounds.h"
 #include "esp_spi_common.h"
+#include "../../common/hosted_spi_clock_policy.h"
 #include "esp_stats.h"
 #include "esp_utils.h"
 #include "esp_cfg80211.h"
@@ -31,7 +32,12 @@
 #define SPI_REBOOT_ACK_TIMEOUT_MS 2000
 #define SPI_RESET_SETTLE_MS       500
 #define SPI_REMOVE_RESET_SETTLE_MS 200
-#define SPI_MAX_CLK_MHZ         40U
+#define SPI_MAX_CLK_MHZ         60U
+#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 14, 0)
+#define ESP_FD_CONTROLLER(spi) ((spi)->master)
+#else
+#define ESP_FD_CONTROLLER(spi) ((spi)->controller)
+#endif
 #define TX_MAX_PENDING_COUNT    100
 #define TX_RESUME_THRESHOLD     (TX_MAX_PENDING_COUNT/5)
 
@@ -646,6 +652,7 @@ static int esp_spi_bootstrap_check_boot(struct esp_adapter *adapter,
 	u16 frame_len = 0;
 	int ret = -ETIMEDOUT;
 	int n = 0;
+	u32 generation;
 
 	if (!context || !context->esp_spi_dev || !pending_boot)
 		return -ENODEV;
@@ -671,6 +678,7 @@ static int esp_spi_bootstrap_check_boot(struct esp_adapter *adapter,
 	deadline = jiffies + msecs_to_jiffies(allow_firmware_reboot ?
 				 SPI_REBOOT_ACK_TIMEOUT_MS : 400);
 	while (time_before(jiffies, deadline)) {
+		generation = (u32)atomic_read(&context->handshake_generation);
 		ret = esp_spi_gpio_asserted(context->handshake_gpio,
 					      "handshake", &ready);
 		if (ret)
@@ -679,7 +687,8 @@ static int esp_spi_bootstrap_check_boot(struct esp_adapter *adapter,
 					      "data-ready", &data_ready);
 		if (ret)
 			goto out;
-		if (!ready) {
+		if (!esp_spi_next_slot_ready(ready, context->consumed_handshake_generation,
+					     generation)) {
 			msleep(10);
 			continue;
 		}
@@ -710,6 +719,8 @@ static int esp_spi_bootstrap_check_boot(struct esp_adapter *adapter,
 		trans.rx_buf = rx;
 		trans.len = SPI_BUF_SIZE;
 		trans.speed_hz = SPI_BOOTSTRAP_CLK_MHZ * NUMBER_1M;
+		/* Consume even an ambiguous wire transfer. */
+		context->consumed_handshake_generation = generation;
 		ret = spi_sync_transfer(context->esp_spi_dev, &trans, 1);
 		if (ret)
 			goto out;
@@ -1240,7 +1251,9 @@ static void esp_spi_work(struct work_struct *work)
 		esp_spi_pause_for_transport_recovery(context->adapter);
 		return;
 	}
-	if (!trans_ready)
+	/* Producer and DATA_READY kicks can observe a stale asserted level. */
+	if (!esp_spi_next_slot_ready(trans_ready, context->consumed_handshake_generation,
+				     handshake_generation_before))
 		return;
 
 	if (READ_ONCE(context->data_path) &&
@@ -1305,7 +1318,7 @@ static void esp_spi_work(struct work_struct *work)
 	}
 
 	memset(&trans, 0, sizeof(trans));
-	trans.speed_hz = context->spi_clk_mhz * NUMBER_1M;
+	trans.speed_hz = READ_ONCE(context->esp_spi_dev->max_speed_hz);
 
 	if (src_skb) {
 		copy_len = min_t(u32, src_skb->len, (u32)SPI_BUF_SIZE);
@@ -1320,7 +1333,7 @@ static void esp_spi_work(struct work_struct *work)
 				struct raw_tp_packet *tp_pkt = (struct raw_tp_packet *)(src_skb->data + offset);
 				raw_run_id = esp_wire_le32_to_cpu(tp_pkt->run_id);
 			}
-			esp_raw_tp_set_seq(payload_header, esp_raw_tp_tx_seq_get(context->adapter));
+			/* The producer owns the wire sequence; do not rewrite it. */
 			if (context->adapter->capabilities & ESP_CHECKSUM_ENABLED) {
 				payload_header->checksum = 0;
 				payload_header->checksum = esp_wire_cpu_to_le16(compute_checksum(
@@ -1363,7 +1376,7 @@ static void esp_spi_work(struct work_struct *work)
 	if (!spi_accepting_work(context)) {
 #if TEST_RAW_TP
 		if (raw_tx)
-			esp_raw_tp_tx_failed(context->adapter, 1);
+			esp_raw_tp_tx_failed_run(context->adapter, raw_run_id, 1);
 #endif
 		/*
 		 * The skb has already been consumed from the host queue. Commands
@@ -1380,11 +1393,13 @@ static void esp_spi_work(struct work_struct *work)
 		return;
 	}
 
+	/* Only this binding's ordered worker consumes its handshake credit. */
+	context->consumed_handshake_generation = handshake_generation_before;
 	ret = spi_sync_transfer(context->esp_spi_dev, &trans, 1);
 	if (ret) {
 #if TEST_RAW_TP
 		if (raw_tx)
-			esp_raw_tp_tx_failed(context->adapter, 1);
+			esp_raw_tp_tx_failed_run(context->adapter, raw_run_id, 1);
 #endif
 		esp_err("SPI Transaction failed: %d", ret);
 		spi_notify_tx_lost(context, is_cmd, is_stateful_pkt, cmd_code, cmd_seq, ret, true);
@@ -1393,6 +1408,15 @@ static void esp_spi_work(struct work_struct *work)
 		dev_kfree_skb(rx_skb);
 		dev_kfree_skb(tx_skb);
 	} else {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 3, 0)
+		if (context->logged_request_hz != trans.speed_hz ||
+		    context->logged_effective_hz != trans.effective_speed_hz) {
+			context->logged_request_hz = trans.speed_hz;
+			context->logged_effective_hz = trans.effective_speed_hz;
+			esp_adapter_info(context->adapter, "SPI controller SCLK: requested=%uHz effective=%uHz\n",
+				 trans.speed_hz, trans.effective_speed_hz);
+		}
+#endif
 #if TEST_RAW_TP
 		if (raw_tx)
 			esp_raw_tp_tx_complete(context->adapter, raw_run_id, 1);
@@ -1455,7 +1479,7 @@ static void esp_spi_release_published_context(struct esp_spi_context *context,
 	esp_spi_release_context(context);
 }
 
-static int esp_spi_probe(struct spi_device *spi)
+int esp_spi_fd_probe(struct spi_device *spi)
 {
 	struct esp_spi_context *context;
 	u8 q;
@@ -1524,8 +1548,9 @@ static int esp_spi_probe(struct spi_device *spi)
 	if (dt_max_hz > (u32)SPI_MAX_CLK_MHZ * NUMBER_1M)
 		esp_warn("Device Tree SPI cap %u Hz exceeds protocol maximum %u MHz; limiting it\n",
 			 dt_max_hz, SPI_MAX_CLK_MHZ);
-	context->spi_max_hz = min_t(u32, dt_max_hz,
-				       (u32)SPI_MAX_CLK_MHZ * NUMBER_1M);
+	context->spi_max_hz = eh_spi_clock_cap(dt_max_hz,
+				       (u32)SPI_MAX_CLK_MHZ * NUMBER_1M,
+				       ESP_FD_CONTROLLER(spi)->max_speed_hz);
 	max_mhz = context->spi_max_hz / NUMBER_1M;
 	if (!max_mhz) {
 		esp_err("spi-max-frequency is below 1 MHz\n");
@@ -1533,15 +1558,15 @@ static int esp_spi_probe(struct spi_device *spi)
 		goto err_clear_dev;
 	}
 
-	/* clockspeed= is the historical initial/pre-negotiation host rate, not
-	 * a permanent ceiling on the firmware-advertised operating clock. Keep
-	 * the configured value only so a firmware that omits the optional clock
-	 * TLV can return from the 1 MHz boot-safe rate to the old startup rate. */
+	/* An explicit host clock request caps the session. Zero selects
+	 * firmware negotiation, with the legacy fallback for a missing TLV.
+	 * Keep DT/controller limits in Hz, without truncating board ceilings.
+	 */
 	requested_hz = (u32)context->requested_clk_mhz * NUMBER_1M;
 	if (context->requested_clk_mhz &&
 	    requested_hz > context->spi_max_hz)
-		esp_warn("Initial SPI clock %u MHz exceeds Device Tree cap %u Hz; fallback will be limited to %u MHz\n",
-			 context->requested_clk_mhz, context->spi_max_hz, max_mhz);
+		esp_warn("Requested SPI clock %u MHz exceeds board/controller cap %u Hz\n",
+			 context->requested_clk_mhz, context->spi_max_hz);
 	/* Clock the pending boot event at 1 MHz regardless of the requested
 	 * steady-state rate. The validated boot TLV triggers negotiation. */
 	context->spi_clk_mhz = SPI_BOOTSTRAP_CLK_MHZ;
@@ -1628,6 +1653,9 @@ static int esp_spi_probe(struct spi_device *spi)
 		esp_err("Failed to map handshake GPIO to IRQ: %d\n", status);
 		goto err_clear_dev;
 	}
+	/* Admit one initial assertion that may precede IRQ registration. */
+	context->consumed_handshake_generation =
+		(u32)atomic_read(&context->handshake_generation) - 1U;
 	status = devm_request_irq(&spi->dev, context->handshake_irq,
 				  spi_interrupt_handler,
 				  esp_spi_gpio_irq_flags(context->handshake_gpio),
@@ -1696,7 +1724,7 @@ fail_binding:
 	return status;
 }
 
-static void esp_spi_remove_common(struct spi_device *spi)
+void esp_spi_fd_remove(struct spi_device *spi)
 {
 	struct esp_spi_context *context = spi_get_drvdata(spi);
 
@@ -1706,65 +1734,25 @@ static void esp_spi_remove_common(struct spi_device *spi)
 	esp_spi_release_published_context(context, true);
 }
 
-#if (LINUX_VERSION_CODE < KERNEL_VERSION(5, 18, 0))
-static int esp_spi_remove(struct spi_device *spi)
-{
-	esp_spi_remove_common(spi);
-	return 0;
-}
-#else
-static void esp_spi_remove(struct spi_device *spi)
-{
-	esp_spi_remove_common(spi);
-}
-#endif
-
-static const struct of_device_id esp_spi_of_match[] = {
-	{ .compatible = "espressif,esp32-spi" },
-	{}
-};
-MODULE_DEVICE_TABLE(of, esp_spi_of_match);
-
-static const struct spi_device_id esp_spi_id[] = {
-	{ "esp32-spi", 0 },
-	{}
-};
-MODULE_DEVICE_TABLE(spi, esp_spi_id);
-
-static struct spi_driver esp_spi_driver = {
-	.driver = {
-		.name = "esp_spi",
-		.of_match_table = esp_spi_of_match,
-	},
-	.probe = esp_spi_probe,
-	.remove = esp_spi_remove,
-	.id_table = esp_spi_id,
-};
-
 static void adjust_spi_clock(struct esp_spi_context *context,
 			      u8 spi_clk_mhz)
 {
-	u32 max_mhz;
+	u32 requested, effective;
 
 	if (!spi_clk_mhz || !context->esp_spi_dev)
 		return;
 
-	max_mhz = context->spi_max_hz / NUMBER_1M;
-	if (max_mhz && spi_clk_mhz > max_mhz) {
-		esp_warn("Requested SPI clock %u MHz exceeds Device Tree cap %u Hz; capping to %u MHz\n",
-			 spi_clk_mhz, context->spi_max_hz, max_mhz);
-		spi_clk_mhz = min_t(u32, max_mhz, 255U);
-	}
-
-	/* Preserve master-compatible semantics: a valid firmware boot TLV owns
-	 * the steady-state rate. clockspeed= only selected the pre-negotiation
-	 * startup/fallback rate; Device Tree remains the board safety ceiling. */
-	if (spi_clk_mhz != context->spi_clk_mhz) {
-		esp_info("ESP Reconfigure SPI CLK to %u MHz\n", spi_clk_mhz);
-		context->spi_clk_mhz = spi_clk_mhz;
-		context->esp_spi_dev->max_speed_hz =
-			(u32)spi_clk_mhz * NUMBER_1M;
-	}
+	requested = (u32)spi_clk_mhz * NUMBER_1M;
+	effective = eh_spi_clock_cap(requested, context->spi_max_hz, 0);
+	if (effective != requested)
+		esp_adapter_info(context->adapter,
+			"SPI runtime clock: requested=%uHz board/controller cap=%uHz\n",
+			requested, effective);
+	/* Store the exact Hz rate used by SPI transfers. The MHz field is
+	 * only for diagnostics and the legacy boot-safe state.
+	 */
+	WRITE_ONCE(context->spi_clk_mhz, effective / NUMBER_1M);
+	WRITE_ONCE(context->esp_spi_dev->max_speed_hz, effective);
 }
 
 static int esp_spi_adjust_clock(struct esp_adapter *adapter, u8 spi_clk_mhz)
@@ -1778,14 +1766,14 @@ static int esp_spi_adjust_clock(struct esp_adapter *adapter, u8 spi_clk_mhz)
 	/* Internal zero means the optional BOOT clock TLV was absent. Restore the
 	 * historical initial host rate instead of leaving recovery/bootstrap at
 	 * 1 MHz forever. A real firmware TLV of zero is rejected by main.c. */
-	if (!spi_clk_mhz)
-		spi_clk_mhz = context->requested_clk_mhz ?
-			context->requested_clk_mhz : SPI_INITIAL_CLK_MHZ;
+	spi_clk_mhz = min_t(u32, SPI_MAX_CLK_MHZ,
+		eh_spi_runtime_clock(context->requested_clk_mhz, spi_clk_mhz,
+				     SPI_INITIAL_CLK_MHZ));
 	adjust_spi_clock(context, spi_clk_mhz);
 	return 0;
 }
 
-int esp_spi_init_interface_layer(u32 speed)
+void esp_spi_fd_set_default_clock(u32 speed)
 {
 	if (speed > SPI_MAX_CLK_MHZ) {
 		esp_warn("Requested SPI clock %u MHz exceeds protocol maximum %u MHz; capping\n",
@@ -1793,10 +1781,4 @@ int esp_spi_init_interface_layer(u32 speed)
 		speed = SPI_MAX_CLK_MHZ;
 	}
 	WRITE_ONCE(spi_default_clk_mhz, speed);
-	return spi_register_driver(&esp_spi_driver);
-}
-
-void esp_spi_deinit_interface_layer(void)
-{
-	spi_unregister_driver(&esp_spi_driver);
 }

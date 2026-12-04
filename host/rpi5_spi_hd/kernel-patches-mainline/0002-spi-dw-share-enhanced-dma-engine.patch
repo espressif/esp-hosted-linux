@@ -1,0 +1,136 @@
+spi: dw: share enhanced DMA execution with generic SPI transfers
+
+Separate mapping ownership from submission, completion and error handling.
+Keep the upstream spi-mem wrapper, and expose a mapped-SG executor with
+an optional post-issue clock gate callback for the generic message path.
+
+diff --git a/drivers/spi/spi-dw-dma.c b/drivers/spi/spi-dw-dma.c
+--- a/drivers/spi/spi-dw-dma.c
++++ b/drivers/spi/spi-dw-dma.c
+@@ -867,51 +867,73 @@
+ 	}
+ }
+ 
+-static int dw_spi_enh_mem_dma_transfer(struct spi_mem *mem, const struct spi_mem_op *op)
++/*
++ * Both memory operations and generic enhanced messages use the same
++ * mapped-SG DMA engine. The optional start hook releases a controller's
++ * clock gate only after the descriptor is issued.
++ */
++static int dw_spi_enh_dma_run(struct dw_spi *dws, struct sg_table *sgt,
++			      struct spi_transfer *xfer,
++			      int (*start)(struct dw_spi *dws))
+ {
+-	struct spi_controller *host = mem->spi->controller;
+-	struct dw_spi *dws = spi_controller_get_devdata(host);
+-	struct sg_table sgt;
++	struct dma_chan *chan;
+ 	int ret;
+ 
+-	ret = spi_controller_dma_map_mem_op_data(host, op, &sgt);
++	if (dws->tx_dir) {
++		chan = dws->txchan;
++		ret = dw_spi_dma_submit_tx(dws, sgt->sgl, sgt->nents);
++	} else {
++		chan = dws->rxchan;
++		ret = dw_spi_dma_submit_rx(dws, sgt->sgl, sgt->nents);
++	}
+ 	if (ret)
+-		goto out_clear_dmac;
++		goto out;
+ 
+-	if (dws->tx_dir) {
+-		ret = dw_spi_dma_submit_tx(dws, sgt.sgl, sgt.nents);
++	dma_async_issue_pending(chan);
++	if (start) {
++		ret = start(dws);
+ 		if (ret)
+-			goto out_unmap;
++			goto out;
++	}
+ 
+-		dma_async_issue_pending(dws->txchan);
++	ret = dw_spi_dma_wait(dws, xfer->len, dws->current_freq);
++	if (!ret && (test_bit(DW_SPI_TX_BUSY, &dws->dma_chan_busy) ||
++		     test_bit(DW_SPI_RX_BUSY, &dws->dma_chan_busy)))
++		ret = -EIO;
++	if (!ret)
++		ret = dws->tx_dir ? dw_spi_dma_wait_tx_done(dws, xfer) :
++				   dw_spi_dma_wait_rx_done(dws);
++	if (!ret)
++		ret = dw_spi_check_status(dws, true);
+ 
+-		ret = dw_spi_dma_wait(dws, dws->tx_len, dws->current_freq);
+-		if (!ret)
+-			ret = dw_spi_dma_wait_tx_done(dws, &(struct spi_transfer) {
+-				.speed_hz = dws->current_freq,
+-				.effective_speed_hz = dws->current_freq,
+-			});
+-	} else {
+-		ret = dw_spi_dma_submit_rx(dws, sgt.sgl, sgt.nents);
+-		if (ret)
+-			goto out_unmap;
++out:
++	dw_writel(dws, DW_SPI_DMACR, 0);
++	if (ret)
++		dw_spi_enh_mem_dma_stop(dws);
+ 
+-		dma_async_issue_pending(dws->rxchan);
++	return ret;
++}
+ 
+-		ret = dw_spi_dma_wait(dws, dws->rx_len, dws->current_freq);
+-		if (!ret)
+-			ret = dw_spi_dma_wait_rx_done(dws);
+-	}
++static int dw_spi_enh_mem_dma_transfer(struct spi_mem *mem, const struct spi_mem_op *op)
++{
++	struct spi_controller *host = mem->spi->controller;
++	struct dw_spi *dws = spi_controller_get_devdata(host);
++	struct spi_transfer xfer = {
++		.len = op->data.nbytes,
++		.speed_hz = dws->current_freq,
++		.effective_speed_hz = dws->current_freq,
++	};
++	struct sg_table sgt;
++	int ret;
+ 
+-	if (ret)
+-		dw_spi_enh_mem_dma_stop(dws);
+-	else
+-		ret = dw_spi_check_status(dws, true);
++	ret = spi_controller_dma_map_mem_op_data(host, op, &sgt);
++	if (ret) {
++		dw_writel(dws, DW_SPI_DMACR, 0);
++		return ret;
++	}
+ 
+-out_unmap:
++	ret = dw_spi_enh_dma_run(dws, &sgt, &xfer, NULL);
+ 	spi_controller_dma_unmap_mem_op_data(host, op, &sgt);
+-out_clear_dmac:
+-	dw_writel(dws, DW_SPI_DMACR, 0);
+ 
+ 	return ret;
+ }
+@@ -943,6 +965,7 @@
+ 	.dma_enh_mem_setup	= dw_spi_enh_mem_dma_setup,
+ 	.can_dma_enh_mem	= dw_spi_enh_mem_can_dma,
+ 	.dma_enh_mem_transfer	= dw_spi_enh_mem_dma_transfer,
++	.dma_enh_run		= dw_spi_enh_dma_run,
+ };
+ 
+ void dw_spi_dma_setup_generic(struct dw_spi *dws)
+diff --git a/drivers/spi/spi-dw.h b/drivers/spi/spi-dw.h
+--- a/drivers/spi/spi-dw.h
++++ b/drivers/spi/spi-dw.h
+@@ -189,6 +189,9 @@
+ 	int (*dma_enh_mem_setup)(struct dw_spi *dws);
+ 	bool (*can_dma_enh_mem)(struct spi_controller *host);
+ 	int (*dma_enh_mem_transfer)(struct spi_mem *mem, const struct spi_mem_op *op);
++	int (*dma_enh_run)(struct dw_spi *dws, struct sg_table *sgt,
++			   struct spi_transfer *xfer,
++			   int (*start)(struct dw_spi *dws));
+ };
+ 
+ struct dw_spi {
