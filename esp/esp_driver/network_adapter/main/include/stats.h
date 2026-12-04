@@ -72,8 +72,8 @@ typedef struct {
 void debug_raw_tp_set_seq(struct esp_payload_header *header, uint32_t seq);
 uint32_t debug_raw_tp_get_seq(const struct esp_payload_header *header);
 uint32_t debug_raw_tp_tx_seq_get(void);
-void debug_raw_tp_tx_complete(uint32_t frame_count);
-void debug_raw_tp_tx_failed(uint32_t frame_count);
+void debug_raw_tp_tx_complete(uint32_t run_id, uint32_t frame_count);
+void debug_raw_tp_tx_failed(uint32_t run_id, uint32_t frame_count);
 void debug_update_raw_tp_rx_count(const struct esp_payload_header *header,
                                   uint16_t len);
 void debug_raw_tp_cleanup(void);

@@ -37,6 +37,13 @@ menu "Example Configuration"
                 in Hardware setup.
     endchoice
 
+    # GP-SPI slave capability, independent of the board operating clock.
+    config ESP_HOSTED_SPI_SLAVE_MAX_CLK_MHZ
+        int
+        default 10 if IDF_TARGET_ESP32
+        default 40 if IDF_TARGET_ESP32S2 || IDF_TARGET_ESP32C5 || IDF_TARGET_ESP32C6
+        default 60 if IDF_TARGET_ESP32C2 || IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32C61 || IDF_TARGET_ESP32S31
+
     menu "SPI Configuration"
         depends on ESP_SPI_HOST_INTERFACE
 
@@ -320,17 +327,17 @@ menu "Example Configuration"
     config ESP_SPI_HD_RX_SEGMENT_SIZE
         int "Host-to-ESP segment buffer size"
         range 16 3200
-        default 128
+        default 3200
         help
-            Size of each queued SPI-HD RX segment. The host negotiates the
-            effective size using the controller transfer and message limits.
-            1600 accommodates a full Hosted frame in one segment. The size
-            must be a multiple of four for DMA alignment.
+            Size of each queued SPI-HD RX DMA segment. Two Hosted frames fit
+            in a segment, permitting host-side TX batching. The host
+            negotiates the effective size using controller transfer and
+            message limits. The size must be a multiple of four.
 
     config ESP_SPI_HD_RX_Q_SIZE
         int "Queued host-to-ESP segments"
         range 2 32
-        default 8
+        default 4
 
     config ESP_SPI_HD_DMA_APPEND
         bool "Preload chained SPI-HD DMA descriptors"
@@ -365,16 +372,19 @@ menu "Example Configuration"
         int "Queued E2H input frame buffers"
         depends on ESP_SPI_HD_TX_BATCH
         range 2 8
+        default 2 if IDF_TARGET_ESP32C2
         default 8
         help
-            Input frames use 1600 bytes per slot. Four slots allow two
-            complete aggregates to queue while reducing memory use.
+            Input frames use 1600 bytes per slot. ESP32-C2 defaults to
+            two slots to preserve heap headroom for RX frame assembly.
+            Other targets retain the existing eight-slot default.
 
+    # Silicon capability, not the board operating frequency. The host
+    # selects the actual clock using its controller and board limits.
     config ESP_SPI_HD_MAX_CLK_MHZ
-        int "Maximum SPI-HD clock advertised to host (MHz)"
-        range 1 80
-        default 26 if IDF_TARGET_ESP32C6 || IDF_TARGET_ESP32C61 || IDF_TARGET_ESP32S31
-        default 40
+        int
+        default 40 if IDF_TARGET_ESP32C2
+        default ESP_HOSTED_SPI_SLAVE_MAX_CLK_MHZ
 
     config ESP_SPI_HD_CONTROL_MAX_CLK_MHZ
         int "Maximum single-line SPI-HD clock (MHz)"

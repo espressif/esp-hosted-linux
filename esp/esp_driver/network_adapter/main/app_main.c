@@ -59,6 +59,9 @@
 #include "esp_hosted_pin_validate.h"
 #include "slave_bt.c"
 #include "stats.h"
+#if CONFIG_ESP_SPI_HOST_INTERFACE || CONFIG_ESP_SPI_HD_HOST_INTERFACE
+#include "hosted_spi_common.h"
+#endif
 #include "esp_mac.h"
 
 static const char TAG[] = "FW_MAIN";
@@ -975,7 +978,7 @@ extern void wake_host();
 
 static uint32_t get_extended_capabilities(void)
 {
-    uint32_t cap = 0;
+    uint32_t cap = ESP_EXT_CAP_RAW_TP_FINITE;
 
 #if CONFIG_SOC_WIFI_SUPPORTED
     cap |= ESP_EXT_CAP_SCAN_IE;
@@ -1243,7 +1246,7 @@ void process_tx_pkt(interface_buffer_handle_t *buf_handle)
                 }
                 return;
             }
-            buf_handle->raw_tp_seq = debug_raw_tp_tx_seq_get();
+            /* Keep the producer's immutable header and payload sequence. */
         }
         ret = if_context->if_ops->write(if_handle, buf_handle);
         if (ret <= 0 && !raw_tp_frame) {
@@ -1269,12 +1272,12 @@ void process_tx_pkt(interface_buffer_handle_t *buf_handle)
 #if !CONFIG_ESP_SPI_HOST_INTERFACE && !CONFIG_ESP_SPI_HD_HOST_INTERFACE
         if (raw_tp_frame) {
             if (ret == (int32_t)buf_handle->payload_len) {
-                debug_raw_tp_tx_complete(1);
+                debug_raw_tp_tx_complete(buf_handle->raw_tp_run_id, 1);
             } else {
                 ESP_LOGE(TAG, "RAW_TP_TX_FAILED: seq=%"PRIu32
                          " transport_ret=%"PRId32,
                          buf_handle->raw_tp_seq, ret);
-                debug_raw_tp_tx_failed(1);
+                debug_raw_tp_tx_failed(buf_handle->raw_tp_run_id, 1);
             }
         }
 #endif
@@ -1286,7 +1289,7 @@ void process_tx_pkt(interface_buffer_handle_t *buf_handle)
                  cmd_code, cmd_seq);
         if (raw_tp_frame) {
             ESP_LOGE(TAG, "RAW_TP_TX_FAILED: transport write unavailable");
-            debug_raw_tp_tx_failed(1);
+            debug_raw_tp_tx_failed(buf_handle->raw_tp_run_id, 1);
         }
     }
     /* Post processing */
@@ -1317,6 +1320,8 @@ static void process_low_prio_tx_packets(uint16_t queued, uint8_t *aggr_buf)
     interface_buffer_handle_t buf_handle = {0};
     uint16_t aggr_len = 0;
     uint16_t raw_tp_frames = 0;
+    uint32_t raw_tp_run = 0;
+    uint32_t raw_tp_first_seq = 0;
     bool flush_after_pkt = false;
 
     if (!queued && !low_prio_deferred_valid) {
@@ -1387,7 +1392,9 @@ static void process_low_prio_tx_packets(uint16_t queued, uint8_t *aggr_buf)
         aligned_len = (frame_len + 3) & ~3;
         flush_after_pkt = buf_handle.payload_len <= SDIO_TX_LATENCY_BYPASS_SIZE;
         if (aggr_len && (flush_after_pkt ||
-                         aggr_len + aligned_len > SDIO_TX_AGGR_SIZE)) {
+                         aggr_len + aligned_len > SDIO_TX_AGGR_SIZE ||
+                         (raw_tp_frames && buf_handle.if_type == ESP_TEST_IF &&
+                          raw_tp_run != buf_handle.raw_tp_run_id))) {
             low_prio_deferred = buf_handle;
             low_prio_deferred_valid = true;
             memset(&buf_handle, 0, sizeof(buf_handle));
@@ -1411,11 +1418,13 @@ static void process_low_prio_tx_packets(uint16_t queued, uint8_t *aggr_buf)
         header->offset = htole16(offset);
         header->packet_type = buf_handle.pkt_type;
         if (header->if_type == ESP_TEST_IF) {
-            /* Reserve a contiguous range locally. The global sequence is
-             * committed only if this complete aggregate reaches SDIO TX
-             * completion. */
-            debug_raw_tp_set_seq(header, debug_raw_tp_tx_seq_get() +
-                                         raw_tp_frames);
+            /* Preserve producer identity in both header and payload.
+             * Completion counters are not sequence allocators. */
+            if (!raw_tp_frames) {
+                raw_tp_run = buf_handle.raw_tp_run_id;
+                raw_tp_first_seq = buf_handle.raw_tp_seq;
+            }
+            debug_raw_tp_set_seq(header, buf_handle.raw_tp_seq);
             raw_tp_frames++;
         }
         memcpy(aggr_buf + aggr_len + offset, buf_handle.payload,
@@ -1441,19 +1450,19 @@ static void process_low_prio_tx_packets(uint16_t queued, uint8_t *aggr_buf)
 
             if (raw_tp_frames) {
                 if (ret == (int32_t)aggr_len) {
-                    debug_raw_tp_tx_complete(raw_tp_frames);
+                    debug_raw_tp_tx_complete(raw_tp_run, raw_tp_frames);
                 } else {
                     ESP_LOGE(TAG, "RAW_TP_TX_FAILED: first_seq=%"PRIu32
                              " frames=%u transport_ret=%"PRId32,
-                             debug_raw_tp_tx_seq_get(), raw_tp_frames, ret);
-                    debug_raw_tp_tx_failed(raw_tp_frames);
+                             raw_tp_first_seq, raw_tp_frames, ret);
+                    debug_raw_tp_tx_failed(raw_tp_run, raw_tp_frames);
                 }
             }
         } else if (raw_tp_frames) {
             ESP_LOGE(TAG, "RAW_TP_TX_FAILED: first_seq=%"PRIu32
                      " frames=%u transport write unavailable",
-                     debug_raw_tp_tx_seq_get(), raw_tp_frames);
-            debug_raw_tp_tx_failed(raw_tp_frames);
+                     raw_tp_first_seq, raw_tp_frames);
+            debug_raw_tp_tx_failed(raw_tp_run, raw_tp_frames);
         }
     }
 
@@ -1492,6 +1501,9 @@ void send_task(void* pvParameters)
     uint16_t high_prio_pkt_waiting = 0;
     uint16_t mid_prio_pkt_waiting = 0;
     uint16_t low_prio_pkt_waiting = 0;
+#if CONFIG_ESP_SPI_HOST_INTERFACE || CONFIG_ESP_SPI_HD_HOST_INTERFACE
+    TickType_t last_idle_window = xTaskGetTickCount();
+#endif
 #if CONFIG_ESP_SDIO_HOST_INTERFACE
     uint8_t *sdio_aggr_buf = heap_caps_malloc(SDIO_TX_AGGR_SIZE, MALLOC_CAP_DMA);
 
@@ -1501,6 +1513,9 @@ void send_task(void* pvParameters)
 #endif
 
     while (1) {
+#if CONFIG_ESP_SPI_HOST_INTERFACE || CONFIG_ESP_SPI_HD_HOST_INTERFACE
+        esp_hosted_spi_idle_window(&last_idle_window);
+#endif
         high_prio_pkt_waiting = uxQueueMessagesWaiting(to_host_queue[PRIO_Q_HIGH]);
         mid_prio_pkt_waiting = uxQueueMessagesWaiting(to_host_queue[PRIO_Q_MID]);
         low_prio_pkt_waiting = uxQueueMessagesWaiting(to_host_queue[PRIO_Q_LOW]);
@@ -1778,8 +1793,14 @@ done:
 void recv_task(void* pvParameters)
 {
     interface_buffer_handle_t buf_handle;
+#if CONFIG_ESP_SPI_HOST_INTERFACE || CONFIG_ESP_SPI_HD_HOST_INTERFACE
+    TickType_t last_idle_window = xTaskGetTickCount();
+#endif
 
     for (;;) {
+#if CONFIG_ESP_SPI_HOST_INTERFACE || CONFIG_ESP_SPI_HD_HOST_INTERFACE
+        esp_hosted_spi_idle_window(&last_idle_window);
+#endif
 
         if (!datapath) {
             /* Datapath is not enabled by host yet*/
@@ -1957,7 +1978,16 @@ void app_main()
 #endif
 
     for (prio_q_idx = 0; prio_q_idx < MAX_PRIORITY_QUEUES; prio_q_idx++) {
-        to_host_queue[prio_q_idx] = xQueueCreate(TO_HOST_QUEUE_SIZE, sizeof(interface_buffer_handle_t));
+        unsigned int depth = TO_HOST_QUEUE_SIZE;
+#if CONFIG_ESP_SPI_HD_HOST_INTERFACE && CONFIG_IDF_TARGET_ESP32C2
+        /* A 20-frame bulk backlog can consume ~30 KiB on C2 before
+         * the HD TX pool. Bound only the data queue; preserve control
+         * and HCI queue depths.
+         */
+        if (prio_q_idx == PRIO_Q_LOW)
+            depth = 4;
+#endif
+        to_host_queue[prio_q_idx] = xQueueCreate(depth, sizeof(interface_buffer_handle_t));
         assert(to_host_queue[prio_q_idx] != NULL);
     }
 

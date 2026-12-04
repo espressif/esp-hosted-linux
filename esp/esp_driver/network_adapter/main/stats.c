@@ -15,6 +15,9 @@
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "esp_timer.h"
+#if CONFIG_ESP_SPI_HOST_INTERFACE || CONFIG_ESP_SPI_HD_HOST_INTERFACE
+#include "hosted_spi_common.h"
+#endif
 
 static const char TAG[] = "stats";
 extern volatile uint8_t datapath;
@@ -142,6 +145,7 @@ static uint32_t raw_tp_tx_seq_local;
 static uint32_t raw_tp_rx_expected_seq;
 static uint64_t raw_tp_rx_window;
 static uint32_t s_raw_tp_run_id;
+static uint32_t s_raw_tp_frame_limit;
 static uint64_t raw_tp_rx_total;
 static uint64_t raw_tp_rx_lost;
 static uint64_t raw_tp_rx_dup;
@@ -216,9 +220,11 @@ static bool raw_tp_pattern_valid(const uint8_t *data, size_t len, uint32_t seq, 
     return true;
 }
 
-static void raw_tp_reset_stats(void)
+static void raw_tp_reset_stats(uint32_t run_id, uint32_t limit)
 {
     portENTER_CRITICAL(&raw_tp_stats_lock);
+    s_raw_tp_run_id = run_id;
+    s_raw_tp_frame_limit = limit;
     test_raw_tp_rx_len = 0;
     raw_tp_tx_seq = 0;
     raw_tp_tx_seq_local = 0;
@@ -270,24 +276,40 @@ uint32_t debug_raw_tp_tx_seq_get(void)
     return seq;
 }
 
-void debug_raw_tp_tx_failed(uint32_t frame_count)
+/* A descriptor can outlive its producer and command session. Check the
+ * original run identity under the same lock as the counter mutation. */
+static bool raw_tp_e2h_active_locked(uint32_t run_id)
+{
+    return run_id && run_id == s_raw_tp_run_id &&
+           (raw_tp_active_type == CMD_RAW_TP_ESP_TO_HOST ||
+            raw_tp_active_type == CMD_RAW_TP_BIDIRECTIONAL);
+}
+
+void debug_raw_tp_tx_failed(uint32_t run_id, uint32_t frame_count)
 {
     portENTER_CRITICAL(&raw_tp_stats_lock);
-    raw_tp_tx_failed_frames += frame_count;
+    if (raw_tp_e2h_active_locked(run_id))
+        raw_tp_tx_failed_frames += frame_count;
     portEXIT_CRITICAL(&raw_tp_stats_lock);
 }
 
-void debug_raw_tp_tx_complete(uint32_t frame_count)
+void debug_raw_tp_tx_complete(uint32_t run_id, uint32_t frame_count)
 {
     portENTER_CRITICAL(&raw_tp_stats_lock);
-    raw_tp_tx_seq += frame_count;
-    test_raw_tp_rx_len += (uint64_t)frame_count * TEST_RAW_TP__BUF_SIZE;
+    if (raw_tp_e2h_active_locked(run_id)) {
+        raw_tp_tx_seq += frame_count;
+        test_raw_tp_rx_len += (uint64_t)frame_count * TEST_RAW_TP__BUF_SIZE;
+    }
     portEXIT_CRITICAL(&raw_tp_stats_lock);
 }
 
 uint32_t debug_raw_tp_get_run_id(void)
 {
-    return s_raw_tp_run_id;
+    uint32_t run;
+    portENTER_CRITICAL(&raw_tp_stats_lock);
+    run = s_raw_tp_run_id;
+    portEXIT_CRITICAL(&raw_tp_stats_lock);
+    return run;
 }
 
 bool debug_raw_tp_is_e2h_active(void)
@@ -298,9 +320,25 @@ bool debug_raw_tp_is_e2h_active(void)
 
 bool debug_raw_tp_is_run_active(uint32_t run_id)
 {
-    return (raw_tp_active_type == CMD_RAW_TP_ESP_TO_HOST ||
-            raw_tp_active_type == CMD_RAW_TP_BIDIRECTIONAL) &&
-           (run_id == s_raw_tp_run_id);
+    bool active;
+    portENTER_CRITICAL(&raw_tp_stats_lock);
+    active = raw_tp_e2h_active_locked(run_id);
+    portEXIT_CRITICAL(&raw_tp_stats_lock);
+    return active;
+}
+
+static void raw_tp_set_active_type(uint32_t type)
+{
+    portENTER_CRITICAL(&raw_tp_stats_lock);
+    raw_tp_active_type = type;
+    portEXIT_CRITICAL(&raw_tp_stats_lock);
+}
+
+static bool raw_tp_h2e_active_locked(uint32_t run_id)
+{
+    return run_id && run_id == s_raw_tp_run_id &&
+           (raw_tp_active_type == CMD_RAW_TP_HOST_TO_ESP ||
+            raw_tp_active_type == CMD_RAW_TP_BIDIRECTIONAL);
 }
 
 void debug_update_raw_tp_rx_count(const struct esp_payload_header *header,
@@ -310,6 +348,7 @@ void debug_update_raw_tp_rx_count(const struct esp_payload_header *header,
     uint32_t run_id = 0;
     int32_t diff;
     uint16_t offset;
+    bool payload_valid;
     const struct raw_tp_packet *tp_pkt;
 
     if ((raw_tp_active_type != CMD_RAW_TP_HOST_TO_ESP &&
@@ -326,18 +365,22 @@ void debug_update_raw_tp_rx_count(const struct esp_payload_header *header,
         run_id = s_raw_tp_run_id;
     }
 
-    if (run_id != s_raw_tp_run_id)
+    if (run_id != debug_raw_tp_get_run_id())
         return;
 
-    if (len != TEST_RAW_TP__BUF_SIZE ||
-        !raw_tp_pattern_valid((const uint8_t *)header + offset, len,
-                              seq, run_id)) {
-        portENTER_CRITICAL(&raw_tp_stats_lock);
+    payload_valid = len == TEST_RAW_TP__BUF_SIZE &&
+        raw_tp_pattern_valid((const uint8_t *)header + offset, len, seq, run_id);
+    portENTER_CRITICAL(&raw_tp_stats_lock);
+    /* RX validation can race with a new command while computing the pattern. */
+    if (!raw_tp_h2e_active_locked(run_id)) {
+        portEXIT_CRITICAL(&raw_tp_stats_lock);
+        return;
+    }
+    if (!payload_valid) {
         raw_tp_rx_bad_payload++;
         portEXIT_CRITICAL(&raw_tp_stats_lock);
         return;
     }
-    portENTER_CRITICAL(&raw_tp_stats_lock);
     diff = (int32_t)(seq - raw_tp_rx_expected_seq);
     raw_tp_rx_total++;
     test_raw_tp_rx_len += len;
@@ -430,6 +473,9 @@ static void raw_tp_timer_func(void *arg)
     reorder = raw_tp_rx_reorder;
     bad_payload = raw_tp_rx_bad_payload;
     tx_seq = raw_tp_tx_seq;
+    uint32_t run_id = s_raw_tp_run_id;
+    uint32_t limit = s_raw_tp_frame_limit;
+    uint32_t expected = raw_tp_rx_expected_seq;
     interval = raw_tp_interval++;
     portEXIT_CRITICAL(&raw_tp_stats_lock);
 
@@ -439,9 +485,10 @@ static void raw_tp_timer_func(void *arg)
              interval, interval + 1, actual_bandwidth);
     ESP_LOGI(TAG, "RAW_TP %"PRIu32"-%"PRIu32" sec tx_completed=%"PRIu32
              " tx_failed=%"PRIu64" seq_total=%"PRIu64
-             " lost=%"PRIu64" dup=%"PRIu64" reorder=%"PRIu64" bad_payload=%"PRIu64,
+             " lost=%"PRIu64" dup=%"PRIu64" reorder=%"PRIu64" bad_payload=%"PRIu64
+             " run_id=%"PRIu32" limit=%"PRIu32" expected=%"PRIu32,
              interval, interval + 1, tx_seq, failed,
-             total, lost, dup, reorder, bad_payload);
+             total, lost, dup, reorder, bad_payload, run_id, limit, expected);
 
     portENTER_CRITICAL(&raw_tp_stats_lock);
     s_raw_tp_timer_in_callback = false;
@@ -451,6 +498,9 @@ static void raw_tp_timer_func(void *arg)
 static void raw_tp_tx_task(void *pvParameters)
 {
     uint32_t my_gen = (uint32_t)(uintptr_t)pvParameters;
+#if CONFIG_ESP_SPI_HOST_INTERFACE || CONFIG_ESP_SPI_HD_HOST_INTERFACE
+    TickType_t last_idle_window = xTaskGetTickCount();
+#endif
 
     portENTER_CRITICAL(&raw_tp_stats_lock);
     if (s_raw_tp_task_should_stop || s_raw_tp_task_state == RAW_TP_TASK_STOPPING) {
@@ -473,15 +523,40 @@ static void raw_tp_tx_task(void *pvParameters)
             continue;
         }
 
-        uint8_t *tx_buf = heap_caps_malloc(TEST_RAW_TP__BUF_SIZE, MALLOC_CAP_DMA);
-        if (!tx_buf) {
+        /*
+         * Reserve Hosted header headroom in the original DMA allocation.
+         * SPI can then transfer ownership directly into its TX queue instead
+         * of allocating/copying a second DMA buffer for every raw frame.
+         * This matters on small-memory C2 where transient DMA allocation
+         * pressure must backpressure the producer rather than create a
+         * sequence hole after generic E2H queue admission.
+         */
+        if (s_raw_tp_frame_limit && raw_tp_tx_seq_local >= s_raw_tp_frame_limit) {
+            /* Keep the run active: transport-owned buffers still need to drain. */
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+        const size_t raw_headroom = sizeof(struct esp_payload_header);
+        uint8_t *tx_storage = heap_caps_malloc(raw_headroom + TEST_RAW_TP__BUF_SIZE,
+                                               MALLOC_CAP_DMA);
+        if (!tx_storage) {
             vTaskDelay(1);
             continue;
         }
-        memset(tx_buf, 0, TEST_RAW_TP__BUF_SIZE);
+        memset(tx_storage, 0, raw_headroom + TEST_RAW_TP__BUF_SIZE);
+        uint8_t *tx_buf = tx_storage + raw_headroom;
 
         struct raw_tp_packet *tp_pkt = (struct raw_tp_packet *)tx_buf;
-        uint32_t cur_seq = raw_tp_tx_seq_local++;
+        uint32_t cur_seq;
+
+        /*
+         * Sequence identity belongs to the produced payload, not transport
+         * completion. Serialize allocation so even an unexpected overlapping
+         * producer incarnation cannot publish the same sequence twice.
+         */
+        portENTER_CRITICAL(&raw_tp_stats_lock);
+        cur_seq = raw_tp_tx_seq_local++;
+        portEXIT_CRITICAL(&raw_tp_stats_lock);
         tp_pkt->seq = htole32(cur_seq);
         tp_pkt->run_id = htole32(s_raw_tp_run_id);
         raw_tp_pattern_fill(tx_buf, TEST_RAW_TP__BUF_SIZE, cur_seq, s_raw_tp_run_id);
@@ -490,7 +565,7 @@ static void raw_tp_tx_task(void *pvParameters)
         buf_handle.if_type = ESP_TEST_IF;
         buf_handle.if_num = 0;
         buf_handle.payload = tx_buf;
-        buf_handle.priv_buffer_handle = tx_buf;
+        buf_handle.priv_buffer_handle = tx_storage;
         buf_handle.free_buf_handle = heap_caps_free;
         buf_handle.payload_len = TEST_RAW_TP__BUF_SIZE;
         buf_handle.pkt_type = PACKET_TYPE_DATA;
@@ -506,9 +581,13 @@ static void raw_tp_tx_task(void *pvParameters)
         }
 
         if (q_ret != pdTRUE) {
-            heap_caps_free(tx_buf);
+            heap_caps_free(tx_storage);
             break;
         }
+#if CONFIG_ESP_SPI_HOST_INTERFACE || CONFIG_ESP_SPI_HD_HOST_INTERFACE
+        /* The queue owns the frame; do not block with producer ownership. */
+        esp_hosted_spi_idle_window(&last_idle_window);
+#endif
     }
 
     portENTER_CRITICAL(&raw_tp_stats_lock);
@@ -594,7 +673,7 @@ static void raw_tp_stop_timer(void)
 
 static void raw_tp_stop_resources(bool stop_task)
 {
-    raw_tp_active_type = 0;
+    raw_tp_set_active_type(0);
     raw_tp_stop_timer();
     if (stop_task)
         raw_tp_stop_task();
@@ -603,7 +682,7 @@ static void raw_tp_stop_resources(bool stop_task)
 void debug_raw_tp_cleanup(void)
 {
     raw_tp_stop_resources(true);
-    raw_tp_reset_stats();
+    raw_tp_reset_stats(debug_raw_tp_get_run_id(), 0);
 }
 
 static esp_err_t start_timer_to_display_raw_tp(void)
@@ -764,6 +843,7 @@ int process_raw_tp(uint8_t if_type, uint8_t *payload, uint16_t payload_len)
     esp_err_t setup_ret = ESP_OK;
     int ret;
     bool need_tx_task;
+    uint32_t frame_limit = 0, run_id;
 
     if (!payload || payload_len < sizeof(struct command_header)) {
         ESP_LOGE(TAG, "Invalid raw throughput command len=%u", payload_len);
@@ -776,6 +856,12 @@ int process_raw_tp(uint8_t if_type, uint8_t *payload, uint16_t payload_len)
         header->cmd_code != CMD_RAW_TP_BIDIRECTIONAL) {
         ESP_LOGE(TAG, "Invalid raw throughput command code=%u", header->cmd_code);
         return ESP_ERR_INVALID_ARG;
+    }
+    if (payload_len >= sizeof(struct cmd_raw_tp_finite)) {
+        const struct cmd_raw_tp_finite *finite = (const void *)payload;
+        frame_limit = le32toh(finite->frame_count);
+        if (!frame_limit || frame_limit > ESP_RAW_TP_MAX_FRAMES)
+            return ESP_ERR_INVALID_ARG;
     }
     need_tx_task = header->cmd_code == CMD_RAW_TP_ESP_TO_HOST ||
                    header->cmd_code == CMD_RAW_TP_BIDIRECTIONAL;
@@ -794,11 +880,20 @@ int process_raw_tp(uint8_t if_type, uint8_t *payload, uint16_t payload_len)
      * firmware producer, so tear down any E2H task immediately on a direction
      * switch. Restart the timer so each run begins on a fresh one-second
      * measurement boundary. */
-    raw_tp_active_type = 0;
-    if (!need_tx_task)
-        raw_tp_stop_task();
+    raw_tp_set_active_type(0);
+    raw_tp_stop_task();
     raw_tp_stop_timer();
 
+    if (payload_len >= sizeof(struct cmd_raw_tp)) {
+        const struct cmd_raw_tp *raw_cmd = (const void *)payload;
+        run_id = le32toh(raw_cmd->run_id);
+    } else {
+        run_id = debug_raw_tp_get_run_id() + 1;
+    }
+    if (!run_id)
+        run_id = 1;
+    /* Install identity and zero counters before publishing any timer sample. */
+    raw_tp_reset_stats(run_id, frame_limit);
     setup_ret = init_raw_tp_timer();
     if (setup_ret == ESP_OK && need_tx_task)
         setup_ret = init_raw_tp_test_task();
@@ -810,18 +905,6 @@ int process_raw_tp(uint8_t if_type, uint8_t *payload, uint16_t payload_len)
     resp_header->seq_num = header->seq_num;
     buf_handle.priv_buffer_handle = buf_handle.payload;
     buf_handle.free_buf_handle = free;
-
-    if (setup_ret == ESP_OK) {
-        if (payload_len >= sizeof(struct cmd_raw_tp)) {
-            struct cmd_raw_tp *raw_cmd = (struct cmd_raw_tp *)payload;
-            s_raw_tp_run_id = le32toh(raw_cmd->run_id);
-        } else {
-            s_raw_tp_run_id++;
-        }
-        if (!s_raw_tp_run_id)
-            s_raw_tp_run_id = 1;
-        raw_tp_reset_stats();
-    }
 
     ret = send_command_response(&buf_handle);
     if (ret != pdTRUE) {
@@ -838,7 +921,7 @@ int process_raw_tp(uint8_t if_type, uint8_t *payload, uint16_t payload_len)
         return setup_ret;
     }
 
-    raw_tp_active_type = header->cmd_code;
+    raw_tp_set_active_type(header->cmd_code);
     debug_get_raw_tp_conf(header->cmd_code);
     return ESP_OK;
 }

@@ -177,6 +177,7 @@ struct esp_adapter {
 	struct esp_rcp_boot_state rcp_boot;
 	struct esp_rcp_ref *rcp_ref;
 	u32                     raw_tp_mode;
+	u32                     raw_tp_frames;
 	/* One-shot OTA request owned by this firmware session. */
 	char                    *ota_path;
 	atomic_t                state;

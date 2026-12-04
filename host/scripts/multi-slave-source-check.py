@@ -20,6 +20,7 @@ FILES = {
     "dispatch": "esp_transport.c",
     "make": "Makefile",
     "spi": "spi/esp_spi.c",
+    "spi_frontend": "spi/esp_spi_driver.c",
     "sdio": "sdio/esp_sdio.c",
     "usb": "usb/esp_usb.c",
     "spi_hd": "spi_hd/esp_spi_hd.c",
@@ -128,12 +129,17 @@ def main() -> int:
     for name in ("spi", "sdio", "usb", "spi_hd"):
         require("Makefile", f"ESP_BUILD_{name.upper()}" in make,
                 f"{name} compile guard missing", errors)
-        require("Makefile", f"{name} hosted" in make,
+        require("Makefile", f"{'spi' if name == 'spi_hd' else name} hosted" in make,
                 f"{name} is not included by target=hosted", errors)
     require("SPI-HD",
             "ESP_BUILD_SPI_HD" in make and
-            "esp_spi_hd_init_interface_layer" in src["dispatch"] and
-            "esp_spi_hd_deinit_interface_layer" in src["dispatch"] and
+            "esp_spi_init_interface_layer" in src["dispatch"] and
+            "esp_spi_hd_set_default_clock" in src["dispatch"] and
+            "spi/esp_spi_driver.o" in make and
+            src["spi_frontend"].count("spi_register_driver(") == 1 and
+            all("spi_register_driver(" not in src[name] for name in ("spi", "spi_hd")) and
+            "esp_spi_fd_probe" in src["spi_frontend"] and
+            "esp_spi_hd_probe" in src["spi_frontend"] and
             ".chipset_mask = ESP_SPI_HD_CHIPSET_MASK" in src["spi_hd"] and
             ".adjust_clock = esp_spi_hd_adjust_clock" in src["spi_hd"] and
             ".shutdown = esp_spi_hd_shutdown" in src["spi_hd"] and
@@ -158,12 +164,12 @@ def main() -> int:
     require("RAW_TP",
             "#if TEST_RAW_TP\nint esp_raw_tp_state_init(" in src["stats"] and
             src["stats"].count("int esp_raw_tp_state_init(") == 2 and
-            "esp_raw_tp_tx_failed(ctx->adapter," in src["spi_hd"] and
+            "esp_raw_tp_tx_failed_run(ctx->adapter," in src["spi_hd"] and
             "esp_raw_tp_queue_resume(adapter)" in src["spi_hd"] and
             "esp_raw_tp_queue_pause(ctx->adapter)" in src["spi_hd"] and
             "spihd_tx_dequeued(ctx)" in src["spi_hd"] and
             "++ctx->rx_retries" in src["spi_hd"] and
-            "esp_raw_tp_tx_seq_get(ctx->adapter)" in src["spi_hd"] and
+            "esp_raw_tp_set_seq(" not in src["spi_hd"] and
             "esp_raw_tp_tx_complete(ctx->adapter," in src["spi_hd"] and
             not re.search(r"esp_raw_tp_queue_resume\s*\(\s*\)", src["spi_hd"]) and
             not re.search(r"esp_raw_tp_tx_seq_get\s*\(\s*\)", src["spi_hd"]),
@@ -401,13 +407,21 @@ def main() -> int:
     # The mixed core calls one renamed set of C entry points per backend.
     # A missing or duplicate generic implementation breaks modpost/linking;
     # check the definitions rather than trusting only a listed header.
-    for name in ("spi", "sdio", "usb", "spi_hd"):
+    for name in ("spi", "sdio", "usb"):
+        owner = "spi_frontend" if name == "spi" else name
         for suffix in ("init_interface_layer", "deinit_interface_layer"):
             symbol = f"esp_{name}_{suffix}"
-            require(name, has_definition(src[name], symbol),
+            require(name, has_definition(src[owner], symbol),
                     f"missing backend target {symbol}", errors)
             require("header", f"{symbol}(" in src["backends"],
                     f"declaration missing for {symbol}", errors)
+    for name, prefix in (("spi", "esp_spi_fd"), ("spi_hd", "esp_spi_hd")):
+        for suffix in ("probe", "remove", "set_default_clock"):
+            symbol = f"{prefix}_{suffix}"
+            require(name, has_definition(src[name], symbol) and
+                    f"{symbol}(" in src["backends"],
+                    f"missing per-device SPI engine target {symbol}", errors)
+    for name in ("spi", "sdio", "usb", "spi_hd"):
         require(name, all(field in src[name] for field in
                           (".chipset_mask =", ".wlan_cap =",
                            ".tx_aggregate_max =", ".tx_aggregate_align =")),
@@ -2004,13 +2018,13 @@ def main() -> int:
     raw_run = function_body(src["stats"], "esp_raw_tp_alloc_run_id")
     require("RAW_TP",
             "get_random_bytes(&run_id, sizeof(run_id))" in raw_run and
-            "!run_id || run_id == tp->host_raw_tp_run_id" in raw_run and
+            "!run_id || run_id == READ_ONCE(tp->host_raw_tp_run_id)" in raw_run and
             "tp->host_raw_tp_run_id = run_id;" in raw_run,
             "raw run ID must fence stale packets across adapter allocations",
             errors)
 
     # Raw mode is a bitmask: bidirectional must use the same H2E queue
-    # resume, sequence rewrite and transport-completion accounting as TX-only.
+    # resume, immutable producer sequence and completion accounting as TX-only.
     for bus in ("spi", "sdio"):
         require("RAW_TP",
                 not re.search(r"esp_" + bus +

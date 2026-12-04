@@ -31,6 +31,38 @@ class SpiHdExtractionTests(unittest.TestCase):
         self.assertIn("SPIHD_CAP_PEER_RESTART", firmware)
         self.assertIn("spi_hd_check_restart();", firmware)
 
+    def test_command_reserve_is_used_by_write_path(self):
+        source = (ROOT / "host/spi_hd/esp_spi_hd.c").read_text()
+        write = extract_typed_function(source, "spihd_write_packet", "int")
+        self.assertIn("command = header->packet_type == PACKET_TYPE_COMMAND_REQUEST;", write)
+        self.assertIn("prio = command ? PRIO_Q_HIGH", write)
+        self.assertIn("spihd_tx_has_room(atomic_read(&ctx->tx_pending), command)", write)
+        self.assertIn("!command && !spihd_tx_has_room(atomic_read(&ctx->tx_pending), false)", write)
+        self.assertLess(write.index("spin_lock_irqsave"), write.index("spihd_tx_has_room"))
+        self.assertLess(write.index("spihd_tx_has_room"), write.index("atomic_inc(&ctx->tx_pending)"))
+
+    def test_firmware_rx_frame_pool_ownership_and_credit_backpressure(self):
+        fw = (ROOT / "esp/esp_driver/network_adapter/main/spi_hd_slave_api.c").read_text()
+        consume = extract_typed_function(fw, "spi_hd_consume_segment", "void")
+        validate = extract_typed_function(fw, "spi_hd_validate_complete_frame", "bool")
+        release = extract_typed_function(fw, "spi_hd_release_rx_frame", "void")
+        reset = extract_typed_function(fw, "spi_hd_reset_assembly", "void")
+        worker = extract_typed_function(fw, "spi_hd_rx_task", "void")
+        cleanup = extract_typed_function(fw, "spi_hd_cleanup_resources", "void")
+        self.assertNotIn("heap_caps_malloc", consume)
+        self.assertIn("spi_hd_wait_queue_receive(s_rx_free_frames, &s_frame_buf)", consume)
+        self.assertIn("out->free_buf_handle = spi_hd_release_rx_frame;", validate)
+        self.assertIn("xQueueSend(s_rx_free_frames, &frame, 0)", release)
+        self.assertIn("spi_hd_release_rx_frame(s_frame_buf)", reset)
+        self.assertLess(consume.index("s_frame_buf = NULL;"), consume.index("spi_hd_queue_rx_frame(&frame)"))
+        self.assertLess(worker.index("spi_hd_consume_segment("), worker.index("ret_trans->trans_len = 0;"))
+        self.assertLess(cleanup.index("esp_hosted_spi_queues_destroy(spi_hd_rx_queue)"),
+                        cleanup.index("uxQueueMessagesWaiting(s_rx_free_frames)"))
+        self.assertLess(cleanup.index("uxQueueMessagesWaiting(s_rx_free_frames)"),
+                        cleanup.index("vQueueDelete(s_rx_free_frames)"))
+        self.assertLess(cleanup.index("vQueueDelete(s_rx_free_frames)"),
+                        cleanup.index("heap_caps_free(s_rx_frame_pool[n])"))
+
     def test_missing_ack_fails_extractor(self):
         with self.assertRaises(ValueError):
             extract_function("static bool spihd_other(void) { return true; }",

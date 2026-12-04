@@ -119,6 +119,44 @@ class SpiParserExtractionTests(unittest.TestCase):
         self.assertNotIn(".mode = SPI_MODE_2", fw_source)
         self.assertIn("CONFIG_ESP_SPI_MODE < SPI_MODE_0 || CONFIG_ESP_SPI_MODE > SPI_MODE_3", fw_source)
 
+    def test_fd_spi_handshake_credit_is_per_binding(self):
+        source = (ROOT / "host/spi/esp_spi.c").read_text()
+        work = extract_typed_function(source, "esp_spi_work", "void")
+        bootstrap = extract_typed_function(source, "esp_spi_bootstrap_check_boot", "int")
+        for fn, consume in (
+            (work, "context->consumed_handshake_generation = handshake_generation_before;"),
+            (bootstrap, "context->consumed_handshake_generation = generation;"),
+        ):
+            self.assertIn("esp_spi_next_slot_ready(", fn)
+            self.assertLess(fn.index("esp_spi_next_slot_ready("), fn.index(consume))
+            self.assertLess(fn.index(consume), fn.index("spi_sync_transfer("))
+        self.assertLess(work.index("esp_spi_next_slot_ready("), work.index("esp_priority_dequeue("))
+        self.assertIn("consumed_handshake_generation",
+                      (ROOT / "host/spi/esp_spi.h").read_text())
+
+    def test_spi_firmware_workers_leave_idle_windows(self):
+        fw = ROOT / "esp/esp_driver/network_adapter/main"
+        helper = (fw / "include/hosted_spi_common.h").read_text()
+        self.assertIn("(TickType_t)(now - *last) >= pdMS_TO_TICKS(100)", helper)
+        self.assertIn("vTaskDelay(1);", helper)
+        for path, name in (
+            ("spi_slave_api.c", "spi_transaction_post_process_task"),
+            ("spi_hd_slave_api.c", "spi_hd_rx_task"),
+            ("spi_hd_slave_api.c", "spi_hd_tx_done_task"),
+            ("spi_hd_slave_api.c", "spi_hd_tx_batch_task"),
+            ("stats.c", "raw_tp_tx_task"),
+            ("app_main.c", "send_task"),
+            ("app_main.c", "recv_task"),
+        ):
+            with self.subTest(path=path, task=name):
+                source = (fw / path).read_text()
+                # The common app workers are externally visible, unlike
+                # the transport-local workers handled by the extractor.
+                if path == "app_main.c":
+                    source = source.replace(f"\nvoid {name}(", f"\nstatic void {name}(", 1)
+                body = extract_typed_function(source, name, "void")
+                self.assertIn("esp_hosted_spi_idle_window(&last_idle_window);", body)
+
     def test_missing_source_path_fails_extraction(self):
         with self.assertRaises(ValueError):
             extract_function("static bool spi_foo(void) { return true; }",

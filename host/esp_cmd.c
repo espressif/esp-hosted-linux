@@ -3711,7 +3711,14 @@ int cmd_init_raw_tp_task_timer(struct esp_wifi_device *priv)
 		return -EINVAL;
 	}
 
-	cmd_len = sizeof(struct cmd_raw_tp);
+	if (priv->adapter->raw_tp_frames > ESP_RAW_TP_MAX_FRAMES)
+		return -EINVAL;
+	if (priv->adapter->raw_tp_frames &&
+	    !(priv->adapter->ext_capabilities & ESP_EXT_CAP_RAW_TP_FINITE))
+		return -EOPNOTSUPP;
+	cmd_len = priv->adapter->raw_tp_frames ? sizeof(struct cmd_raw_tp_finite) :
+					       sizeof(struct cmd_raw_tp);
+	test_raw_tp_cleanup(priv->adapter);
 	mode = READ_ONCE(priv->adapter->raw_tp_mode);
 	run_id = esp_raw_tp_alloc_run_id(priv->adapter);
 
@@ -3741,6 +3748,9 @@ int cmd_init_raw_tp_task_timer(struct esp_wifi_device *priv)
 	cmd = (struct cmd_raw_tp *)(cmd_node->cmd_skb->data +
 				    sizeof(struct esp_payload_header));
 	cmd->run_id = esp_wire_cpu_to_le32(run_id);
+	if (priv->adapter->raw_tp_frames)
+		((struct cmd_raw_tp_finite *)cmd)->frame_count =
+			esp_wire_cpu_to_le32(priv->adapter->raw_tp_frames);
 
 	queue_cmd_node(priv->adapter, cmd_node, ESP_CMD_DFLT_PRIO);
 

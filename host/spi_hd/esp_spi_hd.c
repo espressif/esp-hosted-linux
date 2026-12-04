@@ -52,6 +52,7 @@
 #include "esp_spi_common.h"
 #include "esp_spi_hd.h"
 #include "esp_spi_hd_wire.h"
+#include "../../common/hosted_spi_clock_policy.h"
 #include "esp_stats.h"
 #include "esp_transport_backend.h"
 #include "esp_utils.h"
@@ -169,6 +170,27 @@ static size_t spihd_control_offset(void)
 		     SPIHD_SIO_HDR_MAX, spihd_control_alignment());
 }
 
+/* SIO can clock command/address/dummy and payload in one ordinary SPI
+ * frame. Bound the complete message, not merely the payload; the caller
+ * owns an aligned TX and RX staging area of this maximum size.
+ */
+static bool spihd_wide_payload_fits(u8 lines, size_t len, bool bpw32,
+				    bool tx_buffer_ready)
+{
+	return (lines == 2 || lines == 4) && len > SPIHD_BULK_MIN_BYTES &&
+	       !(len & 3) && bpw32 && tx_buffer_ready;
+}
+
+static bool spihd_sio_frame_fits(size_t len, size_t header_len,
+				 size_t transfer_max, size_t message_max)
+{
+	return len && len <= SPI_HD_TX_BATCH_MAX &&
+	       header_len && header_len <= SPIHD_SIO_HDR_MAX &&
+	       transfer_max >= header_len && message_max >= header_len &&
+	       len <= transfer_max - header_len &&
+	       len <= message_max - header_len;
+}
+
 /* Derive the segment limit from slave and controller capacities. */
 static u32 spihd_effective_tx_segment(u32 negotiated, size_t max_transfer,
 				      size_t max_message)
@@ -251,29 +273,33 @@ static bool spihd_full_duplex(struct esp_spi_hd_context *ctx)
  * path until a separately qualified data-only read command is available.
  * A TX-only quad controller can still use data-only QIO for H2E writes.
  */
-static u8 spihd_select_data_lines(u32 mode, bool tx, u8 negotiated_lines)
+static u8 spihd_select_data_lines(u32 mode, bool tx, u8 max_lines)
 {
-	u32 required = tx ? SPI_TX_QUAD : (SPI_TX_QUAD | SPI_RX_QUAD);
-
-	return (mode & required) != required ?
-		1 : negotiated_lines;
+	if (max_lines >= 4 && (mode & SPI_TX_QUAD) &&
+	    (tx || (mode & SPI_RX_QUAD)))
+		return 4;
+	if (max_lines >= 2 && (mode & SPI_TX_DUAL) &&
+	    (tx || (mode & SPI_RX_DUAL)))
+		return 2;
+	return 1;
 }
 
 static bool spihd_phase_lane_supported(u32 mode, u8 tx_nbits, u8 rx_nbits)
 {
 	if ((tx_nbits == SPI_NBITS_QUAD && !(mode & SPI_TX_QUAD)) ||
-	    (rx_nbits == SPI_NBITS_QUAD && !(mode & SPI_RX_QUAD)))
+	    (rx_nbits == SPI_NBITS_QUAD && !(mode & SPI_RX_QUAD)) ||
+	    (tx_nbits == SPI_NBITS_DUAL && !(mode & SPI_TX_DUAL)) ||
+	    (rx_nbits == SPI_NBITS_DUAL && !(mode & SPI_RX_DUAL)))
 		return false;
 	return (tx_nbits == 0 || tx_nbits == SPI_NBITS_SINGLE ||
-		tx_nbits == SPI_NBITS_QUAD) &&
+		tx_nbits == SPI_NBITS_DUAL || tx_nbits == SPI_NBITS_QUAD) &&
 	       (rx_nbits == 0 || rx_nbits == SPI_NBITS_SINGLE ||
-		rx_nbits == SPI_NBITS_QUAD);
+		rx_nbits == SPI_NBITS_DUAL || rx_nbits == SPI_NBITS_QUAD);
 }
 
-static bool spihd_quad_available(struct spi_device *spi)
+static u8 spihd_max_data_lines(struct spi_device *spi)
 {
-	/* At least H2E needs a quad-capable transmitter. */
-	return !!(spi->mode & SPI_TX_QUAD);
+	return spihd_select_data_lines(spi->mode, true, 4);
 }
 
 /* Keep each protocol phase intact: generic transfer splitting cannot recreate
@@ -288,7 +314,7 @@ static int spihd_sync_transfer(struct esp_spi_hd_context *ctx,
 	size_t total = 0, stride = spihd_control_stride();
 	size_t transfer_max = spi_max_transfer_size(spi);
 	size_t message_max = spi_max_message_size(spi);
-	u8 *control_tx = ctx->sio_buf + spihd_control_offset();
+	u8 *control_tx = ctx->sio_buf + 2 * spihd_control_offset();
 	u8 *control_rx = control_tx + SPIHD_MAX_PHASES * stride;
 	bool verbose = READ_ONCE(log_level) >= ESP_VERBOSE;
 	u64 started = verbose ? ktime_get_ns() : 0;
@@ -393,22 +419,28 @@ static u32 spihd_effective_speed_hz(struct esp_spi_hd_context *ctx)
 
 static u8 spihd_wire_cmd_mode(u8 base, u8 data_lines, u8 addr_lines)
 {
-	if (data_lines != 4)
+	switch (data_lines) {
+	case 4:
+		return base | (addr_lines == 1 ?
+			SPIHD_QIO_DATA_ONLY_MASK : SPIHD_QIO_MASK);
+	case 2:
+		return base | (addr_lines == 1 ?
+			SPIHD_DIO_DATA_ONLY_MASK : SPIHD_DIO_MASK);
+	default:
 		return base;
-
-	return base | (addr_lines == 1 ?
-		       SPIHD_QIO_DATA_ONLY_MASK : SPIHD_QIO_MASK);
+	}
 }
 
 static u8 spihd_data_nbits_lines(u8 lines)
 {
-	return lines == 4 ? SPI_NBITS_QUAD : SPI_NBITS_SINGLE;
+	return lines == 4 ? SPI_NBITS_QUAD :
+	       lines == 2 ? SPI_NBITS_DUAL : SPI_NBITS_SINGLE;
 }
 
 static u8 spihd_addr_lines(u8 data_lines, bool h2e)
 {
-	/* Use Slave-HD data-only QIO for writes: x1 control/address, x4 data. */
-	if (data_lines == 4 && h2e)
+	/* Data-only dual/quad output keeps single-line control/address. */
+	if (data_lines > 1 && h2e)
 		return 1;
 
 	return data_lines;
@@ -525,10 +557,10 @@ static int spihd_enhanced_xfer_lines(struct esp_spi_hd_context *ctx, u8 base_cmd
 	 * order on big- and little-endian hosts. Unsupported widths or tails
 	 * use the unmodified 8-bit transfer path.
 	 */
-	wide_data = lines == 4 && len > SPIHD_BULK_MIN_BYTES && !(len & 3) &&
-		    spihd_bpw_supported(ctx->spi, 32) &&
-		    (!tx || (ctx->sio_buf &&
-			     len <= SPI_HD_TX_BATCH_MAX));
+	wide_data = spihd_wide_payload_fits(lines, len,
+				     spihd_bpw_supported(ctx->spi, 32),
+				     !tx || (ctx->sio_buf &&
+					     len <= SPI_HD_TX_BATCH_MAX));
 
 	/*
 	 * In SIO the cmd/addr/dummy bytes are plain x1 bytes on the wire, so one
@@ -536,9 +568,9 @@ static int spihd_enhanced_xfer_lines(struct esp_spi_hd_context *ctx, u8 base_cmd
 	 * four separately programmed ones. The wire bits are identical.
 	 */
 	if (lines == 1 && addr_lines == 1 && ctx->sio_buf &&
-	    len <= SPI_HD_BUF_SIZE &&
-	    len + (has_addr ? 3 : 2) <= spi_max_transfer_size(ctx->spi) &&
-	    len + (has_addr ? 3 : 2) <= spi_max_message_size(ctx->spi)) {
+	    spihd_sio_frame_fits(len, has_addr ? 3 : 2,
+				  spi_max_transfer_size(ctx->spi),
+				  spi_max_message_size(ctx->spi))) {
 		u8 hdr[SPIHD_SIO_HDR_MAX] = { cmd, has_addr ? addr : 0, 0 };
 		size_t hlen = has_addr ? 3 : 2;
 
@@ -562,6 +594,26 @@ static int spihd_enhanced_xfer_lines(struct esp_spi_hd_context *ctx, u8 base_cmd
 			ret = spihd_sync_transfer(ctx, xfer, n);
 			if (!ret)
 				memcpy(rx, read_rx + hlen, len);
+		} else if (rx && spihd_full_duplex(ctx)) {
+			u8 *read_rx = ctx->sio_buf + spihd_control_offset();
+
+			/* Keep CS, clock and controller mode unchanged across the
+			 * entire SIO receive, just as for the small register reads.
+			 * Separate aligned TX/RX areas are safe for DMA mapping.
+			 * Ignore the receive bytes clocked during the header.
+			 */
+			mutex_lock(&ctx->sio_lock);
+			memcpy(ctx->sio_buf, hdr, hlen);
+			memset(ctx->sio_buf + hlen, 0, len);
+			xfer[0].tx_buf = ctx->sio_buf;
+			xfer[0].rx_buf = read_rx;
+			xfer[0].rx_nbits = SPI_NBITS_SINGLE;
+			xfer[0].len = hlen + len;
+			n = 1;
+			ret = spihd_sync_transfer(ctx, xfer, n);
+			if (!ret)
+				memcpy(rx, read_rx + hlen, len);
+			mutex_unlock(&ctx->sio_lock);
 		} else if (tx) {
 			mutex_lock(&ctx->sio_lock);
 			memcpy(ctx->sio_buf, hdr, hlen);
@@ -676,8 +728,8 @@ static int spihd_enhanced_xfer_lines(struct esp_spi_hd_context *ctx, u8 base_cmd
 out:
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 3, 0)
 	if (!ret) {
-		u32 *last_rate = lines == 4 && tx ? &ctx->logged_h2e_qio_hz :
-			&ctx->logged_sclk_rates[lines == 4];
+		unsigned int lane_index = lines == 4 ? 2 : lines == 2 ? 1 : 0;
+		u32 *last_rate = &ctx->logged_sclk_rates[lane_index][!!tx];
 
 		if (xfer[data_index].effective_speed_hz != *last_rate) {
 			*last_rate = xfer[data_index].effective_speed_hz;
@@ -1040,7 +1092,7 @@ static int spihd_negotiate_limits(struct esp_spi_hd_context *ctx)
 		return ret;
 	if (lo != check_lo || hi != check_hi)
 		return -EAGAIN;
-	ctx->control_max_hz = control_hz;
+	ctx->control_max_hz = min(control_hz, ctx->board_control_max_hz);
 	ctx->payload_max_hz = payload_hz;
 	ctx->session_lo = lo;
 	ctx->session_hi = hi;
@@ -1519,7 +1571,7 @@ static int spihd_send_queued_frame(struct esp_spi_hd_context *ctx, struct sk_buf
 	if (((struct esp_payload_header *)next->data)->if_type == ESP_TEST_IF) {
 		struct esp_payload_header *header = (void *)next->data;
 
-		esp_raw_tp_set_seq(header, esp_raw_tp_tx_seq_get(ctx->adapter) + 1);
+		/* Preserve the second producer sequence. */
 		if (ctx->adapter->capabilities & ESP_CHECKSUM_ENABLED) {
 			header->checksum = 0;
 			header->checksum = esp_wire_cpu_to_le16(compute_checksum(next->data, next->len));
@@ -1643,7 +1695,7 @@ static void spihd_work(struct work_struct *work)
 					(struct raw_tp_packet *)(skb->data + hdr_off);
 				raw_run_id = esp_wire_le32_to_cpu(tp->run_id);
 			}
-			esp_raw_tp_set_seq(header, esp_raw_tp_tx_seq_get(ctx->adapter));
+			/* Preserve the first producer sequence. */
 			if (ctx->adapter->capabilities & ESP_CHECKSUM_ENABLED) {
 				header->checksum = 0;
 				header->checksum = esp_wire_cpu_to_le16(
@@ -1663,7 +1715,7 @@ static void spihd_work(struct work_struct *work)
 		if (ret) {
 #if TEST_RAW_TP
 			if (raw_tx)
-				esp_raw_tp_tx_failed(ctx->adapter, frame_count);
+				esp_raw_tp_tx_failed_run(ctx->adapter, raw_run_id, frame_count);
 #endif
 			if (is_cmd)
 				esp_cmd_transport_failed(ctx->adapter,
@@ -1730,12 +1782,22 @@ static void spihd_pause_tx(struct esp_spi_hd_context *ctx, u8 if_type)
 	spihd_resume_tx_locked(ctx);
 }
 
+/* The command worker permits one active command per adapter. Keep its
+ * admission independent of data-plane saturation without growing the
+ * bounded TX queue. The state lock serializes all producers.
+ */
+static bool spihd_tx_has_room(int pending, bool command)
+{
+	return pending < SPIHD_TX_MAX_PENDING - (command ? 0 : 1);
+}
+
 static int spihd_write_packet(struct esp_adapter *adapter, struct sk_buff *skb)
 {
 	struct esp_spi_hd_context *ctx = spihd_adapter_context(adapter);
 	struct esp_payload_header *header;
 	unsigned long flags;
 	u8 prio;
+	bool command;
 	int ret;
 
 	if (!ctx) {
@@ -1746,7 +1808,8 @@ static int spihd_write_packet(struct esp_adapter *adapter, struct sk_buff *skb)
 	if (ret)
 		goto drop;
 	header = (struct esp_payload_header *)skb->data;
-	prio = esp_tx_priority(header->if_type);
+	command = header->packet_type == PACKET_TYPE_COMMAND_REQUEST;
+	prio = command ? PRIO_Q_HIGH : esp_tx_priority(header->if_type);
 
 	spin_lock_irqsave(&ctx->state_lock, flags);
 	if (ctx->state != SPIHD_RUNNING || ctx->reset_attempt_id || !ctx->workqueue ||
@@ -1755,13 +1818,14 @@ static int spihd_write_packet(struct esp_adapter *adapter, struct sk_buff *skb)
 		ret = -ESHUTDOWN;
 		goto unlock;
 	}
-	if (atomic_read(&ctx->tx_pending) >= SPIHD_TX_MAX_PENDING) {
-		spihd_pause_tx(ctx, header->if_type);
+	if (!spihd_tx_has_room(atomic_read(&ctx->tx_pending), command)) {
+		if (!command)
+			spihd_pause_tx(ctx, header->if_type);
 		ret = -EBUSY;
 		goto unlock;
 	}
 	atomic_inc(&ctx->tx_pending);
-	if (atomic_read(&ctx->tx_pending) >= SPIHD_TX_MAX_PENDING)
+	if (!command && !spihd_tx_has_room(atomic_read(&ctx->tx_pending), false))
 		spihd_pause_tx(ctx, header->if_type);
 	skb_queue_tail(&ctx->tx_q[prio], skb);
 	queue_work(ctx->workqueue, &ctx->work);
@@ -1784,8 +1848,10 @@ static void spihd_init_session_state(struct esp_spi_hd_context *ctx)
 	ctx->tx_inflight = false;
 	ctx->rx_inflight = false;
 	ctx->data_lines = 1;
-	ctx->spi_clk_mhz = ctx->requested_clk_mhz;
-	ctx->control_max_hz = SPI_HD_INITIAL_CLK_MHZ * NUMBER_1M;
+	ctx->spi_clk_mhz = ctx->requested_clk_mhz ?
+		ctx->requested_clk_mhz : SPI_HD_INITIAL_CLK_MHZ;
+	ctx->control_max_hz = min_t(u32, SPI_HD_INITIAL_CLK_MHZ * NUMBER_1M,
+				       ctx->board_control_max_hz);
 	ctx->payload_max_hz = 0;
 }
 
@@ -2221,7 +2287,7 @@ static void spihd_release_context(struct esp_spi_hd_context *ctx)
 	kfree(ctx);
 }
 
-static int spihd_probe(struct spi_device *spi)
+int esp_spi_hd_probe(struct spi_device *spi)
 {
 	struct esp_spi_hd_context *ctx;
 	u32 board_max_hz, max_hz;
@@ -2267,6 +2333,16 @@ static int spihd_probe(struct spi_device *spi)
 		return -ENOMEM;
 	ctx->spi = spi;
 	ctx->spi_max_hz = max_hz;
+	ctx->board_control_max_hz = min_t(u32, 20000000U, max_hz);
+	if (device_property_present(&spi->dev, "espressif,spi-hd-control-max-frequency")) {
+		ret = device_property_read_u32(&spi->dev, "espressif,spi-hd-control-max-frequency",
+					       &ctx->board_control_max_hz);
+		if (ret || !ctx->board_control_max_hz) {
+			kfree(ctx);
+			return -EINVAL;
+		}
+		ctx->board_control_max_hz = min(ctx->board_control_max_hz, max_hz);
+	}
 	ctx->original_speed_hz = spi->max_speed_hz;
 	ctx->original_mode = spi->mode;
 	ctx->original_bits_per_word = spi->bits_per_word;
@@ -2288,7 +2364,7 @@ static int spihd_probe(struct spi_device *spi)
 		ret = -ENOMEM;
 		goto fail;
 	}
-	ctx->sio_buf = esp_transport_alloc_aligned(spihd_control_offset() +
+	ctx->sio_buf = esp_transport_alloc_aligned(2 * spihd_control_offset() +
 		2 * SPIHD_MAX_PHASES * spihd_control_stride(),
 		spihd_control_alignment(), &ctx->sio_alloc);
 	ctx->tx_batch_buf = esp_transport_alloc_aligned(SPI_HD_TX_BATCH_MAX,
@@ -2317,12 +2393,12 @@ static int spihd_probe(struct spi_device *spi)
 	spihd_set_state(ctx, SPIHD_INITIALIZING);
 	spi_set_drvdata(spi, ctx);
 
-	esp_info("SPI-HD controller=%s device=%s mode=0x%x flags=0x%x bpw-mask=0x%x board-max=%uHz bus-max=%uHz max-transfer=%zu max-message=%zu quad=%u tx-quad=%u rx-quad=%u full-duplex=%u\n",
+	esp_info("SPI-HD controller=%s device=%s mode=0x%x flags=0x%x bpw-mask=0x%x board-max=%uHz bus-max=%uHz max-transfer=%zu max-message=%zu max-lines=%u tx-quad=%u rx-quad=%u full-duplex=%u\n",
 		 dev_name(&SPIHD_CONTROLLER(spi)->dev), dev_name(&spi->dev),
 		 spi->mode, SPIHD_CONTROLLER(spi)->flags,
 		 SPIHD_CONTROLLER(spi)->bits_per_word_mask, board_max_hz,
 		 max_hz, spi_max_transfer_size(spi),
-		 spi_max_message_size(spi), spihd_quad_available(spi),
+		 spi_max_message_size(spi), spihd_max_data_lines(spi),
 		 !!(spi->mode & SPI_TX_QUAD), !!(spi->mode & SPI_RX_QUAD),
 		 spihd_full_duplex(ctx));
 	/* A pre-booted SPI-HD slave does not need a reset GPIO for normal
@@ -2424,7 +2500,7 @@ fail:
 	return ret;
 }
 
-static void spihd_remove_common(struct spi_device *spi)
+void esp_spi_hd_remove(struct spi_device *spi)
 {
 	struct esp_spi_hd_context *ctx = spi_get_drvdata(spi);
 
@@ -2433,42 +2509,6 @@ static void spihd_remove_common(struct spi_device *spi)
 		spihd_release_context(ctx);
 	}
 }
-
-#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 18, 0)
-static int spihd_remove(struct spi_device *spi)
-{
-	spihd_remove_common(spi);
-	return 0;
-}
-#else
-static void spihd_remove(struct spi_device *spi)
-{
-	spihd_remove_common(spi);
-}
-#endif
-
-static const struct of_device_id spihd_of_match[] = {
-	{ .compatible = "espressif,esp32-spi-hd" },
-	{}
-};
-MODULE_DEVICE_TABLE(of, spihd_of_match);
-
-static const struct spi_device_id spihd_id[] = {
-	{ "esp32-spi-hd", 0 },
-	{}
-};
-MODULE_DEVICE_TABLE(spi, spihd_id);
-
-static struct spi_driver spihd_driver = {
-	.driver = {
-		.name = "esp_spi_hd",
-		.of_match_table = spihd_of_match,
-	},
-	.probe = spihd_probe,
-	.remove = spihd_remove,
-	.id_table = spihd_id,
-};
-
 
 static int esp_spi_hd_adjust_clock(struct esp_adapter *adapter, u8 spi_clk_mhz)
 {
@@ -2485,10 +2525,10 @@ static int esp_spi_hd_adjust_clock(struct esp_adapter *adapter, u8 spi_clk_mhz)
 	    READ_ONCE(ctx->reset_attempt_id) ||
 	    test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags))
 		goto out;
-	ctx->spi_clk_mhz = spi_clk_mhz ?
-		min_t(u32, spi_clk_mhz, SPI_HD_MAX_CLK_MHZ) :
-		ctx->requested_clk_mhz;
-	WRITE_ONCE(ctx->data_lines, spihd_quad_available(ctx->spi) ? 4 : 1);
+	ctx->spi_clk_mhz = min_t(u32, SPI_HD_MAX_CLK_MHZ,
+		eh_spi_runtime_clock(ctx->requested_clk_mhz, spi_clk_mhz,
+				     SPI_HD_INITIAL_CLK_MHZ));
+	WRITE_ONCE(ctx->data_lines, spihd_max_data_lines(ctx->spi));
 	spihd_set_state(ctx, SPIHD_RUNNING);
 	if (READ_ONCE(ctx->state) != SPIHD_RUNNING)
 		goto out;
@@ -2519,14 +2559,7 @@ static int esp_spi_hd_shutdown(void *context)
 	return ret;
 }
 
-int esp_spi_hd_init_interface_layer(u32 speed)
+void esp_spi_hd_set_default_clock(u32 speed)
 {
-	spihd_default_clk_mhz = speed ?
-		min_t(u32, speed, SPI_HD_MAX_CLK_MHZ) : SPI_HD_INITIAL_CLK_MHZ;
-	return spi_register_driver(&spihd_driver);
-}
-
-void esp_spi_hd_deinit_interface_layer(void)
-{
-	spi_unregister_driver(&spihd_driver);
+	spihd_default_clk_mhz = min_t(u32, speed, SPI_HD_MAX_CLK_MHZ);
 }

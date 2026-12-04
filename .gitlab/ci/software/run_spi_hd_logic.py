@@ -16,6 +16,9 @@ FUNCTIONS = (
     "spihd_batch_fits",
     "spihd_combined_wrdma",
     "spihd_rx_ack_required",
+    "spihd_sio_frame_fits",
+    "spihd_wide_payload_fits",
+    "spihd_tx_has_room",
 )
 
 

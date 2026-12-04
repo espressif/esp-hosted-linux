@@ -37,16 +37,13 @@ struct esp_transport_driver {
 
 static const struct esp_transport_driver transport_drivers[] = {
 #ifdef ESP_BUILD_SPI
-	{ esp_spi_init_interface_layer, esp_spi_deinit_interface_layer, &spi_clockspeed },
+	{ esp_spi_init_interface_layer, esp_spi_deinit_interface_layer, NULL },
 #endif
 #ifdef ESP_BUILD_SDIO
 	{ esp_sdio_init_interface_layer, esp_sdio_deinit_interface_layer, &sdio_clockspeed },
 #endif
 #ifdef ESP_BUILD_USB
 	{ esp_usb_init_interface_layer, esp_usb_deinit_interface_layer, NULL },
-#endif
-#ifdef ESP_BUILD_SPI_HD
-	{ esp_spi_hd_init_interface_layer, esp_spi_hd_deinit_interface_layer, &spi_hd_clockspeed },
 #endif
 };
 
@@ -55,6 +52,10 @@ int esp_init_interface_layer(u32 speed)
 	unsigned int i;
 	int ret;
 
+#ifdef ESP_BUILD_SPI
+	esp_spi_fd_set_default_clock(spi_clockspeed ? spi_clockspeed : speed);
+	esp_spi_hd_set_default_clock(spi_hd_clockspeed ? spi_hd_clockspeed : speed);
+#endif
 	for (i = 0; i < ARRAY_SIZE(transport_drivers); i++) {
 		const unsigned int *override = transport_drivers[i].speed_override;
 

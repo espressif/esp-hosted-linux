@@ -23,6 +23,7 @@
 #include "esp.h"
 #include "esp_log.h"
 #include "interface.h"
+#include "hosted_spi_common.h"
 #include "driver/spi_slave.h"
 #include "driver/gpio.h"
 #include "endian.h"
@@ -76,63 +77,54 @@ static const char TAG[] = "FW_SPI";
 
 #define DMA_CHAN            ESP_SPI_CONTROLLER
 
-#define SPI_CLK_MHZ         10
 
 #elif defined CONFIG_IDF_TARGET_ESP32S2
 
 #define ESP_SPI_CONTROLLER      1
 #define DMA_CHAN            ESP_SPI_CONTROLLER
 
-#define SPI_CLK_MHZ         30
 
 #elif defined CONFIG_IDF_TARGET_ESP32C3
 
 #define ESP_SPI_CONTROLLER      1
 #define DMA_CHAN            SPI_DMA_CH_AUTO
 
-#define SPI_CLK_MHZ         30
 
 #elif defined CONFIG_IDF_TARGET_ESP32S3
 
 #define ESP_SPI_CONTROLLER      1
 #define DMA_CHAN            SPI_DMA_CH_AUTO
 
-#define SPI_CLK_MHZ         30
 
 #elif defined CONFIG_IDF_TARGET_ESP32C2
 
 #define ESP_SPI_CONTROLLER      1
 #define DMA_CHAN            SPI_DMA_CH_AUTO
 
-#define SPI_CLK_MHZ         30
 
 #elif defined CONFIG_IDF_TARGET_ESP32C5
 
 #define ESP_SPI_CONTROLLER     1
 #define DMA_CHAN               SPI_DMA_CH_AUTO
 
-#define SPI_CLK_MHZ            30
 
 #elif defined CONFIG_IDF_TARGET_ESP32C6
 
 #define ESP_SPI_CONTROLLER      1
 #define DMA_CHAN            SPI_DMA_CH_AUTO
 
-#define SPI_CLK_MHZ         26
 
 #elif defined CONFIG_IDF_TARGET_ESP32C61
 
 #define ESP_SPI_CONTROLLER      1
 #define DMA_CHAN            SPI_DMA_CH_AUTO
 
-#define SPI_CLK_MHZ         26
 
 #elif defined CONFIG_IDF_TARGET_ESP32S31
 
 #define ESP_SPI_CONTROLLER      1
 #define DMA_CHAN            SPI_DMA_CH_AUTO
 
-#define SPI_CLK_MHZ         26
 
 #endif
 /* Max SPI slave CLK in IO_MUX tested in IDF:
@@ -163,6 +155,7 @@ typedef struct {
     bool has_tx;
     bool is_raw_tp;
     bool reboot_ack;
+    size_t tx_wire_len;
     uint32_t raw_tp_run_id;
 } spi_slot_t;
 
@@ -336,7 +329,7 @@ esp_err_t send_bootup_event_to_host(uint32_t cap, uint32_t ext_cap)
     /* TLV - Peripheral clock in MHz */
     *pos = ESP_BOOTUP_SPI_CLK_MHZ;        pos++; len++;
     *pos = LENGTH_1_BYTE;                 pos++; len++;
-    *pos = SPI_CLK_MHZ;                   pos++; len++;
+    *pos = CONFIG_ESP_HOSTED_SPI_SLAVE_MAX_CLK_MHZ;                   pos++; len++;
 
     /* TLV - Capability */
     *pos = ESP_BOOTUP_CAPABILITY;         pos++; len++;
@@ -463,15 +456,13 @@ static bool spi_sync_dummy_slot_data_ready(void)
     return false;
 }
 
+/* Invoked only after ESP-IDF has armed the active SPI DMA descriptor. */
 static void IRAM_ATTR spi_post_setup_cb(spi_slave_transaction_t *trans)
 {
     const spi_slot_t *slot = trans ? (const spi_slot_t *)trans->user : NULL;
 
-    /* Assert data_ready (when this armed slot carries TX data) and handshake
-     * only after spi_intr() has armed the SPI slave DMA peripheral. */
-    if (slot && slot->has_tx) {
+    if (slot && slot->has_tx)
         spi_gpio_set_high(gpio_data_ready);
-    }
     spi_gpio_set_high(gpio_handshake);
 }
 
@@ -479,10 +470,16 @@ static void IRAM_ATTR spi_post_setup_cb(spi_slave_transaction_t *trans)
  * Use this to set the handshake line low */
 static void IRAM_ATTR spi_post_trans_cb(spi_slave_transaction_t *trans)
 {
-#if !HS_DEASSERT_ON_CS
-    /* Clear handshake line */
+    /*
+     * Completion is authoritative: the descriptor just consumed by the
+     * master is no longer available for another transfer.  Always drop
+     * handshake here, even when the CS-edge fence is enabled.  The CS-low
+     * ISR remains the earlier guard while a transaction is active, but it
+     * must not be the only mechanism that retires READY; a delayed/missed
+     * GPIO edge could otherwise let the host clock the completed descriptor
+     * again before queue_next_transaction() arms its replacement.
+     */
     spi_gpio_set_low(gpio_handshake);
-#endif
 }
 
 static bool get_next_tx_buffer(interface_buffer_handle_t *buf_handle)
@@ -496,16 +493,7 @@ static bool get_next_tx_buffer(interface_buffer_handle_t *buf_handle)
     while (1) {
         memset(buf_handle, 0, sizeof(*buf_handle));
 
-        /* Get buffer from SPI Tx queue */
-        if (uxQueueMessagesWaiting(spi_tx_queue[PRIO_Q_HIGH])) {
-            ret = xQueueReceive(spi_tx_queue[PRIO_Q_HIGH], buf_handle, 0);
-        } else if (uxQueueMessagesWaiting(spi_tx_queue[PRIO_Q_MID])) {
-            ret = xQueueReceive(spi_tx_queue[PRIO_Q_MID], buf_handle, 0);
-        } else if (uxQueueMessagesWaiting(spi_tx_queue[PRIO_Q_LOW])) {
-            ret = xQueueReceive(spi_tx_queue[PRIO_Q_LOW], buf_handle, 0);
-        } else {
-            ret = pdFALSE;
-        }
+        ret = esp_hosted_spi_queue_receive(spi_tx_queue, buf_handle);
 
         if (ret == pdTRUE && buf_handle->payload) {
             if (buf_handle->if_type == ESP_TEST_IF &&
@@ -561,7 +549,7 @@ static void spi_fail_rcp_rx(const struct esp_payload_header *header,
 #endif
 }
 
-static int process_spi_rx(interface_buffer_handle_t *buf_handle)
+static int process_spi_rx(interface_buffer_handle_t *buf_handle, size_t received)
 {
     int ret = 0;
     struct esp_payload_header *header = NULL;
@@ -572,8 +560,9 @@ static int process_spi_rx(interface_buffer_handle_t *buf_handle)
 
     /* Validate received buffer. Drop invalid buffer. */
 
-    if (!buf_handle || !buf_handle->payload) {
-        ESP_LOGE(TAG, "%s: Invalid params", __func__);
+    if (!buf_handle || !buf_handle->payload || received < sizeof(*header) ||
+        received > RX_BUF_SIZE) {
+        ESP_LOGE(TAG, "%s: Invalid params or short SPI header", __func__);
         return -1;
     }
 
@@ -591,8 +580,8 @@ static int process_spi_rx(interface_buffer_handle_t *buf_handle)
         spi_fail_rcp_rx(header, "zero SPI H2E payload");
         return -1;
     }
-    if (len > RX_BUF_SIZE || !ESP_OFFSET_VALID(offset) ||
-        offset > RX_BUF_SIZE || len > (RX_BUF_SIZE - offset)) {
+    if (!ESP_OFFSET_VALID(offset) || offset > received ||
+        len > received - offset) {
         ESP_LOGE(TAG, "Drop invalid pkt: len=%d offset=%d", len, offset);
         spi_fail_rcp_rx(header, "invalid SPI H2E length/offset");
         return -1;
@@ -696,6 +685,7 @@ static void queue_next_transaction(void)
     slot->has_tx = false;
     slot->is_raw_tp = false;
     slot->reboot_ack = false;
+    slot->tx_wire_len = 0;
     slot->raw_tp_run_id = 0;
 
     /* 4. Dequeue next TX buffer if available */
@@ -703,6 +693,7 @@ static void queue_next_transaction(void)
     slot->has_tx = has_tx;
     if (has_tx) {
         slot->is_raw_tp = (buf_handle.if_type == ESP_TEST_IF);
+        slot->tx_wire_len = buf_handle.payload_len;
         slot->raw_tp_run_id = buf_handle.raw_tp_run_id;
         if (buf_handle.if_type == ESP_INTERNAL_IF &&
             buf_handle.payload_len >=
@@ -772,28 +763,38 @@ static void spi_transaction_post_process_task(void* pvParameters)
     spi_slave_transaction_t *spi_trans = NULL;
     spi_slot_t *slot = NULL;
     interface_buffer_handle_t rx_buf_handle = {0};
+    TickType_t last_idle_window = xTaskGetTickCount();
 
     for (;;) {
         bool reboot_after_ack = false;
+
+        /* Previous descriptor was retired or safely re-armed. */
+        esp_hosted_spi_idle_window(&last_idle_window);
 
         memset(&rx_buf_handle, 0, sizeof(rx_buf_handle));
 
         /* Await transmission result, after any kind of transmission a new packet
          * (dummy or real) must normally be placed in SPI slave.
          */
+        spi_trans = NULL;
+        slot = NULL;
         ret = spi_slave_get_trans_result(ESP_SPI_CONTROLLER, &spi_trans,
                                          portMAX_DELAY);
 
 #if HS_DEASSERT_ON_CS
-        /* Wait until CS has been deasserted before we queue a new transaction.
-         *
-         * Some MCUs delay deasserting CS at the end of a transaction.
-         * If we queue a new transaction without waiting for CS to deassert,
-         * the slave SPI can start (since CS is still asserted), and data is lost
-         * as host is not expecting any data.
+        /*
+         * Never arm the replacement descriptor while CS is still asserted.
+         * The edge ISR uses a binary semaphore only as a wake-up hint: an
+         * unrelated/stale CS-high edge can leave a token behind, so consuming
+         * one token is not proof that the current transaction's CS boundary
+         * has completed.  Re-check the physical level after every wake and
+         * drain any token left from the already-observed high level before the
+         * next descriptor is queued.
          */
         if (wait_cs_deassert_sem) {
-            xSemaphoreTake(wait_cs_deassert_sem, portMAX_DELAY);
+            while (gpio_get_level(GPIO_CS) == 0)
+                xSemaphoreTake(wait_cs_deassert_sem, portMAX_DELAY);
+            xSemaphoreTake(wait_cs_deassert_sem, 0);
         }
 #endif
 
@@ -804,9 +805,26 @@ static void spi_transaction_post_process_task(void* pvParameters)
             slot = NULL;
         }
 
-        /* CMD35 is a reincarnation fence only after its ACK transaction
-         * completed successfully. If that transaction failed, no reboot was
-         * authorized and the slave must keep servicing SPI normally. */
+        /* Replay only an E2H frame whose real bytes were not clocked.
+         * A short padded tail is not a reason to duplicate a complete frame.
+         * Keep the exact descriptor (and reboot ACK ownership) until it
+         * completes; do not consume the truncated H2E side.
+         */
+        if (ret == ESP_OK && spi_trans && slot && slot->has_tx &&
+            spi_trans->trans_len < slot->tx_wire_len * SPI_BITS_PER_WORD) {
+            ESP_LOGW(TAG, "Short SPI E2H frame; re-arming descriptor");
+            if (spi_trans->rx_buffer)
+                memset(spi_trans->rx_buffer, 0, RX_BUF_SIZE);
+            spi_trans->trans_len = 0;
+            spi_gpio_set_high(gpio_data_ready);
+            ret = spi_slave_queue_trans(ESP_SPI_CONTROLLER, spi_trans, portMAX_DELAY);
+            if (ret != ESP_OK) {
+                ESP_LOGE(TAG, "Failed to re-arm SPI descriptor (0x%x), restarting", ret);
+                esp_restart();
+            }
+            continue;
+        }
+
         if (ret != ESP_OK || !reboot_after_ack)
             queue_next_transaction();
 
@@ -814,7 +832,7 @@ static void spi_transaction_post_process_task(void* pvParameters)
             ESP_LOGE(TAG, "spi transmit error, ret : 0x%x\r\n", ret);
             if (slot) {
                 if (slot->is_raw_tp) {
-                    debug_raw_tp_tx_failed(1);
+                    debug_raw_tp_tx_failed(slot->raw_tp_run_id, 1);
                 }
                 if (spi_trans->rx_buffer) {
                     recycle_spi_rx_buf((uint8_t *)spi_trans->rx_buffer);
@@ -831,7 +849,7 @@ static void spi_transaction_post_process_task(void* pvParameters)
         }
 
         if (slot && slot->is_raw_tp) {
-            debug_raw_tp_tx_complete(1);
+            debug_raw_tp_tx_complete(slot->raw_tp_run_id, 1);
         }
 
         if (reboot_after_ack) {
@@ -852,7 +870,9 @@ static void spi_transaction_post_process_task(void* pvParameters)
 
         if (spi_trans->rx_buffer) {
             rx_buf_handle.payload = spi_trans->rx_buffer;
-            ret = process_spi_rx(&rx_buf_handle);
+            /* Bound parsing by real clocked bytes, not the padded DMA allocation. */
+            ret = process_spi_rx(&rx_buf_handle,
+                                 spi_trans->trans_len / SPI_BITS_PER_WORD);
 
             /* free rx_buffer if process_spi_rx returns an error or dummy.
              * In success case it will be freed later via esp_spi_read_done */
@@ -871,7 +891,6 @@ static void spi_transaction_post_process_task(void* pvParameters)
 static interface_handle_t * esp_spi_init(void)
 {
     esp_err_t ret = ESP_OK;
-    uint8_t prio_q_idx = 0;
 
     /* Configuration for the SPI bus */
     spi_bus_config_t buscfg = {
@@ -963,13 +982,8 @@ static interface_handle_t * esp_spi_init(void)
     xSemaphoreTake(wait_cs_deassert_sem, 0);
 #endif
 
-    for (prio_q_idx = 0; prio_q_idx < MAX_PRIORITY_QUEUES; prio_q_idx++) {
-        spi_rx_queue[prio_q_idx] = xQueueCreate(SPI_RX_QUEUE_SIZE, sizeof(interface_buffer_handle_t));
-        assert(spi_rx_queue[prio_q_idx] != NULL);
-
-        spi_tx_queue[prio_q_idx] = xQueueCreate(SPI_TX_QUEUE_SIZE, sizeof(interface_buffer_handle_t));
-        assert(spi_tx_queue[prio_q_idx] != NULL);
-    }
+    ESP_ERROR_CHECK(esp_hosted_spi_queues_create(spi_rx_queue, SPI_RX_QUEUE_SIZE));
+    ESP_ERROR_CHECK(esp_hosted_spi_queues_create(spi_tx_queue, SPI_TX_QUEUE_SIZE));
 
     for (int i = 0; i < SPI_SLOT_NUM; i++) {
         s_slots[i].dma_tx = heap_caps_malloc(RX_BUF_SIZE, MALLOC_CAP_DMA);
@@ -1032,7 +1046,7 @@ static int32_t esp_spi_write(interface_handle_t *handle, interface_buffer_handle
     if (total_len > RX_BUF_SIZE) {
         ESP_LOGE(TAG, "Max frame length exceeded %ld.. drop it\n", total_len);
         if (buf_handle->if_type == ESP_TEST_IF) {
-            debug_raw_tp_tx_failed(1);
+            debug_raw_tp_tx_failed(buf_handle->raw_tp_run_id, 1);
         }
         return ESP_FAIL;
     }
@@ -1070,6 +1084,26 @@ static int32_t esp_spi_write(interface_handle_t *handle, interface_buffer_handle
         tx_buf_handle.free_buf_handle = buf_handle->free_buf_handle;
         buf_handle->priv_buffer_handle = NULL;
         buf_handle->free_buf_handle = NULL;
+    } else if (buf_handle->if_type == ESP_TEST_IF &&
+               buf_handle->priv_buffer_handle &&
+               buf_handle->free_buf_handle == heap_caps_free &&
+               buf_handle->payload ==
+                   (uint8_t *)buf_handle->priv_buffer_handle +
+                   sizeof(struct esp_payload_header) &&
+               IS_SPI_DMA_ALIGNED(buf_handle->priv_buffer_handle)) {
+        /*
+         * Raw throughput producer reserves exactly one Hosted header of DMA
+         * headroom. Transfer that allocation directly to the SPI TX queue.
+         * Avoiding a second per-frame MALLOC_CAP_DMA allocation makes E2H
+         * admission lossless under C2 memory pressure.
+         */
+        offset = sizeof(struct esp_payload_header);
+        align_padding = 0;
+        tx_buf_handle.payload = buf_handle->priv_buffer_handle;
+        tx_buf_handle.priv_buffer_handle = buf_handle->priv_buffer_handle;
+        tx_buf_handle.free_buf_handle = buf_handle->free_buf_handle;
+        buf_handle->priv_buffer_handle = NULL;
+        buf_handle->free_buf_handle = NULL;
     } else if (IS_WIFI_DATA_PACKET(buf_handle)) {
         /* As Wi-Fi esf-buf has headroom of rx_ctrl before Wi-Fi data pointer, we can use that space to store packet header.
          * This way we do not need to alloc and memcpy again */
@@ -1086,7 +1120,7 @@ static int32_t esp_spi_write(interface_handle_t *handle, interface_buffer_handle
         tx_buf_handle.payload = heap_caps_malloc(buf_handle->payload_len + offset, MALLOC_CAP_DMA);
         if (!tx_buf_handle.payload) {
             if (buf_handle->if_type == ESP_TEST_IF) {
-                debug_raw_tp_tx_failed(1);
+                debug_raw_tp_tx_failed(buf_handle->raw_tp_run_id, 1);
             }
             return ESP_ERR_NO_MEM;
         }
@@ -1157,7 +1191,7 @@ static int32_t esp_spi_write(interface_handle_t *handle, interface_buffer_handle
             }
         }
         if (buf_handle->if_type == ESP_TEST_IF) {
-            debug_raw_tp_tx_failed(1);
+            debug_raw_tp_tx_failed(buf_handle->raw_tp_run_id, 1);
         }
         if (buf_handle->if_type == ESP_RCP_IF) {
             ESP_LOGE(TAG, "RCP SPI TX queue stalled for %u ms",
@@ -1185,31 +1219,13 @@ static void IRAM_ATTR esp_spi_read_done(void *handle)
 
 static int esp_spi_read(interface_handle_t *if_handle, interface_buffer_handle_t *buf_handle)
 {
-    esp_err_t ret = ESP_OK;
-
-    if (!if_handle) {
+    if (!if_handle || !buf_handle) {
         ESP_LOGE(TAG, "Invalid arguments to esp_spi_read\n");
         return ESP_FAIL;
     }
 
-    while (1) {
-        if (uxQueueMessagesWaiting(spi_rx_queue[PRIO_Q_HIGH])) {
-            ret = xQueueReceive(spi_rx_queue[PRIO_Q_HIGH], buf_handle, portMAX_DELAY);
-            break;
-        } else if (uxQueueMessagesWaiting(spi_rx_queue[PRIO_Q_MID])) {
-            ret = xQueueReceive(spi_rx_queue[PRIO_Q_MID], buf_handle, portMAX_DELAY);
-            break;
-        } else if (uxQueueMessagesWaiting(spi_rx_queue[PRIO_Q_LOW])) {
-            ret = xQueueReceive(spi_rx_queue[PRIO_Q_LOW], buf_handle, portMAX_DELAY);
-            break;
-        } else {
-            vTaskDelay(1);
-        }
-    }
-
-    if (ret != pdTRUE) {
-        return ESP_FAIL;
-    }
+    while (esp_hosted_spi_queue_receive(spi_rx_queue, buf_handle) != pdTRUE)
+        vTaskDelay(1);
     return buf_handle->payload_len;
 }
 

@@ -47,6 +47,9 @@
 
 static u32 clockspeed = 0;
 static u32 raw_tp_mode = 0;
+static unsigned int raw_tp_frames;
+module_param(raw_tp_frames, uint, 0444);
+MODULE_PARM_DESC(raw_tp_frames, "Finite raw frame count per direction, 0 continuous");
 int log_level = ESP_INFO;
 
 static struct esp_adapter *esp_alloc_adapter(void);
@@ -235,6 +238,7 @@ static int esp_registry_add(struct esp_adapter *adapter)
 	adapter->radio_service_desired = radio_service_desired;
 	adapter->radio_service_request_generation = radio_service_policy_generation;
 	adapter->raw_tp_mode = raw_tp_mode;
+	adapter->raw_tp_frames = raw_tp_frames;
 	adapter->registry_attached = true;
 	adapter->binding_active = false;
 	list_add_tail(&adapter->registry_node, &esp_adapter_registry);
@@ -688,8 +692,37 @@ static struct attribute *esp_hosted_device_attrs[] = {
 	NULL,
 };
 
+#if TEST_RAW_TP
+/* Linux 6.16 constified the binary sysfs callback and attribute list. */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 16, 0)
+#define EH_BIN_ATTR_CONST const
+#else
+#define EH_BIN_ATTR_CONST
+#endif
+static ssize_t esp_hosted_raw_tp_history_read(struct file *file, struct kobject *kobj,
+		EH_BIN_ATTR_CONST struct bin_attribute *attr, char *buf, loff_t off, size_t count)
+{
+	struct esp_adapter *adapter = esp_hosted_sysfs_adapter(kobj_to_dev(kobj));
+
+	(void)file;
+	(void)attr;
+	return adapter ? esp_raw_tp_history_read(adapter, buf, off, count) : -ENODEV;
+}
+static EH_BIN_ATTR_CONST struct bin_attribute esp_hosted_raw_tp_history = {
+	.attr = { .name = "esp_hosted_raw_tp_history", .mode = 0400 },
+	.read = esp_hosted_raw_tp_history_read,
+};
+static EH_BIN_ATTR_CONST struct bin_attribute *esp_hosted_bin_attrs[] = {
+	&esp_hosted_raw_tp_history,
+	NULL,
+};
+#endif
+
 static const struct attribute_group esp_hosted_device_group = {
 	.attrs = esp_hosted_device_attrs,
+#if TEST_RAW_TP
+	.bin_attrs = esp_hosted_bin_attrs,
+#endif
 };
 
 int esp_register_device_identity(struct esp_adapter *adapter)

@@ -6,7 +6,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 TARGETS = ("sdio", "spi", "usb", "spi_hd")
-BUILD_TARGETS = TARGETS + ("hosted",)
+BUILD_TARGETS = ("sdio", "spi", "usb", "hosted")
 
 def read(rel):
     return (ROOT / rel).read_text()
@@ -25,8 +25,8 @@ class SourceContractTests(unittest.TestCase):
 
     def test_negative_quality_fixture_detected(self):
         src = read(".gitlab/ci/scripts/linux-quality.sh")
-        altered = src.replace("for transport in sdio spi usb spi_hd hosted; do",
-                              "for transport in sdio spi usb spi_hd; do", 1)
+        altered = src.replace("for transport in sdio spi usb hosted; do",
+                              "for transport in sdio spi usb; do", 1)
         self.assertNotEqual(quality_targets(altered), quality_targets(src))
 
     def test_host_firmware_mirrors_are_byte_identical(self):
@@ -56,7 +56,7 @@ class SourceContractTests(unittest.TestCase):
 
     def test_host_makefile_supports_unified_and_standalone_targets(self):
         src = read("host/Makefile")
-        self.assertIn("spi sdio usb spi_hd hosted", src)
+        self.assertIn("spi sdio usb hosted", src)
         self.assertIn("ifeq ($(target),hosted)", src)
         self.assertIn("MODULE_NAME := esp_hosted", src)
         self.assertIn("MODULE_NAME := esp32_$(target)", src)

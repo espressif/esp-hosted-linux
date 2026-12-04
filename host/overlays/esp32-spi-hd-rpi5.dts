@@ -41,6 +41,7 @@
 				spi-max-frequency = <40000000>;
 				spi-rx-bus-width = <4>;
 				rx-sample-delay-ns = <0>;
+				espressif,spi-hd-control-max-frequency = <20000000>;
 				spi-tx-bus-width = <4>;
 
 				/* ESP SPI-HD reference default: mode 3 (CPOL=1, CPHA=1). */
@@ -78,11 +79,16 @@
 	};
 
 	__overrides__ {
+		runtime_cpol = <&esp_spi_hd>,"spi-cpol?";
+		runtime_cpha = <&esp_spi_hd>,"spi-cpha?";
 		resetgpio = <&esp_spi_hd>,"reset-gpios:4",
 			    <&esp_spi_hd_reset_pin>,"brcm,pins:0";
 		datareadygpio = <&esp_spi_hd>,"data-ready-gpios:4",
 				<&esp_spi_hd_data_ready_pin>,"brcm,pins:0";
 		max_frequency = <&esp_spi_hd>,"spi-max-frequency:0";
 		rx_sample_delay_ns = <&esp_spi_hd>,"rx-sample-delay-ns:0";
+		control_max_frequency = <&esp_spi_hd>,"espressif,spi-hd-control-max-frequency:0";
+		tx_bus_width = <&esp_spi_hd>,"spi-tx-bus-width:0";
+		rx_bus_width = <&esp_spi_hd>,"spi-rx-bus-width:0";
 	};
 };

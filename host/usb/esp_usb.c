@@ -727,7 +727,7 @@ static void esp_usb_tx_complete(struct urb *urb)
 				esp_raw_tp_tx_complete(ctx->adapter,
 							tx->raw_tp_run_id, 1);
 			else
-				esp_raw_tp_tx_failed(ctx->adapter, 1);
+				esp_raw_tp_tx_failed_run(ctx->adapter, tx->raw_tp_run_id, 1);
 		}
 #endif
 #if TEST_RAW_TP
@@ -792,7 +792,7 @@ static int esp_usb_submit_tx(struct esp_usb_context *ctx, struct sk_buff *skb)
 	tx->if_type = esp_usb_skb_if_type(skb);
 #if TEST_RAW_TP
 	if (tx->if_type == ESP_TEST_IF)
-		tx->raw_tp_run_id = esp_raw_tp_get_run_id(ctx->adapter);
+		tx->raw_tp_run_id = esp_raw_tp_skb_run_id(skb);
 #endif
 
 	usb_fill_bulk_urb(urb, ctx->udev,

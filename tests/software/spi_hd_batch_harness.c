@@ -15,16 +15,21 @@ typedef uint8_t u8;
 typedef uint16_t u16;
 #define esp_wire_le16_to_cpu(v) (v)
 #define SPI_HD_BUF_SIZE 1600U
+#define SPI_HD_TX_BATCH_MAX 3200U
 typedef uint32_t u32;
 #define READ_ONCE(v) (v)
 #define SPI_HD_TX_SEGMENT_MIN 4U
 #define SPI_TX_QUAD (1U << 9)
 #define SPI_RX_QUAD (1U << 10)
+#define SPI_TX_DUAL (1U << 11)
+#define SPI_RX_DUAL (1U << 12)
+#define SPI_NBITS_DUAL 2U
 #define SPI_NBITS_SINGLE 1U
 #define SPI_NBITS_QUAD 4U
 
 #define SPIHD_SIO_HDR_MAX 3U
 #define SPIHD_BULK_MIN_BYTES 256U
+#define SPIHD_TX_MAX_PENDING 128
 #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
 struct esp_spi_hd_context { bool append_dma; void *spi; u32 rx_limit; };
 static struct esp_spi_hd_context spi_hd;
@@ -76,6 +81,9 @@ static void test_phase_lane_capability_guards(void)
     assert(spihd_phase_lane_supported(both, 4, 4));
     assert(!spihd_phase_lane_supported(both, 2, 1));
     assert(!spihd_phase_lane_supported(both, 1, 2));
+    assert(spihd_phase_lane_supported(SPI_TX_DUAL, 2, 0));
+    assert(!spihd_phase_lane_supported(SPI_TX_DUAL, 0, 2));
+    assert(spihd_phase_lane_supported(SPI_TX_DUAL | SPI_RX_DUAL, 2, 2));
 }
 
 static void test_directional_quad_negotiation(void)
@@ -97,6 +105,11 @@ static void test_directional_quad_negotiation(void)
     /* Before the ESP capability handshake, all traffic remains SIO. */
     assert(spihd_select_data_lines(both, true, 1) == 1);
     assert(spihd_select_data_lines(both, false, 1) == 1);
+    assert(spihd_select_data_lines(SPI_TX_DUAL, true, 4) == 2);
+    assert(spihd_select_data_lines(SPI_TX_DUAL, false, 4) == 1);
+    assert(spihd_select_data_lines(SPI_RX_DUAL, false, 4) == 1);
+    assert(spihd_select_data_lines(SPI_TX_DUAL | SPI_RX_DUAL, false, 4) == 2);
+    assert(spihd_select_data_lines(both | SPI_TX_DUAL | SPI_RX_DUAL, false, 2) == 2);
 }
 
 static void test_auto_segment_limits_follow_active_slave(void)
@@ -196,8 +209,45 @@ static void test_segment_lane_selection(void)
     assert(spihd_payload_lines(1600 % 512, 4) == 1);
 }
 
+static void test_sio_frame_bounds(void)
+{
+    assert(spihd_sio_frame_fits(1472, 3, 1475, 1475));
+    assert(spihd_sio_frame_fits(3200, 3, 3203, 3203));
+    assert(spihd_sio_frame_fits(3200, 2, 3202, 3202));
+    assert(!spihd_sio_frame_fits(3201, 3, 4096, 4096));
+    assert(!spihd_sio_frame_fits(3200, 3, 3202, 3203));
+    assert(!spihd_sio_frame_fits(3200, 3, 3203, 3202));
+    assert(!spihd_sio_frame_fits(1, 3, 2, 4096));
+    assert(!spihd_sio_frame_fits(1, 0, 4096, 4096));
+    assert(!spihd_sio_frame_fits(1, 4, 4096, 4096));
+    assert(!spihd_sio_frame_fits(0, 3, 4096, 4096));
+    assert(!spihd_sio_frame_fits(SIZE_MAX, 3, SIZE_MAX, SIZE_MAX));
+}
+
+static void test_command_admission_under_data_saturation(void)
+{
+    for (int pending = 0; pending < SPIHD_TX_MAX_PENDING - 1; pending++) {
+        assert(spihd_tx_has_room(pending, false));
+        assert(spihd_tx_has_room(pending, true));
+    }
+    assert(!spihd_tx_has_room(SPIHD_TX_MAX_PENDING - 1, false));
+    assert(spihd_tx_has_room(SPIHD_TX_MAX_PENDING - 1, true));
+    assert(!spihd_tx_has_room(SPIHD_TX_MAX_PENDING, false));
+    assert(!spihd_tx_has_room(SPIHD_TX_MAX_PENDING, true));
+    assert(!spihd_tx_has_room(SPIHD_TX_MAX_PENDING + 1, true));
+}
+
 int main(void)
 {
+    test_command_admission_under_data_saturation();
+    assert(spihd_wide_payload_fits(2, 1472, true, true));
+    assert(spihd_wide_payload_fits(4, 2944, true, true));
+    assert(!spihd_wide_payload_fits(1, 1472, true, true));
+    assert(!spihd_wide_payload_fits(2, 256, true, true));
+    assert(!spihd_wide_payload_fits(2, 1473, true, true));
+    assert(!spihd_wide_payload_fits(2, 1472, false, true));
+    assert(!spihd_wide_payload_fits(2, 1472, true, false));
+    test_sio_frame_bounds();
     test_segment_lane_selection();
     test_credit_delta();
     test_aligned_frame_spans();

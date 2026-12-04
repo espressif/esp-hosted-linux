@@ -41,8 +41,7 @@ struct esp_spi_hd_context {
 	struct mutex recovery_lock;
 	struct mutex sio_lock;
 	u32 rx_limit;
-	u32 logged_sclk_rates[2];
-	u32 logged_h2e_qio_hz;
+	u32 logged_sclk_rates[3][2];
 	struct sk_buff_head tx_q[MAX_PRIORITY_QUEUES];
 	struct sk_buff_head rx_q[MAX_PRIORITY_QUEUES];
 	struct workqueue_struct *workqueue;
@@ -53,6 +52,7 @@ struct esp_spi_hd_context {
 	struct gpio_desc *data_ready_gpio;
 	int data_ready_irq;
 	u32 spi_max_hz;
+	u32 board_control_max_hz;
 	u32 control_max_hz;
 	u32 payload_max_hz;
 	u32 rx_byte_count;
