@@ -47,7 +47,7 @@ DNP means provide a footprint but leave it unpopulated. Connect populated resist
 
 ## Host controller
 
-Use a Linux SPI controller and driver that support the required command, address, dummy and data phases. Quad writes require TX-quad capability; enhanced quad reads require TX-quad for the address phase and RX-quad for the data phase. The driver uses single-line read fallback when the controller cannot support the enhanced read sequence.
+Use a Linux SPI controller and driver that support the required command, address, dummy and data phases. Quad writes require TX-quad capability; enhanced quad reads require TX-quad for the address phase and RX-quad for the data phase. The driver chooses the widest admitted direction-specific lane width (1, 2 or 4) before transfer. Dual transfers require a controller that advertises and implements the required dual-lane phases. The RP1 controller integration advertises single and quad lanes only. No width retry occurs after an ambiguous transaction. The optional `espressif,spi-hd-control-max-frequency` property caps single-line control traffic (default 20 MHz); the controller, firmware and board maximum also apply.
 
 The default SPI mode is 3 (CPOL=1, CPHA=1). Match the firmware setting on the host. See [Device Tree integration](../porting.md#spi-hd-qspi-device-tree-binding) for an example.
 
@@ -55,10 +55,19 @@ The default SPI mode is 3 (CPOL=1, CPHA=1). Match the firmware setting on the ho
 
 ESP firmware publishes receive credits and pending transmit lengths through the SPI-HD shared registers. The Linux driver uses these registers and Data Ready to schedule transfers. Host and firmware negotiate operating clock and transfer capacity, subject to host controller limits.
 
+The firmware preallocates a bounded RX assembly pool (three frames on C2,
+six on other targets). A completed frame remains owned by the receiving
+consumer until its release callback returns the buffer to the pool. When
+no frame is available, the RX worker holds the DMA descriptor and withholds
+replacement credits rather than allocating under load. The C2 bulk E2H
+queue is limited to four entries; control and HCI queues retain their
+normal depths. The host reserves one of its 128 pending TX slots for
+serialized command requests and services command traffic at high priority.
+
 Hosted frames use the common [transport header](overview.md#transport-payload). SPI-HD aligns wire payloads to four bytes; alignment padding is excluded from frame length and checksum. Build host and firmware from matching sources.
 
 ## Bring-up
 
-In ESP-IDF menuconfig, select **Example Configuration → Transport layer → SPI half-duplex/QIO interface (experimental)** and keep the default pin assignment. Build the firmware and the matching Linux driver (`make target=spi_hd` from `host/`). Confirm the boot exchange before raising the clock.
+In ESP-IDF menuconfig, select **Example Configuration → Transport layer → SPI half-duplex/QIO interface (experimental)** and keep the default pin assignment. Build the firmware and the matching Linux driver (`make target=spi` from `host/`). The `espressif,esp32-spi-hd` compatible selects the half-duplex engine in the shared `esp32_spi.ko` module. The existing bus-width properties and controller capabilities determine whether quad transfers are available. Confirm the boot exchange before raising the clock.
 
 See [Raspberry Pi 5 setup](../rpi5-spi-hd-qio.md) for a reference controller and wiring example.

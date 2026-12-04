@@ -8,9 +8,13 @@ make target=hosted
 sudo insmod ./esp_hosted.ko
 ```
 
-The driver registers full-duplex SPI, SPI-HD/QSPI, SDIO and USB backends.
-Standalone targets (`spi`, `spi_hd`, `sdio`, `usb`) remain available and
-can also bind multiple physical devices. Configure each controller, bus node
+The unified driver supports any combination and count of full-duplex SPI,
+SPI-HD SIO, DIO and QSPI, SDIO and USB physical devices, including multiple
+instances of each simultaneously. There is no driver-imposed adapter count
+or per-transport count limit. Standalone `target=spi` supports arbitrary mixes
+of FD/SIO/DIO/QSPI devices; `sdio` and `usb` support multiple devices of their
+respective buses. Linux resource limits, independent physical device identity,
+controller capabilities, wiring and electrical constraints still apply. Configure each controller, bus node
 and reset wiring using [Porting](../porting.md). Do not bind competing driver
 modules to the same device. Devices sharing a reset or controller may share
 a physical failure domain.
@@ -60,17 +64,21 @@ unambiguous binding. Per-device OTA is described in [OTA](ota.md).
 
 ## Clock configuration
 
-`clockspeed=` remains the shared startup default in MHz. Optional
+`clockspeed=` is the shared host clock ceiling in MHz. Optional
 `spi_clockspeed=`, `spi_hd_clockspeed=` and `sdio_clockspeed=` override it
-for the corresponding backend; zero inherits the shared default. USB has
+for the corresponding backend; zero inherits the shared default, and a zero shared default selects firmware negotiation. USB has
 no host-selected clock. Use qualified board-specific values. These settings
-are per transport, not per physical device; negotiated SPI clocks and Device
-Tree/controller limits govern actual operation. Do not assume an override
-is a permanent operating-frequency ceiling.
+are defaults/ceilings, not an adapter selector. Each SPI binding independently
+negotiates its clock and lane widths subject to its own Device Tree, firmware
+and controller limits. For example, an FD device at 20 MHz and an HD QSPI
+device at 40 MHz can coexist with separate board ceilings.
 
 ## Diagnostic throughput and unloading
 
 `esp_hosted_raw_tp_mode` selects the diagnostic mode of a physical adapter.
+The read-only module parameter `raw_tp_frames` provides the initial finite frame
+limit (zero means continuous); finite run history is exposed on the owning
+physical device as `esp_hosted_raw_tp_history`.
 See [Performance](../reference/performance.md) for directions and build
 requirements. Stop normal workloads before diagnostic testing. Raw transport
 measurements do not certify Wi-Fi throughput.

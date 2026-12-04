@@ -91,7 +91,7 @@ Build against the kernel that will load the module. For a native build, the norm
 
 Install matching kernel headers or prepare the kernel build tree first.
 
-From `host/`, choose one build target (`sdio`, `spi`, `spi_hd` or `usb`) to match the firmware. For example:
+From `host/`, choose one build target (`sdio`, `spi` or `usb`) to match the firmware. For example:
 
 ```sh
 make target=sdio
@@ -106,7 +106,7 @@ make target=sdio \
   KERNEL=/path/to/kernel/build
 ```
 
-Choose `target=sdio`, `spi`, `spi_hd` or `usb` for a standalone transport, or `target=hosted` for the unified `esp_hosted.ko` supporting all four backends. See [Multi-adapter operation](../guides/multi-adapter.md) for per-device discovery, controls and clock defaults. [Porting](../porting.md) covers bus, GPIO, pinctrl, and device-tree integration on another Linux platform.
+Choose `target=sdio`, `spi` or `usb` for a standalone transport, or `target=hosted` for the unified `esp_hosted.ko` supporting all four backends. Both FD and SPI-HD use `target=spi`; the device compatible selects the engine per binding. See [Multi-adapter operation](../guides/multi-adapter.md) for per-device discovery, controls and clock defaults. [Porting](../porting.md) covers bus, GPIO, pinctrl, and device-tree integration on another Linux platform.
 
 ## 4. Load the Linux driver
 
@@ -116,7 +116,7 @@ Configure the selected controller and control GPIOs before inserting the module.
 |---|---|---|
 | SDIO | `esp32_sdio.ko` | MMC/SDIO controller, pinctrl, MMC power sequence for EN reset |
 | SPI | `esp32_spi.ko` | `espressif,esp32-spi` Device Tree node, Handshake, Data Ready and EN |
-| SPI-HD/QSPI | `esp32_spi_hd.ko` | `espressif,esp32-spi-hd` Device Tree node, Data Ready and EN |
+| SPI-HD/QSPI | `esp32_spi.ko` | `espressif,esp32-spi-hd` Device Tree node, Data Ready and EN |
 | USB | `esp32_usb.ko` | Standard USB enumeration; native OTG connection |
 
 From `host/`, load the common dependencies and the module for the selected transport:
@@ -163,8 +163,6 @@ Unload with:
 sudo rmmod esp32_sdio
 # or
 sudo rmmod esp32_spi
-# or
-sudo rmmod esp32_spi_hd
 # or
 sudo rmmod esp32_usb
 ```
