@@ -1679,7 +1679,7 @@ def main() -> int:
     tx_failed = function_body(src["usb"], "esp_usb_tx_failed")
     require("USB",
             '#include "esp_cmd.h"' in src["usb"] and
-            "esp_usb_tx_failed(ctx, tx->skb, tx->if_type, urb->status, true)" in
+            "esp_usb_tx_failed(ctx, tx->skb, tx->if_type, urb->status ? urb->status : -EREMOTEIO, true)" in
             function_body(src["usb"], "esp_usb_tx_complete") and
             "esp_usb_tx_failed(ctx, skb, if_type, ret, false)" in
             function_body(src["usb"], "esp_usb_tx_work") and
@@ -1736,11 +1736,11 @@ def main() -> int:
             bool(rx_start_match) and
             "mutex_lock(&ctx->rx_rearm_lock)" in rx_start_body and
             "WRITE_ONCE(ctx->rx_rearming, true)" in rx_start_body and
-            "usb_submit_urb(slot->urb, GFP_KERNEL)" in rx_start_body and
+            "esp_usb_submit_rx(slot)" in rx_start_body and
             "WRITE_ONCE(ctx->rx_rearming, false)" in rx_start_body and
             "esp_usb_quarantine_rx_locked(ctx)" in rx_start_body and
             rx_start_body.index("WRITE_ONCE(ctx->rx_rearming, true)") <
-            rx_start_body.index("usb_submit_urb(slot->urb, GFP_KERNEL)") <
+            rx_start_body.index("esp_usb_submit_rx(slot)") <
             rx_start_body.index("WRITE_ONCE(ctx->rx_rearming, false)"),
             "USB initial probe publishes a partially armed RX session",
             errors)
@@ -1766,18 +1766,34 @@ def main() -> int:
             "mutex_unlock(&ctx->rx_rearm_lock)" in rearm_body and
             "WRITE_ONCE(ctx->rx_rearming, true)" in rearm_body and
             "WRITE_ONCE(ctx->rx_rearming, false)" in rearm_body and
+            "esp_usb_submit_rx(slot)" in rearm_body and
             rearm_body.index("WRITE_ONCE(ctx->rx_rearming, true)") <
-            rearm_body.index("usb_submit_urb(slot->urb, GFP_KERNEL)") <
+            rearm_body.index("esp_usb_submit_rx(slot)") <
             rearm_body.index("WRITE_ONCE(ctx->rx_rearming, false)") and
             "esp_usb_quarantine_rx_locked(ctx)" in rearm_body and
             "while (--i >= 0)" in rearm_body,
             "USB RX rearm exposes partially initialized slot generation",
             errors)
+    # Every RX slot is (re)armed through one helper: the submission
+    # sequence is published first, the URB is anchored before submit, and
+    # a rejected URB is unanchored. Callers are sleepable.
+    submit_rx = function_body(usb, "esp_usb_submit_rx")
+    require("USB",
+            ordered(submit_rx, "slot->sequence = ctx->rx_submit_seq++",
+                    "usb_anchor_urb(slot->urb, &ctx->rx_anchor)",
+                    "usb_submit_urb(slot->urb, GFP_KERNEL)",
+                    "usb_unanchor_urb(slot->urb)") and
+            usb.count("usb_submit_urb(slot->urb") == 1,
+            "USB RX slot submission bypasses the ordered submit helper",
+            errors)
     quiesce = function_body(usb, "esp_usb_quiesce")
     complete = function_body(usb, "esp_usb_tx_complete")
     require("USB",
             "ctx->rx_failed || ctx->rx_rearming" in usb and
-            "READ_ONCE(ctx->rx_rearming)" in usb and
+            ordered(function_body(usb, "esp_usb_rx_complete"),
+                    "spin_lock_irqsave(&ctx->rx_lock",
+                    "ctx->rx_rearming",
+                    "spin_unlock_irqrestore(&ctx->rx_lock") and
             "mutex_init(&ctx->rx_rearm_lock)" in usb and
             "esp_usb_quiesce(ctx, false)" in usb and
             "esp_usb_quiesce(ctx, true)" in usb and
@@ -1790,7 +1806,9 @@ def main() -> int:
                     "mutex_lock(&ctx->rx_rearm_lock)",
                     "usb_kill_urb(ctx->rx_slot[i].urb)",
                     "mutex_unlock(&ctx->rx_rearm_lock)") and
-            ordered(complete, "dev_kfree_skb_any(tx->skb)",
+            "dev_kfree_skb_any(tx->skb)" in
+                function_body(usb, "esp_usb_release_tx_frames") and
+            ordered(complete, "esp_usb_release_tx_frames(tx)",
                     "spin_lock_irqsave(&ctx->tx_state_lock",
                     "atomic_dec_and_test(&ctx->tx_inflight)",
                     "wake_up_all(&ctx->tx_drain_wait)",
@@ -1799,8 +1817,9 @@ def main() -> int:
             "USB reset/unbind may race RX rearm or dynamic TX completion",
             errors)
 
-    # Both completion-time retry and partial recovery rearm failures must
-    # latch the same RX quarantine and prevent old queued frames escaping.
+    # URB errors (completion), stream loss or resubmission failure (the
+    # ordered drain) and partial recovery rearm must all latch the same
+    # RX quarantine and prevent old queued frames escaping.
     rx_complete = re.search(
         r"(?s)static void esp_usb_rx_complete\([^;{}]*\)\s*\{(.*?)\n\}",
         src["usb"])
@@ -1809,18 +1828,27 @@ def main() -> int:
         src["usb"])
     require("USB",
             bool(rx_complete and rx_rearm) and
-            rx_complete.group(1).count("esp_usb_quarantine_rx_locked(ctx)") >= 2 and
+            "esp_usb_quarantine_rx_locked(ctx)" in rx_complete.group(1) and
+            "esp_usb_quarantine_rx_locked(ctx)" in
+                function_body(src["usb"], "esp_usb_rx_work") and
             "esp_usb_quarantine_rx_locked(ctx)" in rx_rearm.group(1),
             "partial USB RX resubmission/rearm can leak stale frames", errors)
 
-    # A failed parser must also stop completion-time RX URB resubmits.
-    # Re-registration belongs only to the transport recovery worker.
+    # A failed stream must stop RX URB resubmission. Completion never
+    # resubmits; the ordered drain rechecks the quarantine after each
+    # resubmit, and full re-registration belongs to recovery rearm.
     usb_completion = re.search(
         r"(?s)static void esp_usb_rx_complete\([^;{}]*\)\s*\{(.*?)\n\}",
         src["usb"])
     require("USB",
             bool(usb_completion) and
-            usb_completion.group(1).count("READ_ONCE(ctx->rx_failed)") >= 2,
+            ordered(usb_completion.group(1),
+                    "spin_lock_irqsave(&ctx->rx_lock", "ctx->rx_failed") and
+            "usb_submit_urb(" not in usb_completion.group(1) and
+            "esp_usb_submit_rx(" not in usb_completion.group(1) and
+            ordered(function_body(src["usb"], "esp_usb_rx_work"),
+                    "ctx->rx_failed", "esp_usb_submit_rx(slot)",
+                    "ctx->rx_failed"),
             "USB corrupted RX stream can resubmit stale URBs", errors)
 
     # Framing corruption must quarantine the parser and completed frames
@@ -1828,7 +1856,8 @@ def main() -> int:
     # a partly dropped HCI/RCP stream to the common RX worker.
     require("USB",
             "WRITE_ONCE(ctx->rx_failed, true)" in src["usb"] and
-            "READ_ONCE(ctx->rx_failed)" in src["usb"] and
+            "ctx->rx_failed || ctx->rx_rearming" in
+                function_body(src["usb"], "esp_usb_rx_work") and
             "WRITE_ONCE(ctx->rx_failed, false)" in src["usb"] and
             "skb_queue_purge(&ctx->rx_queue)" in src["usb"] and
             "return queued;" in src["usb"],

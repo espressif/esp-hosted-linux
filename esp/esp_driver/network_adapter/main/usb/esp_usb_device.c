@@ -12,8 +12,9 @@
 #error "ESP USB host interface requires ESP32-S3 or ESP32-S31"
 #endif
 
+#include <assert.h>
 #include <stdio.h>
-#include <inttypes.h>
+#include "esp_attr.h"
 #include <stdlib.h>
 #include <string.h>
 #include <rom/rtc.h>
@@ -39,6 +40,18 @@
 #endif
 
 
+#if CONFIG_IDF_TARGET_ESP32S31 && CONFIG_TINYUSB_VENDOR_EPSIZE >= 8192
+#if !CFG_TUD_VENDOR_RX_NEED_ZLP
+#error "S31 large endpoint profile requires multi-packet OUT termination"
+#endif
+_Static_assert(CFG_TUD_VENDOR_RX_EPSIZE >= 8192 &&
+               CFG_TUD_VENDOR_TX_EPSIZE >= 8192,
+               "S31 large endpoint profile requires 8 KiB transfer buffers");
+_Static_assert(CFG_TUD_VENDOR_RX_BUFSIZE >= CFG_TUD_VENDOR_RX_EPSIZE &&
+               CFG_TUD_VENDOR_TX_BUFSIZE >= CFG_TUD_VENDOR_TX_EPSIZE,
+               "Vendor FIFO must accommodate an endpoint transfer");
+#endif
+
 #define ESP_USB_VENDOR_ITF              0
 #define ESP_USB_VENDOR_STR_IDX          4
 #define ESP_USB_EP_OUT                  0x02
@@ -47,17 +60,16 @@
 #define ESP_USB_FS_MPS                  64
 #define ESP_USB_HS_MPS                  512
 #define ESP_USB_MAX_XFER                (16 * 1024)
-#if CONFIG_IDF_TARGET_ESP32S3
-/* Keep the common 16 KiB wire limit, but bound FS staging and queued RAM. */
+/* Reads are bounded by free stream space; a valid frame fits MAX_XFER. */
 #define ESP_USB_RX_STREAM_CAP           ESP_USB_MAX_XFER
+#if CONFIG_IDF_TARGET_ESP32S3
+/* Full-Speed profile: smaller reads and a shallower RX queue. */
 #define ESP_USB_RX_READ_SIZE            (4 * 1024)
 #define ESP_USB_RX_QUEUE_DEPTH          8
 #else
-#define ESP_USB_RX_STREAM_CAP           (ESP_USB_MAX_XFER * 2)
 #define ESP_USB_RX_READ_SIZE            ESP_USB_MAX_XFER
 #define ESP_USB_RX_QUEUE_DEPTH          32
 #endif
-/* A valid incomplete frame always fits, so a parsed stream is never full. */
 _Static_assert(ESP_USB_RX_STREAM_CAP >= ESP_USB_MAX_XFER,
                "USB RX stream must hold one maximum-size frame");
 #define ESP_USB_RX_TASK_STACK           4096
@@ -78,24 +90,76 @@ static const char *TAG = "FW_USB";
 
 typedef struct {
     bool installed;
-    bool running;
+    volatile bool running;
     interface_handle_t if_handle;
     QueueHandle_t rx_queue;
     SemaphoreHandle_t rx_sem;
+    SemaphoreHandle_t rx_done;
     TaskHandle_t rx_task;
     uint8_t *rx_stream;
-    uint8_t *rx_read_buf;
     size_t rx_stream_len;
-    uint32_t rx_backpressure_count;
     uint32_t boot_cap;
     uint32_t boot_ext_cap;
     bool boot_cap_valid;
     volatile bool ready_replay_pending;
     volatile bool soft_reset_pending;
     volatile bool detached_pending;
+    volatile bool rx_discarding;
 } esp_usb_device_ctx_t;
 
 static esp_usb_device_ctx_t s_usb;
+
+#if CONFIG_IDF_TARGET_ESP32S31
+/*
+ * A fixed DMA-capable pool for ordinary network/control frames. The
+ * consumer owns its slot until its free callback; never recycle on USB
+ * completion, queue dequeue, detach or interface reinitialization.
+ * Static lifetime permits late consumers to return slots after deinit.
+ * Larger records fall back to heap allocation. The pool saves allocator
+ * work only; frames are still copied out of the TinyUSB FIFO.
+ */
+#define USB_RX_POOL_SLOTS 16u
+#define USB_RX_POOL_BYTES 1536u
+#define USB_RX_POOL_MASK ((1u << USB_RX_POOL_SLOTS) - 1u)
+static DMA_ATTR uint8_t usb_rx_pool[USB_RX_POOL_SLOTS][USB_RX_POOL_BYTES]
+    __attribute__((aligned(64)));
+static uint32_t usb_rx_pool_used;
+
+static uint8_t *usb_rx_pool_take(void)
+{
+    uint32_t used = __atomic_load_n(&usb_rx_pool_used, __ATOMIC_RELAXED);
+
+    for (;;) {
+        uint32_t available = USB_RX_POOL_MASK & ~used;
+        uint32_t bit;
+        unsigned int slot;
+
+        if (!available)
+            return NULL;
+        slot = (unsigned int)__builtin_ctz(available);
+        bit = 1u << slot;
+        if (__atomic_compare_exchange_n(&usb_rx_pool_used, &used, used | bit,
+                                        false, __ATOMIC_ACQUIRE,
+                                        __ATOMIC_RELAXED))
+            return usb_rx_pool[slot];
+    }
+}
+
+static void usb_rx_pool_release(void *arg)
+{
+    uintptr_t offset = (uintptr_t)arg - (uintptr_t)&usb_rx_pool[0][0];
+    uint32_t bit, old;
+
+    if (offset >= sizeof(usb_rx_pool) || offset % USB_RX_POOL_BYTES) {
+        assert(false);
+        return;
+    }
+    bit = 1u << (offset / USB_RX_POOL_BYTES);
+    old = __atomic_fetch_and(&usb_rx_pool_used, ~bit, __ATOMIC_RELEASE);
+    assert(old & bit);
+    (void)old;
+}
+#endif
 static interface_context_t s_context;
 static uint32_t s_usb_ctrl_status;
 static char s_usb_serial_string[ESP_USB_SERIAL_STRING_MAX] = "ESPHOSTED-UNKNOWN";
@@ -222,13 +286,23 @@ static bool usb_queue_frame(const uint8_t *frame, size_t frame_len)
     interface_buffer_handle_t buf_handle = {0};
     struct esp_payload_header *hdr;
     uint8_t *buf;
+    void (*release)(void *) = usb_free_frame;
 
-    /* The parser is the only producer. Avoid allocation while the consumer
-     * owns all queue entries. A failed enqueue leaves the stream untouched. */
+    /* The parser is the sole producer; do not allocate for a full queue. */
     if (!uxQueueSpacesAvailable(s_usb.rx_queue))
         return false;
 
-    buf = heap_caps_malloc(frame_len, MALLOC_CAP_8BIT);
+#if CONFIG_IDF_TARGET_ESP32S31
+    if (frame_len <= USB_RX_POOL_BYTES) {
+        buf = usb_rx_pool_take();
+        release = usb_rx_pool_release;
+    } else
+#endif
+    {
+        buf = heap_caps_malloc(frame_len, MALLOC_CAP_8BIT);
+    }
+    /* Exhausted pool is ordinary lossless backpressure, not a reason to
+     * allocate an unbounded second pool or discard the retained head. */
     if (!buf)
         return false;
 
@@ -242,10 +316,10 @@ static bool usb_queue_frame(const uint8_t *frame, size_t frame_len)
     buf_handle.payload = buf;
     buf_handle.payload_len = frame_len;
     buf_handle.priv_buffer_handle = buf;
-    buf_handle.free_buf_handle = usb_free_frame;
+    buf_handle.free_buf_handle = release;
 
     if (xQueueSend(s_usb.rx_queue, &buf_handle, 0) != pdTRUE) {
-        heap_caps_free(buf);
+        release(buf);
         return false;
     }
 
@@ -254,84 +328,72 @@ static bool usb_queue_frame(const uint8_t *frame, size_t frame_len)
 
 static esp_err_t usb_parse_stream(void)
 {
-    const struct esp_payload_header *hdr;
+    struct esp_payload_header hdr;
+    size_t consumed = 0;
     size_t frame_len;
-    size_t remaining;
+    esp_err_t ret = ESP_OK;
 
-    while (s_usb.rx_stream_len >= sizeof(*hdr)) {
-        hdr = (const struct esp_payload_header *)s_usb.rx_stream;
-        if (!usb_header_valid(hdr, &frame_len)) {
-            /*
-             * Once the host has established RCP, byte-sliding would silently
-             * truncate a stateful Spinel stream. Fail closed instead.
-             */
-            if (usb_stateful_rcp_loss("USB RX framing corruption")) {
-                s_usb.rx_stream_len = 0;
-                return ESP_FAIL;
-            }
-            memmove(s_usb.rx_stream, s_usb.rx_stream + 1,
-                    s_usb.rx_stream_len - 1);
-            s_usb.rx_stream_len--;
-            continue;
+    /* Retire complete frames in order, retaining a blocked frame and
+     * its entire suffix. Coalesced headers may be unaligned. */
+    while (s_usb.rx_stream_len - consumed >= sizeof(hdr)) {
+        const uint8_t *frame = s_usb.rx_stream + consumed;
+
+        memcpy(&hdr, frame, sizeof(hdr));
+        if (!usb_header_valid(&hdr, &frame_len)) {
+            /* Never scan arbitrary payload bytes for a plausible header.
+             * A corrupt USB byte stream must start a fresh incarnation. */
+            if (!usb_stateful_rcp_loss("USB RX framing corruption"))
+                s_usb.soft_reset_pending = true;
+            s_usb.rx_stream_len = 0;
+            return ESP_FAIL;
         }
 
-        if (s_usb.rx_stream_len < frame_len)
+        if (s_usb.rx_stream_len - consumed < frame_len)
             break;
 
-        if (!usb_queue_frame(s_usb.rx_stream, frame_len)) {
-            /* USB OUT completion is not a consumer receipt. Keep this exact
-             * complete frame at the head of the bounded stream and stop
-             * draining the TinyUSB FIFO until the queue/heap has room.
-             * Never skip it or admit later frames ahead of it. */
-            uint32_t count = ++s_usb.rx_backpressure_count;
-            if (count && !(count & (count - 1)))
-                ESP_LOGI(TAG, "USB RX backpressure count=%" PRIu32, count);
-            return ESP_ERR_NO_MEM;
+        if (!usb_queue_frame(frame, frame_len)) {
+            ret = ESP_ERR_NO_MEM;
+            break;
         }
-
-        remaining = s_usb.rx_stream_len - frame_len;
-        if (remaining)
-            memmove(s_usb.rx_stream, s_usb.rx_stream + frame_len, remaining);
-        s_usb.rx_stream_len = remaining;
+        consumed += frame_len;
     }
 
-    return ESP_OK;
+    s_usb.rx_stream_len -= consumed;
+    if (consumed && s_usb.rx_stream_len)
+        memmove(s_usb.rx_stream, s_usb.rx_stream + consumed,
+                s_usb.rx_stream_len);
+    return ret;
 }
 
 static esp_err_t usb_read_available_once(void)
 {
-    uint32_t available;
     uint32_t read_len;
     size_t free_bytes;
     esp_err_t ret;
 
-    /* Retry queued complete frames before consuming any more USB bytes.
-     * TinyUSB retains unread OUT FIFO data and can apply USB backpressure. */
+    /* Retry the blocked head before consuming more OUT FIFO data.
+     * TinyUSB applies bus backpressure when the FIFO cannot drain. */
     ret = usb_parse_stream();
     if (ret != ESP_OK)
         return ret;
 
-    available = tud_vendor_n_available(0);
-    if (!available)
-        return ESP_ERR_TIMEOUT;
-
     free_bytes = ESP_USB_RX_STREAM_CAP - s_usb.rx_stream_len;
-    read_len = available;
-    if (read_len > ESP_USB_RX_READ_SIZE)
-        read_len = ESP_USB_RX_READ_SIZE;
+    if (!free_bytes)
+        return ESP_FAIL;
+
+    read_len = tud_vendor_n_available(0);
     if (read_len > free_bytes)
         read_len = free_bytes;
-
-    if (!s_usb.rx_read_buf)
-        return ESP_ERR_NO_MEM;
-
-    read_len = tud_vendor_n_read(0, s_usb.rx_read_buf, read_len);
+    if (read_len > ESP_USB_RX_READ_SIZE)
+        read_len = ESP_USB_RX_READ_SIZE;
     if (!read_len)
         return ESP_ERR_TIMEOUT;
 
-    /* Append the entire read before parsing. A blocked parser must not
-     * strand bytes in a temporary buffer or lose a coalesced frame. */
-    memcpy(s_usb.rx_stream + s_usb.rx_stream_len, s_usb.rx_read_buf, read_len);
+    read_len = tud_vendor_n_read(0, s_usb.rx_stream + s_usb.rx_stream_len,
+                                 read_len);
+    if (!read_len)
+        return ESP_ERR_TIMEOUT;
+
     s_usb.rx_stream_len += read_len;
     return usb_parse_stream();
 }
@@ -342,82 +404,191 @@ static void usb_wake_rx_task(void)
         xSemaphoreGive(s_usb.rx_sem);
 }
 
-static esp_err_t usb_write_all(const uint8_t *data, size_t len)
+#if CFG_TUD_VENDOR_TX_BUFSIZE > 0
+/* Buffered TinyUSB writes copy into the vendor FIFO. The caller retains
+ * neither header nor payload ownership after this function returns.
+ * *committed records whether any byte of this record reached the FIFO:
+ * only then is a failure an ambiguous, partially published record. */
+static esp_err_t usb_write_segment(const uint8_t *data, size_t len,
+                                   TickType_t start, bool *committed)
 {
-    TickType_t deadline;
     size_t sent = 0;
+    const TickType_t timeout = pdMS_TO_TICKS(ESP_USB_TX_TIMEOUT_MS);
 
-    if (!data || !len)
-        return ESP_ERR_INVALID_ARG;
-
-    deadline = xTaskGetTickCount() + pdMS_TO_TICKS(ESP_USB_TX_TIMEOUT_MS);
     while (sent < len) {
-        uint32_t available;
-        uint32_t chunk;
-        uint32_t written;
+        uint32_t available, chunk, written;
 
         if (!tud_vendor_n_mounted(0))
             return ESP_ERR_INVALID_STATE;
+        if ((TickType_t)(xTaskGetTickCount() - start) >= timeout)
+            return ESP_ERR_TIMEOUT;
 
-#if CFG_TUD_VENDOR_TX_BUFSIZE > 0
         available = tud_vendor_n_write_available(0);
-        if (!available) {
-            tud_vendor_n_write_flush(0);
-            if (xTaskGetTickCount() >= deadline)
-                return ESP_ERR_TIMEOUT;
-            vTaskDelay(pdMS_TO_TICKS(1));
-            continue;
-        }
-#else
-        available = len - sent;
-#endif
-
         chunk = len - sent;
         if (chunk > available)
             chunk = available;
 
-        written = tud_vendor_n_write(0, data + sent, chunk);
-        tud_vendor_n_write_flush(0);
-        if (!written) {
-            if (xTaskGetTickCount() >= deadline)
-                return ESP_ERR_TIMEOUT;
-            vTaskDelay(pdMS_TO_TICKS(1));
+        written = chunk ? tud_vendor_n_write(0, data + sent, chunk) : 0;
+        sent += written;
+        if (written) {
+            *committed = true;
             continue;
         }
-        sent += written;
-    }
 
-    /*
-     * A short logical frame ending exactly on a USB packet boundary gets one
-     * pad byte; the host byte-stream parser discards that byte before the
-     * next valid header.
-     */
-    const size_t ep_mps = tud_speed_get() == TUSB_SPEED_HIGH ?
-                          ESP_USB_HS_MPS : ESP_USB_FS_MPS;
-    if ((len % ep_mps) == 0 && len < ESP_USB_MAX_XFER) {
-        const uint8_t pad = 0;
-
-#if CFG_TUD_VENDOR_TX_BUFSIZE > 0
-        while (!tud_vendor_n_write_available(0)) {
-            tud_vendor_n_write_flush(0);
-            if (xTaskGetTickCount() >= deadline)
-                return ESP_ERR_TIMEOUT;
-            vTaskDelay(pdMS_TO_TICKS(1));
-        }
-#endif
-        if (tud_vendor_n_write(0, &pad, 1) != 1)
-            return ESP_FAIL;
         tud_vendor_n_write_flush(0);
+        if ((TickType_t)(xTaskGetTickCount() - start) >= timeout)
+            return ESP_ERR_TIMEOUT;
+        vTaskDelay(1);
     }
 
     return ESP_OK;
 }
 
+/* Wait until the FIFO can take an entire record, so a host that stops
+ * reading (consumer backpressure, bus suspend) costs one dropped frame
+ * rather than a partially published record and a firmware restart. */
+static esp_err_t usb_wait_write_space(size_t need, TickType_t start)
+{
+    const TickType_t timeout = pdMS_TO_TICKS(ESP_USB_TX_TIMEOUT_MS);
+
+    for (;;) {
+        if (!tud_vendor_n_mounted(0))
+            return ESP_ERR_INVALID_STATE;
+        if (tud_vendor_n_write_available(0) >= need)
+            return ESP_OK;
+        tud_vendor_n_write_flush(0);
+        if ((TickType_t)(xTaskGetTickCount() - start) >= timeout)
+            return ESP_ERR_TIMEOUT;
+        vTaskDelay(1);
+    }
+}
+
+static esp_err_t usb_write_frame(const struct esp_payload_header *hdr,
+                                 const uint8_t *payload, size_t payload_len,
+                                 bool *committed)
+{
+    const TickType_t start = xTaskGetTickCount();
+    const size_t len = sizeof(*hdr) + payload_len;
+    const size_t ep_mps = tud_speed_get() == TUSB_SPEED_HIGH ?
+                          ESP_USB_HS_MPS : ESP_USB_FS_MPS;
+    const bool pad_needed = (len % ep_mps) == 0 && len < ESP_USB_MAX_XFER;
+    const size_t need = len + (pad_needed ? 1 : 0);
+    esp_err_t ret;
+
+    /* esp_usb_write() has a single caller (the Hosted send task), so
+     * space observed here is still available for the writes below.
+     * A record larger than the FIFO (S3 FS profile) must stream; a
+     * timeout before its first byte is still a clean drop. */
+    if (need <= CFG_TUD_VENDOR_TX_BUFSIZE) {
+        ret = usb_wait_write_space(need, start);
+        if (ret != ESP_OK)
+            return ret;
+    }
+
+    ret = usb_write_segment((const uint8_t *)hdr, sizeof(*hdr), start,
+                            committed);
+    if (ret != ESP_OK)
+        return ret;
+    ret = usb_write_segment(payload, payload_len, start, committed);
+    if (ret != ESP_OK)
+        return ret;
+
+    /* Flush every frame and pad exact-MPS lengths with one byte.
+     * Do not hold small/control frames waiting for a later aggregate. */
+    tud_vendor_n_write_flush(0);
+    if (pad_needed) {
+        const uint8_t pad = 0;
+
+        ret = usb_write_segment(&pad, 1, start, committed);
+        if (ret != ESP_OK)
+            return ret;
+        tud_vendor_n_write_flush(0);
+    }
+    return ESP_OK;
+}
+#else
+/* Unbuffered vendor mode has no FIFO space query. The same bounded
+ * retry handles the frame and optional pad without a second code path.
+ * *committed is set once any transfer of this record was accepted. */
+static esp_err_t usb_write_unbuffered_segment(const uint8_t *data, size_t len,
+                                              TickType_t start,
+                                              bool *committed)
+{
+    size_t sent = 0;
+    const TickType_t timeout = pdMS_TO_TICKS(ESP_USB_TX_TIMEOUT_MS);
+
+    while (sent < len) {
+        uint32_t written;
+
+        if (!tud_vendor_n_mounted(0))
+            return ESP_ERR_INVALID_STATE;
+        if ((TickType_t)(xTaskGetTickCount() - start) >= timeout)
+            return ESP_ERR_TIMEOUT;
+        written = tud_vendor_n_write(0, data + sent, len - sent);
+        tud_vendor_n_write_flush(0);
+        if (written) {
+            *committed = true;
+            sent += written;
+            continue;
+        }
+        if ((TickType_t)(xTaskGetTickCount() - start) >= timeout)
+            return ESP_ERR_TIMEOUT;
+        vTaskDelay(1);
+    }
+    return ESP_OK;
+}
+
+static esp_err_t usb_write_all(const uint8_t *data, size_t len,
+                               bool *committed)
+{
+    const TickType_t start = xTaskGetTickCount();
+    const size_t ep_mps = tud_speed_get() == TUSB_SPEED_HIGH ?
+                          ESP_USB_HS_MPS : ESP_USB_FS_MPS;
+    esp_err_t ret;
+
+    if (!data || !len)
+        return ESP_ERR_INVALID_ARG;
+    ret = usb_write_unbuffered_segment(data, len, start, committed);
+    if (ret != ESP_OK)
+        return ret;
+
+    /* Keep the identical wire padding contract at either bus speed. */
+    if ((len % ep_mps) == 0 && len < ESP_USB_MAX_XFER) {
+        const uint8_t pad = 0;
+        return usb_write_unbuffered_segment(&pad, 1, start, committed);
+    }
+    return ESP_OK;
+}
+
+#endif
+
+static void usb_purge_rx_queue(void)
+{
+    interface_buffer_handle_t pending;
+
+    while (xQueueReceive(s_usb.rx_queue, &pending, 0) == pdTRUE) {
+        if (pending.free_buf_handle && pending.priv_buffer_handle)
+            pending.free_buf_handle(pending.priv_buffer_handle);
+    }
+}
+
 static void usb_service_control_requests(void)
 {
     if (s_usb.detached_pending) {
+        s_usb.rx_discarding = true;
         s_usb.detached_pending = false;
         s_usb.rx_stream_len = 0;
+        /* Old physical-session data is never replayed after detach. */
+        usb_purge_rx_queue();
+        s_usb.rx_discarding = false;
+    }
+
+    if (s_usb.soft_reset_pending) {
+        /* Keep writes fenced during the control-response grace period. */
+        ESP_LOGW(TAG, "USB runtime recovery reset requested");
+        vTaskDelay(pdMS_TO_TICKS(50));
+        esp_restart();
+        return;
     }
 
     if (s_usb.ready_replay_pending && s_usb.boot_cap_valid) {
@@ -428,12 +599,6 @@ static void usb_service_control_requests(void)
                      esp_err_to_name(ret));
     }
 
-    if (s_usb.soft_reset_pending) {
-        s_usb.soft_reset_pending = false;
-        ESP_LOGW(TAG, "USB soft-reset requested by host");
-        vTaskDelay(pdMS_TO_TICKS(50));
-        esp_restart();
-    }
 }
 
 static void usb_rx_task(void *arg)
@@ -442,6 +607,7 @@ static void usb_rx_task(void *arg)
 
     while (s_usb.running) {
         unsigned int drained = 0;
+        esp_err_t ret = ESP_OK;
 
         usb_service_control_requests();
 
@@ -450,24 +616,21 @@ static void usb_rx_task(void *arg)
             continue;
         }
 
-        esp_err_t ret = ESP_OK;
-        while (drained < ESP_USB_RX_DRAIN_BURST &&
+        while (s_usb.running && !s_usb.detached_pending &&
+               !s_usb.soft_reset_pending && drained < ESP_USB_RX_DRAIN_BURST &&
                (ret = usb_read_available_once()) == ESP_OK)
             drained++;
 
-        if (ret == ESP_ERR_NO_MEM) {
-            /* This task is higher priority than the Hosted consumer. A
-             * same-priority yield or a pending RX semaphore can starve it.
-             * Sleep at least one tick to let the queue/heap drain. */
-            vTaskDelay(1);
-        } else if (!drained) {
+        if (ret == ESP_ERR_NO_MEM)
+            vTaskDelay(1); /* Allow the lower-priority consumer to drain. */
+        else if (!drained)
             xSemaphoreTake(s_usb.rx_sem, pdMS_TO_TICKS(ESP_USB_RX_WAIT_MS));
-        } else {
+        else
             taskYIELD();
-        }
     }
 
-    s_usb.rx_task = NULL;
+    /* Deinit waits for the task's last access to all RX storage. */
+    xSemaphoreGive(s_usb.rx_done);
     vTaskDelete(NULL);
 }
 
@@ -548,18 +711,14 @@ static interface_handle_t *esp_usb_init(void)
     if (!s_usb.rx_stream)
         goto nomem;
 
-    s_usb.rx_read_buf = heap_caps_aligned_alloc(64, ESP_USB_RX_READ_SIZE,
-                                                MALLOC_CAP_DMA);
-    if (!s_usb.rx_read_buf)
-        goto nomem;
-
     s_usb.rx_queue = xQueueCreate(ESP_USB_RX_QUEUE_DEPTH,
                                   sizeof(interface_buffer_handle_t));
     if (!s_usb.rx_queue)
         goto nomem;
 
     s_usb.rx_sem = xSemaphoreCreateBinary();
-    if (!s_usb.rx_sem)
+    s_usb.rx_done = xSemaphoreCreateBinary();
+    if (!s_usb.rx_sem || !s_usb.rx_done)
         goto nomem;
 
     tusb_cfg.descriptor.device = &s_usb_device_desc;
@@ -590,19 +749,18 @@ static interface_handle_t *esp_usb_init(void)
 
     s_usb.installed = true;
     s_usb.if_handle.state = INIT;
-    ESP_LOGI(TAG, "Hosted USB transport ready (max=%u)",
-             ESP_USB_MAX_XFER);
+    ESP_LOGI(TAG, "Hosted USB transport ready (max=%u)", ESP_USB_MAX_XFER);
     return &s_usb.if_handle;
 
 nomem:
     ret = ESP_ERR_NO_MEM;
 fail:
+    if (s_usb.rx_done)
+        vSemaphoreDelete(s_usb.rx_done);
     if (s_usb.rx_sem)
         vSemaphoreDelete(s_usb.rx_sem);
     if (s_usb.rx_queue)
         vQueueDelete(s_usb.rx_queue);
-    if (s_usb.rx_read_buf)
-        heap_caps_free(s_usb.rx_read_buf);
     if (s_usb.rx_stream)
         heap_caps_free(s_usb.rx_stream);
     memset(&s_usb, 0, sizeof(s_usb));
@@ -613,13 +771,18 @@ fail:
 static int32_t esp_usb_write(interface_handle_t *handle,
                              interface_buffer_handle_t *buf_handle)
 {
-    struct esp_payload_header *hdr;
+    struct esp_payload_header header = {0};
+    struct esp_payload_header *hdr = &header;
+#if CFG_TUD_VENDOR_TX_BUFSIZE == 0
     uint8_t *frame;
+#endif
     size_t frame_len;
+    bool committed = false;
     esp_err_t ret;
 
     if (!handle || !buf_handle || !buf_handle->payload ||
-        !buf_handle->payload_len)
+        !buf_handle->payload_len || !s_usb.running ||
+        s_usb.soft_reset_pending || s_usb.detached_pending || s_usb.rx_discarding)
         return ESP_FAIL;
 
     frame_len = sizeof(*hdr) + buf_handle->payload_len;
@@ -628,12 +791,6 @@ static int32_t esp_usb_write(interface_handle_t *handle,
         return ESP_FAIL;
     }
 
-    frame = heap_caps_aligned_alloc(4, frame_len, MALLOC_CAP_DMA);
-    if (!frame)
-        return ESP_ERR_NO_MEM;
-
-    memset(frame, 0, sizeof(*hdr));
-    hdr = (struct esp_payload_header *)frame;
     hdr->if_type = buf_handle->if_type;
     hdr->if_num = buf_handle->if_num;
     hdr->flags = buf_handle->flag;
@@ -643,10 +800,27 @@ static int32_t esp_usb_write(interface_handle_t *handle,
     if (hdr->if_type == ESP_TEST_IF)
         debug_raw_tp_set_seq(hdr, buf_handle->raw_tp_seq);
 
+#if CFG_TUD_VENDOR_TX_BUFSIZE > 0
+    ret = usb_write_frame(hdr, buf_handle->payload, buf_handle->payload_len,
+                          &committed);
+#else
+    frame = heap_caps_aligned_alloc(4, frame_len, MALLOC_CAP_DMA);
+    if (!frame)
+        return ESP_FAIL; /* write() returns payload bytes or a negative error */
+    memcpy(frame, hdr, sizeof(*hdr));
     memcpy(frame + sizeof(*hdr), buf_handle->payload, buf_handle->payload_len);
-    ret = usb_write_all(frame, frame_len);
+    ret = usb_write_all(frame, frame_len, &committed);
     heap_caps_free(frame);
+#endif
 
+    /* A record that failed after its first byte was published leaves the
+     * byte stream ambiguous: never append a later frame to it. A record
+     * that timed out before any byte was accepted (host not reading or
+     * bus suspended) is an ordinary drop. */
+    if (ret != ESP_OK && committed && tud_vendor_n_mounted(0)) {
+        s_usb.soft_reset_pending = true;
+        usb_wake_rx_task();
+    }
     return ret == ESP_OK ? (int32_t)buf_handle->payload_len : ESP_FAIL;
 }
 
@@ -656,9 +830,19 @@ static int esp_usb_read(interface_handle_t *handle,
     if (!handle || !buf_handle || !s_usb.rx_queue)
         return ESP_FAIL;
 
+    if (!s_usb.running || s_usb.soft_reset_pending ||
+        s_usb.detached_pending || s_usb.rx_discarding)
+        return 0;
     if (xQueueReceive(s_usb.rx_queue, buf_handle, pdMS_TO_TICKS(10)) != pdTRUE)
         return 0;
-
+    if (!s_usb.running || s_usb.soft_reset_pending ||
+        s_usb.detached_pending || s_usb.rx_discarding) {
+        if (buf_handle->free_buf_handle && buf_handle->priv_buffer_handle)
+            buf_handle->free_buf_handle(buf_handle->priv_buffer_handle);
+        memset(buf_handle, 0, sizeof(*buf_handle));
+        return 0;
+    }
+    usb_wake_rx_task();
     return buf_handle->payload_len;
 }
 
@@ -674,30 +858,28 @@ static esp_err_t esp_usb_reset(interface_handle_t *handle)
 
 static void esp_usb_deinit(interface_handle_t *handle)
 {
-    interface_buffer_handle_t pending;
-
     (void)handle;
     if (!s_usb.installed)
         return;
 
     s_usb.running = false;
     usb_wake_rx_task();
-    for (int i = 0; i < 20 && s_usb.rx_task; i++)
-        vTaskDelay(pdMS_TO_TICKS(10));
+    if (xSemaphoreTake(s_usb.rx_done, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        ESP_LOGE(TAG, "USB RX task did not stop; refusing to free live storage");
+        esp_restart();
+        return;
+    }
 
     tinyusb_driver_uninstall();
 
     if (s_usb.rx_queue) {
-        while (xQueueReceive(s_usb.rx_queue, &pending, 0) == pdTRUE) {
-            if (pending.free_buf_handle && pending.priv_buffer_handle)
-                pending.free_buf_handle(pending.priv_buffer_handle);
-        }
+        usb_purge_rx_queue();
         vQueueDelete(s_usb.rx_queue);
     }
+    if (s_usb.rx_done)
+        vSemaphoreDelete(s_usb.rx_done);
     if (s_usb.rx_sem)
         vSemaphoreDelete(s_usb.rx_sem);
-    if (s_usb.rx_read_buf)
-        heap_caps_free(s_usb.rx_read_buf);
     if (s_usb.rx_stream)
         heap_caps_free(s_usb.rx_stream);
 
