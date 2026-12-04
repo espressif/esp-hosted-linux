@@ -113,6 +113,43 @@ static uint16_t s_conn_generation;
 static uint16_t s_disconnect_generation;
 static uint8_t s_disconnect_subtype;
 
+/* SAE lets the AP send its Confirm as soon as it has processed our Commit,
+ * so the AP Confirm can arrive before the host has sent its own Confirm
+ * command. sta_rx_auth() forwards one AUTH frame per host AUTH command and
+ * would drop it, and the AP does not retransmit it. Keep that one frame and
+ * forward it once the host's Confirm has been sent. */
+#define SAE_ALGORITHM               3
+#define SAE_SEQ_CONFIRM             2
+#define SAE_PENDING_CONFIRM_MAX_LEN 256
+
+struct sae_pending_confirm {
+    uint8_t bssid[MAC_ADDR_LEN];
+    uint32_t rssi;
+    uint8_t channel;
+    uint64_t tsf;
+    size_t len;
+    uint8_t frame[];
+};
+
+static struct sae_pending_confirm *s_sae_pending_confirm;
+static portMUX_TYPE s_sae_pending_lock = portMUX_INITIALIZER_UNLOCKED;
+
+static struct sae_pending_confirm *sae_pending_confirm_swap(struct sae_pending_confirm *next)
+{
+    struct sae_pending_confirm *prev;
+
+    portENTER_CRITICAL(&s_sae_pending_lock);
+    prev = s_sae_pending_confirm;
+    s_sae_pending_confirm = next;
+    portEXIT_CRITICAL(&s_sae_pending_lock);
+    return prev;
+}
+
+static void sae_pending_confirm_drop(void)
+{
+    free(sae_pending_confirm_swap(NULL));
+}
+
 volatile uint8_t sta_init_flag;
 
 /* EAP and IEEE 802.1X constants */
@@ -806,6 +843,7 @@ static esp_err_t hosted_wifi_stop(void)
         s_assoc_control_port = 0;
         s_assoc_is_reassoc = 0;
         s_auth_generation = 0;
+        sae_pending_confirm_drop();
         s_conn_generation = 0;
         s_disconnect_generation = 0;
         /* A pending canceled SCAN_DONE is quarantined until the event
@@ -1378,6 +1416,7 @@ void handle_sta_disconnected_event(wifi_event_sta_disconnected_t *disconnected, 
     s_assoc_control_port = 0;
     s_assoc_is_reassoc = 0;
     s_auth_generation = 0;
+    sae_pending_confirm_drop();
     station_authorized = 0;
 
     if (wakeup_flag) {
@@ -1707,6 +1746,39 @@ void esp_create_wifi_event_loop(void)
                     &s_scan_fence_instance));
 }
 
+/* Keep an SAE Confirm from the AP of the in-flight attempt that arrives
+ * while no AUTH command is pending and before ASSOC. */
+static bool sae_pending_confirm_hold(const uint8_t *frame, size_t len, const uint8_t *sender,
+                                     uint32_t rssi, uint8_t channel, uint64_t current_tsf)
+{
+    struct sae_pending_confirm *held;
+
+    /* Authentication body: algorithm, transaction sequence, status (LE16). */
+    if (s_auth_generation || !association_ongoing || s_assoc_generation ||
+        memcmp(s_assoc_bssid, sender, MAC_ADDR_LEN) != 0 ||
+        len < 6 || len > SAE_PENDING_CONFIRM_MAX_LEN ||
+        (frame[0] | (frame[1] << 8)) != SAE_ALGORITHM ||
+        (frame[2] | (frame[3] << 8)) != SAE_SEQ_CONFIRM) {
+        return false;
+    }
+
+    held = malloc(sizeof(*held) + len);
+    if (!held) {
+        return false;
+    }
+    memcpy(held->bssid, sender, MAC_ADDR_LEN);
+    held->rssi = rssi;
+    held->channel = channel;
+    held->tsf = current_tsf;
+    held->len = len;
+    memcpy(held->frame, frame, len);
+    free(sae_pending_confirm_swap(held));
+
+    ESP_LOGI(TAG, "SAE: holding AP Confirm from "MACSTR" until the host sends its Confirm",
+             MAC2STR(sender));
+    return true;
+}
+
 static int sta_rx_auth(uint8_t type, uint8_t *frame, size_t len, uint8_t *sender,
                        uint32_t rssi, uint8_t channel, uint64_t current_tsf)
 {
@@ -1717,6 +1789,9 @@ static int sta_rx_auth(uint8_t type, uint8_t *frame, size_t len, uint8_t *sender
     uint8_t mac[MAC_ADDR_LEN];
 
     if (!s_auth_generation || memcmp(s_auth_bssid, sender, MAC_ADDR_LEN) != 0) {
+        if (sae_pending_confirm_hold(frame, len, sender, rssi, channel, current_tsf)) {
+            return ESP_OK;
+        }
         ESP_LOGI(TAG, "%s: Dropping unexpected or stale AUTH frame from "MACSTR" (current_gen=%u)\n",
                  __func__, MAC2STR(sender), s_auth_generation);
         return ESP_OK;
@@ -1777,6 +1852,21 @@ DONE:
         buf_handle.payload = NULL;
     }
     return ret;
+}
+
+/* The host's SAE Confirm has been sent: forward a held AP Confirm as the
+ * response to that AUTH command. */
+static void sae_pending_confirm_forward(void)
+{
+    struct sae_pending_confirm *held = sae_pending_confirm_swap(NULL);
+
+    if (held && s_auth_generation &&
+        memcmp(held->bssid, s_auth_bssid, MAC_ADDR_LEN) == 0) {
+        ESP_LOGI(TAG, "SAE: forwarding held AP Confirm (gen=%u)", s_auth_generation);
+        sta_rx_auth(WLAN_FC_STYPE_AUTH, held->frame, held->len, held->bssid,
+                    held->rssi, held->channel, held->tsf);
+    }
+    free(held);
 }
 
 static int sta_rx_probe(uint8_t type, uint8_t *frame, size_t len, uint8_t *sender,
@@ -2898,6 +2988,10 @@ int process_auth_request(uint8_t if_type, uint8_t *payload, uint16_t payload_len
         }
     }
 
+    /* Any AUTH other than an SAE Confirm starts a new exchange. */
+    if (msg_type != 2) {
+        sae_pending_confirm_drop();
+    }
     s_auth_generation = active_cmd_seq;
     memcpy(s_auth_bssid, cmd_auth->bssid, MAC_ADDR_LEN);
     memcpy(s_assoc_bssid, cmd_auth->bssid, MAC_ADDR_LEN);
@@ -2915,9 +3009,11 @@ int process_auth_request(uint8_t if_type, uint8_t *payload, uint16_t payload_len
             ESP_LOGE(TAG, "AUTH Confirm submission failed ret=%d", ret);
             s_auth_generation = 0;
             esp_wifi_unset_appie_internal(WIFI_APPIE_RAM_STA_AUTH);
+            sae_pending_confirm_drop();
             cmd_status = CMD_RESPONSE_FAIL;
             goto send_resp;
         }
+        sae_pending_confirm_forward();
 
     } else if (association_ongoing && msg_type == 1) {
         /* Same-BSSID SAE commit retry (anti-clogging token). IEs already
@@ -3165,6 +3261,7 @@ int process_assoc_request(uint8_t if_type, uint8_t *payload, uint16_t payload_le
 #define WLAN_STATUS_SUCCESS 0
     association_ongoing = 1;
     s_assoc_generation = active_cmd_seq;
+    sae_pending_confirm_drop();
     {
         wifi_config_t cfg = {0};
         if (esp_wifi_get_config(WIFI_IF_STA, &cfg) == ESP_OK && cfg.sta.bssid_set) {
