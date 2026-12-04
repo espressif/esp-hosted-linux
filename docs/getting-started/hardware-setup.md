@@ -194,7 +194,7 @@ See [SPI-HD / QSPI Device Tree binding](../porting.md#spi-hd-qspi-device-tree-bi
 
 Connect the native ESP USB OTG port to the Linux host. Route EN and the additional GPIOs listed below for new designs.
 
-| Signal / requirement | ESP32-S2/S3 (USB OTG FS; hardware reference only) | ESP32-S31 (USB OTG HS) |
+| Signal / requirement | ESP32-S2/S3 (USB OTG FS; S2 hardware reference only) | ESP32-S31 (USB OTG HS) |
 |---|---|---|
 | D− | GPIO19 | Dedicated USB_DM |
 | D+ | GPIO20 | Dedicated USB_DP |
@@ -213,7 +213,7 @@ EN and the additional GPIOs are separate from the USB cable. Do not connect 5 V 
 - USB runtime requires no Handshake or Data Ready.
 - Route D+/D− as a 90 Ω differential pair over a continuous reference plane; use the target's USB layout and reference circuit, including ESD protection, connector termination and any series-resistor footprints. S2/S3 full-speed and S31 high-speed PHY circuits are not interchangeable. Connect VBUS, ground and any required VBUS sensing circuitry as specified by the module and USB device design. Do not use ordinary GPIO pull-ups on the USB data lines.
 - On S3 the internal PHY is shared with USB Serial/JTAG. Do not assign it to the console when using Hosted USB OTG. On S31, GPIO33/34 are USB Serial/JTAG, not the high-speed OTG port.
-- Hosted USB runtime is currently supported only on S31. The S2/S3 pinout is a hardware reference, not a supported Hosted USB runtime.
+- Hosted USB runtime supports S3 Full-Speed and S31 High-Speed. S2 is a hardware reference only. On S3 use the native USB connector, not a USB-to-UART bridge; use UART0 for logs and ordinary flashing.
 
 ## Bluetooth HCI over UART
 

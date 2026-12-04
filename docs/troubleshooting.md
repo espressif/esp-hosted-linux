@@ -60,8 +60,8 @@ Check that the firmware uses SPI-HD, the `espressif,esp32-spi-hd` node binds to 
 
 ## USB device is not detected
 
-1. Check physical USB cable connection and host USB port power.
-2. Confirm ESP32-S31 firmware is configured and built for USB transport (`CONFIG_ESP_USB_HOST_INTERFACE=y`).
+1. Check physical USB cable connection and host USB port power. On ESP32-S3 development boards, use the native USB OTG connector, not the USB-to-UART bridge connector.
+2. Confirm ESP32-S3 or ESP32-S31 firmware is configured and built for USB transport (`CONFIG_ESP_USB_HOST_INTERFACE=y`).
 3. Check USB device enumeration in Linux:
 
    ```sh
@@ -69,7 +69,7 @@ Check that the firmware uses SPI-HD, the `espressif,esp32-spi-hd` node binds to 
    dmesg | grep -i -E 'usb|esp32_usb'
    ```
 
-   The device should appear with vendor ID `303a` and product ID `4002` (Espressif ESP32-S31 Hosted Network Adapter).
+   The device should appear with vendor ID `303a` and product ID `4002` (Espressif ESP-Hosted Network Adapter).
 4. Verify that the `esp32_usb` kernel module is loaded:
 
    ```sh

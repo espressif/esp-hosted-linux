@@ -82,7 +82,7 @@ the generation-ACKed in-band software reboot fallback. On other MMC controllers,
 
 ## USB reference connection
 
-ESP32-S31 provides a native USB 2.0 High-Speed bulk interface. Connect the ESP32-S31 USB port directly to any available USB port on the Raspberry Pi using a standard USB cable.
+ESP32-S3 provides a native USB Full-Speed bulk interface and ESP32-S31 a native USB 2.0 High-Speed one. Connect the ESP native USB port (on S3 development boards, the USB OTG connector rather than the UART bridge) directly to any available USB port on the Raspberry Pi using a standard USB cable.
 
 - USB runtime requires no Raspberry Pi Handshake/Data Ready GPIOs, Device Tree overlay or external D+/D- pull-ups. Route EN and the [USB additional GPIOs](../getting-started/hardware-setup.md#usb) as shown in Hardware setup.
 - VBUS is present on the normal USB cable; power the ESP board according to its board design.

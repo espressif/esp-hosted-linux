@@ -127,7 +127,7 @@ wifi_pwrseq: wifi-pwrseq {
 
 ### USB integration
 
-The USB transport uses standard Linux USB subsystem enumeration. When ESP32-S31 is connected to any standard USB host port, Linux detects device `303a:4002` and the `esp32_usb` driver binds directly. No ESP-Hosted Device Tree node is needed for USB runtime. Provide the EN and additional GPIO connections in Hardware setup.
+The USB transport uses standard Linux USB subsystem enumeration. When ESP32-S3 or ESP32-S31 is connected to any standard USB host port, Linux detects device `303a:4002` and the `esp32_usb` driver binds directly. No ESP-Hosted Device Tree node is needed for USB runtime. Provide the EN and additional GPIO connections in Hardware setup.
 
 ### Bluetooth HCI UART
 
@@ -162,7 +162,7 @@ SPI and SPI-HD/QSPI use the default GPIO assignments shown in menuconfig and [Ha
 
 SDIO appears only on targets with SDIO-slave support. Its bus pins are fixed. Configure host wakeup only when required for suspend/resume. The optional firmware-ready GPIO is not required by the standard Linux SDIO driver.
 
-USB appears on ESP32-S31 and configures TinyUSB vendor bulk endpoints, buffer sizes, and in-band control.
+USB appears on ESP32-S3 and ESP32-S31 and configures TinyUSB vendor bulk endpoints, buffer sizes, and in-band control.
 
 Wi-Fi is independent of the hosted secondary-radio selector. If the firmware includes hosted Bluetooth or OpenThread RCP, use the Linux module parameter `radio_service=bt`, `154`, or `bt+154` as required. Check `radio_service_active` before debugging HCI or RCP registration.
 

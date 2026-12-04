@@ -30,11 +30,11 @@ menu "Example Configuration"
 
         config ESP_USB_HOST_INTERFACE
             bool "USB interface"
-            depends on IDF_TARGET_ESP32S31
+            depends on IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32S31
             help
-                Enable ESP32-S31 high-speed USB vendor bulk transport.
-                Route native USB OTG D+/D-, EN and GPIO60/61 as described
-                in Hardware setup.
+                Enable native USB OTG vendor bulk transport (Full-Speed on
+                ESP32-S3, High-Speed on ESP32-S31). On S3 reserve the internal
+                USB PHY for Hosted and use UART for the console.
     endchoice
 
     # GP-SPI slave capability, independent of the board operating clock.
@@ -605,6 +605,7 @@ menu "Example Configuration"
     config USJ_ENABLE_USB_SERIAL_JTAG # ignore: multiple-definition
         bool
         depends on SOC_USB_SERIAL_JTAG_SUPPORTED
+        default n if IDF_TARGET_ESP32S3 && ESP_USB_HOST_INTERFACE
         default n if IDF_TARGET_ESP32C5 && ESP_SDIO_HOST_INTERFACE
         default n if IDF_TARGET_ESP32C5 && ESP_SPI_HOST_INTERFACE && ESP_HOSTED_SPI_PIN_PROFILE_BOOT_COMPAT
         default n if IDF_TARGET_ESP32C5 && ESP_SPI_HD_HOST_INTERFACE && ESP_HOSTED_SPI_HD_PIN_PROFILE_BOOT_COMPAT
