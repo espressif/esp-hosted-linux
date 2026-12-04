@@ -30,7 +30,7 @@ Linux uses its normal interfaces: `cfg80211`/`nl80211` and a `wlanX` netdev for 
 | **SDIO** | ESP32, ESP32-C5, ESP32-C6, ESP32-C61 |
 | **SPI** | ESP32, ESP32-S2, ESP32-S3, ESP32-S31, ESP32-C2, ESP32-C3, ESP32-C5, ESP32-C6, ESP32-C61 |
 | **SPI-HD/QSPI** | ESP32-S2, ESP32-S3, ESP32-S31, ESP32-C2, ESP32-C3, ESP32-C5, ESP32-C6, ESP32-C61 |
-| **USB** | ESP32-S31 |
+| **USB** | ESP32-S3 (Full-Speed), ESP32-S31 (High-Speed) |
 
 SPI-HD/QSPI requires a compatible host controller and driver; qualification varies by target. Bluetooth and Wi-Fi PHY capabilities vary by target. [Supported hardware](docs/reference/supported-hardware.md) has the full target table and transport notes.
 

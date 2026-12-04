@@ -108,6 +108,9 @@ def transport_configs():
             "CONFIG_SDIO_CARD_DETECTION_PIN_SUPPORT": 1,
             "CONFIG_SDIO_CD_PIN_GPIO": pins[7],
         }
+    yield "ESP32S3", "USB", {
+        "CONFIG_IDF_TARGET_ESP32S3": 1, "CONFIG_ESP_USB_HOST_INTERFACE": 1,
+    }
     yield "ESP32S31", "USB", {
         "CONFIG_IDF_TARGET_ESP32S31": 1, "CONFIG_ESP_USB_HOST_INTERFACE": 1,
     }
@@ -361,6 +364,24 @@ class PinValidationTests(unittest.TestCase):
             "CONFIG_ESP_USB_HOST_INTERFACE": 1,
             "CONFIG_ESP_CONSOLE_USB_CDC": 1,
         }, "Hosted USB requires exclusive use of the USB OTG peripheral")
+
+    def test_s3_usb_phy_ownership(self):
+        config = {"CONFIG_IDF_TARGET_ESP32S3": 1,
+                  "CONFIG_ESP_USB_HOST_INTERFACE": 1}
+        self.compile(config)
+        for key in ("CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG",
+                    "CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG",
+                    "CONFIG_USJ_ENABLE_USB_SERIAL_JTAG"):
+            with self.subTest(key=key):
+                self.compile(config | {key: 1},
+                             "Hosted USB requires exclusive use of the S3 internal USB PHY")
+        self.compile(config | {"CONFIG_ESP_CONSOLE_USB_CDC": 1},
+                     "Hosted USB requires exclusive use of the USB OTG peripheral")
+        self.compile(config | HCI | {"BT_RX_PIN": 19},
+                     "Bluetooth HCI UART pin conflicts with USB OTG D-")
+        self.compile(config | HCI | {"BT_UART_FLOWCTRL": 1,
+                                     "BT_RTS_PIN": 18, "BT_CTS_PIN": 20},
+                     "Bluetooth HCI UART flow-control pin conflicts with USB OTG D+")
 
     def test_hci_flow_control_overlap(self):
         self.compile(SPI | HCI | {

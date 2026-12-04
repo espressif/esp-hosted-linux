@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * ESP32-S31 USB transport backend for the cfg80211 ESP-Hosted driver.
+ * ESP-Hosted USB transport backend for the cfg80211 ESP-Hosted driver.
  */
 
 #include <linux/module.h>
@@ -26,7 +26,7 @@
 #include "esp_stats.h"
 
 #define ESP_USB_VENDOR_ID              0x303a
-#define ESP_USB_PRODUCT_ID_S31         0x4002
+#define ESP_USB_PRODUCT_ID_HOSTED      0x4002
 #define ESP_USB_MAX_XFER               (16 * 1024)
 #define ESP_USB_RX_URBS                8
 #define ESP_USB_TX_URBS                4
@@ -359,7 +359,7 @@ static bool esp_usb_parse_stream_locked(struct esp_usb_context *ctx,
 		}
 
 		/*
-		 * Mirror usb_write_all() on the S31 firmware. The device appends one
+		 * Mirror usb_write_all() on the firmware. The device appends one
 		 * pad byte only for a short logical frame ending exactly on its IN
 		 * endpoint MPS boundary.
 		 */
@@ -1273,7 +1273,8 @@ static int esp_usb_reset_target(struct esp_adapter *adapter, u32 attempt_id);
 
 static const struct esp_if_ops esp_usb_if_ops = {
 	.name = "usb",
-	.chipset_mask = BIT_ULL(ESP_FIRMWARE_CHIP_ESP32S31),
+	.chipset_mask = BIT_ULL(ESP_FIRMWARE_CHIP_ESP32S31) |
+			BIT_ULL(ESP_FIRMWARE_CHIP_ESP32S3),
 	.wlan_cap = ESP_WLAN_USB_SUPPORT,
 	.tx_aggregate_max = ESP_USB_TX_AGGR_SIZE_MAX,
 	.tx_aggregate_align = ESP_TX_AGGR_SIZE_ALIGN,
@@ -1368,7 +1369,7 @@ static int esp_usb_probe(struct usb_interface *intf,
 	int ret;
 
 	(void)id;
-	/* The S31 TinyUSB firmware publishes a vendor-specific bulk function.
+	/* The Hosted TinyUSB firmware publishes a vendor-specific bulk function.
 	 * USB_DEVICE() also matches sibling CDC/serial composite interfaces;
 	 * those must never become Hosted datapath sessions. */
 	if (!intf->cur_altsetting ||
@@ -1478,7 +1479,7 @@ static int esp_usb_probe(struct usb_interface *intf,
 	esp_arm_fw_recovery_work(adapter, ESP_FW_RECOVERY_WATCHDOG_MS, false);
 
 	dev_info(&intf->dev,
-		 "ESP32-S31 USB transport bound (%s in=0x%02x/%u out=0x%02x/%u)\n",
+		 "ESP-Hosted USB transport bound (%s in=0x%02x/%u out=0x%02x/%u)\n",
 		 ctx->high_speed ? "high-speed" : "full-speed",
 		 ctx->bulk_in_addr, ctx->bulk_in_mps,
 		 ctx->bulk_out_addr, ctx->bulk_out_mps);
@@ -1505,11 +1506,12 @@ static void esp_usb_disconnect(struct usb_interface *intf)
 		esp_prepare_adapter_for_remove(ctx->adapter);
 
 	esp_usb_release_context(ctx);
-	dev_info(&intf->dev, "ESP32-S31 USB transport disconnected\n");
+	dev_info(&intf->dev, "ESP-Hosted USB transport disconnected\n");
 }
 
 static const struct usb_device_id esp_usb_table[] = {
-	{ USB_DEVICE(ESP_USB_VENDOR_ID, ESP_USB_PRODUCT_ID_S31) },
+	{ USB_DEVICE_INTERFACE_CLASS(ESP_USB_VENDOR_ID,
+				     ESP_USB_PRODUCT_ID_HOSTED, USB_CLASS_VENDOR_SPEC) },
 	{ }
 };
 MODULE_DEVICE_TABLE(usb, esp_usb_table);

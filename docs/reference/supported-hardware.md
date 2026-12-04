@@ -8,7 +8,7 @@ Choose an ESP target and the transport that connects it to the Linux host. The h
 |---|---|---|---|---|
 | ESP32 | 2.4 GHz, 802.11b/g/n | SDIO, SPI | BR/EDR + BLE | — |
 | ESP32-S2 | 2.4 GHz, 802.11b/g/n | SPI, SPI-HD/QSPI | — | — |
-| ESP32-S3 | 2.4 GHz, 802.11b/g/n | SPI, SPI-HD/QSPI | BLE | — |
+| ESP32-S3 | 2.4 GHz, 802.11b/g/n | SPI, SPI-HD/QSPI, USB | BLE | — |
 | ESP32-S31 | 2.4 GHz, 802.11b/g/n/ax | SPI, SPI-HD/QSPI, USB | BR/EDR + BLE | Hosted IEEE 802.15.4 Spinel RCP; included in S31 defaults |
 | ESP32-C2 | 2.4 GHz, 802.11b/g/n | SPI, SPI-HD/QSPI | BLE | — |
 | ESP32-C3 | 2.4 GHz, 802.11b/g/n | SPI, SPI-HD/QSPI | BLE | — |
@@ -40,7 +40,7 @@ Wi-Fi is not part of this mask.
 
 Use [Hardware setup](../getting-started/hardware-setup.md) for ESP GPIO assignments, EN/reset, additional GPIOs and electrical requirements. Route the additional GPIOs on new hardware for future requirements.
 
-SPI-HD/QSPI is available on targets with SPI Slave-HD v2; controller and target qualification varies. The original ESP32 does not support this peripheral. USB runtime is currently available on ESP32-S31.
+SPI-HD/QSPI is available on targets with SPI Slave-HD v2; controller and target qualification varies. The original ESP32 does not support this peripheral. USB runtime is available on ESP32-S3 (Full-Speed) and ESP32-S31 (High-Speed).
 
 ## Wi-Fi
 

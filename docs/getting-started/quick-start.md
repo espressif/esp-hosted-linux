@@ -35,7 +35,7 @@ idf.py menuconfig
 
 Replace `ESP_TARGET` with the selected target, such as `esp32c6` (use `idf.py --preview set-target esp32s31` for ESP32-S31).
 
-Under **Example Configuration → Transport layer**, choose SDIO, SPI, SPI-HD/QSPI or USB. The available choices depend on the ESP target; USB runtime is currently available on ESP32-S31.
+Under **Example Configuration → Transport layer**, choose SDIO, SPI, SPI-HD/QSPI or USB. The available choices depend on the ESP target; USB runtime is available on ESP32-S3 and ESP32-S31.
 
 For SPI and SPI-HD/QSPI, keep the default pin assignment. Use custom GPIOs only if required by the board wiring. SDIO bus pins are fixed. See [Hardware setup](hardware-setup.md).
 

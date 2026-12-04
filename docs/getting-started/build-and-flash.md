@@ -59,7 +59,7 @@ idf.py menuconfig
 
 Replace `ESP_TARGET` with the selected target, such as `esp32c6` (use `idf.py --preview set-target esp32s31` for ESP32-S31 in ESP-IDF v6.1).
 
-Under **Example Configuration → Transport layer**, choose **SDIO interface**, **SPI interface**, **SPI half-duplex/QIO interface**, or **USB interface**. SDIO appears only when the target has SDIO-slave support, and USB appears on ESP32-S31.
+Under **Example Configuration → Transport layer**, choose **SDIO interface**, **SPI interface**, **SPI half-duplex/QIO interface**, or **USB interface**. SDIO appears only when the target has SDIO-slave support, and USB appears on ESP32-S3 and ESP32-S31.
 
 For SPI and SPI-HD/QSPI, use the default GPIO assignment in menuconfig. Change it only if required by the board wiring. SDIO bus pins are fixed. Follow [Hardware setup](hardware-setup.md) for the pin assignments, EN/reset and additional GPIOs.
 
@@ -184,3 +184,19 @@ dmesg | tail -n 100
 ```
 
 Then continue with [Troubleshooting](../troubleshooting.md).
+
+### ESP32-S3 native USB Full-Speed
+
+Use the normal flash image (no host-managed provisioning). On an S3 development board with separate UART and native USB connectors, attach the native OTG connector to Linux and use the UART bridge for flash/logs. On a custom board route GPIO19 (D−), GPIO20 (D+), ground, and board-appropriate VBUS/power; expose EN and GPIO0 for ordinary UART flashing. Keep GPIO0 high for normal boot. Do not connect USB VBUS directly to GPIO. See [hardware setup](hardware-setup.md#usb).
+
+From `esp/esp_driver/network_adapter` after the normal pinned-IDF setup, use a clean configuration/build directory:
+
+```sh
+idf.py -D 'SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.esp32s3;sdkconfig.defaults.esp32s3_usb' set-target esp32s3
+idf.py -D 'SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.esp32s3;sdkconfig.defaults.esp32s3_usb' build
+idf.py -p /dev/ttyUSB0 flash monitor
+```
+
+Replace the serial port with the actual UART bridge. Do not use USB CDC or primary/secondary USB Serial/JTAG for the console; disable application USB Serial/JTAG. S3 USB OTG owns GPIO19/20. The normal S3 profile retains Hosted BLE via VHCI. S3 has no IEEE 802.15.4 radio. Keep the ordinary partition table and target flash-size settings appropriate for the board.
+
+On Linux, build and load the existing USB module (`make target=usb` from `host/`, then `sudo insmod esp32_usb.ko`) or use the unified `target=hosted` module, not both. Check `lsusb -d 303a:4002`, `lsusb -t` (12M), `dmesg`, `iw dev`, and `bluetoothctl list`. Do not use the S31 480 Mbps signaling rate as a throughput target. The FS profile retains the common 16 KiB protocol limit, with 4 KiB TinyUSB FIFOs/read staging, 16 KiB stream staging and eight RX queue entries. Actual receiver goodput and memory margin require hardware qualification.

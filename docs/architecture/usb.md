@@ -1,6 +1,6 @@
 # USB transport
 
-ESP32-S31 uses its native USB 2.0 High-Speed peripheral for the ESP-Hosted USB transport. Linux binds the device to `esp32_usb.ko`.
+ESP32-S3 uses its native USB OTG Full-Speed peripheral (12 Mbps signaling); ESP32-S31 uses native USB 2.0 High-Speed (480 Mbps signaling). Both use the same ESP-Hosted USB transport. Linux binds the device to `esp32_usb.ko`.
 
 USB runtime does not use Handshake or Data Ready, and link setup and in-band recovery use the USB data and control pipes. Route EN and the target's additional GPIOs as shown below. See [Hardware setup](../getting-started/hardware-setup.md#usb).
 
@@ -15,11 +15,11 @@ See [Hardware setup](../getting-started/hardware-setup.md#usb) for cabling and p
 | Property | Value | Description |
 |---|---|---|
 | Vendor ID | `0x303A` | Espressif Systems |
-| Product ID | `0x4002` | ESP32-S31 Hosted Network Adapter |
-| Speed | High-Speed | USB 2.0, 480 Mbps signaling rate |
+| Product ID | `0x4002` | ESP-Hosted Network Adapter |
+| Speed | Full-Speed / High-Speed | USB 2.0, 12 / 480 Mbps signaling |
 | Interface | `0` | Vendor interface |
-| Bulk IN | `0x82` | ESP → Linux, 512-byte maximum packet size |
-| Bulk OUT | `0x02` | Linux → ESP, 512-byte maximum packet size |
+| Bulk IN | `0x82` | ESP → Linux, 64-byte (Full-Speed) or 512-byte (High-Speed) maximum packet size |
+| Bulk OUT | `0x02` | Linux → ESP, 64-byte (Full-Speed) or 512-byte (High-Speed) maximum packet size |
 
 The host discovers the bulk endpoints from the active interface descriptor rather than relying only on fixed endpoint numbers.
 
@@ -35,11 +35,11 @@ Both sides keep a bounded linear receive accumulator:
 4. queue the frame to the common ESP-Hosted receive path;
 5. move any remaining bytes to the start of the accumulator.
 
-The Linux USB driver schedules recovery when it detects framing loss. On firmware, an established RCP session is fail-closed: malformed framing, RCP queue loss, or partial-stream overflow triggers RCP fatal recovery instead of dropping Spinel bytes.
+The Linux USB driver schedules recovery when it detects framing loss. Firmware retains complete frames under queue or heap pressure and stops draining the TinyUSB FIFO until space becomes available. On firmware, an established RCP session is fail-closed: malformed framing triggers RCP fatal recovery instead of skipping Spinel bytes.
 
 ### USB packet-boundary padding
 
-High-Speed bulk endpoints use 512-byte packets. When the firmware sends a logical ESP-Hosted frame whose length is an exact multiple of 512 bytes and is smaller than `ESP_USB_MAX_XFER` (16 KiB), it appends one zero byte. That forces a short USB packet and marks the end of the transfer without relying on a zero-length packet.
+Full-Speed bulk endpoints use 64-byte packets; High-Speed bulk endpoints use 512-byte packets. When the firmware sends a logical ESP-Hosted frame whose length is an exact multiple of the negotiated endpoint packet size and is smaller than `ESP_USB_MAX_XFER` (16 KiB), it appends one zero byte. That forces a short USB packet and marks the end of the transfer without relying on a zero-length packet.
 
 The Linux deframer tracks when this pad byte is expected and removes it before parsing the next ESP-Hosted header.
 
@@ -90,7 +90,7 @@ See [Architecture overview](overview.md#transport-payload) and [IEEE 802.15.4 / 
 
 ## Bring-up checklist
 
-1. Connect ESP32-S31 to a High-Speed-capable USB host port with a known-good data cable.
+1. Connect ESP32-S3 or ESP32-S31 to a suitable USB host port with a known-good data cable.
 2. Check enumeration:
 
    ```sh

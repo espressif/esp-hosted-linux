@@ -695,7 +695,7 @@ setup_usb()
     module_args=("raw_tp_mode=$RAW_TP_MODE" "raw_tp_frames=$RAW_TP_FRAMES")
 
     # USB needs no Raspberry Pi GPIO or Device Tree setup. Loading the module
-    # is sufficient; the USB core binds it when the ESP32-S31 enumerates as
+    # is sufficient; the USB core binds it when the ESP32-S3/S31 enumerates as
     # 303a:4002.
     run_root insmod ./esp32_usb.ko "${module_args[@]}"
 }

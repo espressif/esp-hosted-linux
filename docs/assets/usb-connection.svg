@@ -53,6 +53,6 @@
   <text x="24" y="559" class="small" text-anchor="start">S2/S3: D−=GPIO19, D+=GPIO20. S31: dedicated USB_DM/USB_DP (not GPIO33/34).</text>
   <text x="24" y="583" class="small" text-anchor="start">Route D+/D− as a differential pair; no external GPIO pull-ups on these lines.</text>
   <text x="24" y="607" class="small" text-anchor="start">VBUS is 5 V; use the required power/sensing circuit, never drive an ESP GPIO directly.</text>
-  <text x="24" y="631" class="small" text-anchor="start">Hosted USB runtime: S31 only. S2/S3 pinout is a hardware reference. No runtime sidebands.</text>
+  <text x="24" y="631" class="small" text-anchor="start">Hosted USB runtime: S3 (FS) and S31 (HS). S2 pinout is a hardware reference. No runtime sidebands.</text>
   <text x="24" y="696" class="small" text-anchor="start">Preserve the module-defined normal-boot bias. See Hardware setup for GPIO tables and electrical constraints.</text>
 </svg>

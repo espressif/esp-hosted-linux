@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 /*
- * ESP32-S31 USB device transport for ESP-Hosted.
+ * Full/High-Speed USB device transport for ESP-Hosted.
  */
 
 #include "sdkconfig.h"
@@ -8,11 +8,12 @@
 #include "esp_rcp.h"
 #endif
 
-#if !defined(CONFIG_IDF_TARGET_ESP32S31)
-#error "ESP USB host interface is supported here only for ESP32-S31"
+#if !defined(CONFIG_IDF_TARGET_ESP32S31) && !defined(CONFIG_IDF_TARGET_ESP32S3)
+#error "ESP USB host interface requires ESP32-S3 or ESP32-S31"
 #endif
 
 #include <stdio.h>
+#include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
 #include <rom/rtc.h>
@@ -34,7 +35,7 @@
 #include "tusb.h"
 
 #if !defined(CONFIG_TINYUSB_VENDOR_COUNT) || (CONFIG_TINYUSB_VENDOR_COUNT < 1)
-#error "ESP32-S31 USB transport requires CONFIG_TINYUSB_VENDOR_COUNT >= 1"
+#error "Hosted USB transport requires CONFIG_TINYUSB_VENDOR_COUNT >= 1"
 #endif
 
 
@@ -46,8 +47,19 @@
 #define ESP_USB_FS_MPS                  64
 #define ESP_USB_HS_MPS                  512
 #define ESP_USB_MAX_XFER                (16 * 1024)
+#if CONFIG_IDF_TARGET_ESP32S3
+/* Keep the common 16 KiB wire limit, but bound FS staging and queued RAM. */
+#define ESP_USB_RX_STREAM_CAP           ESP_USB_MAX_XFER
+#define ESP_USB_RX_READ_SIZE            (4 * 1024)
+#define ESP_USB_RX_QUEUE_DEPTH          8
+#else
 #define ESP_USB_RX_STREAM_CAP           (ESP_USB_MAX_XFER * 2)
+#define ESP_USB_RX_READ_SIZE            ESP_USB_MAX_XFER
 #define ESP_USB_RX_QUEUE_DEPTH          32
+#endif
+/* A valid incomplete frame always fits, so a parsed stream is never full. */
+_Static_assert(ESP_USB_RX_STREAM_CAP >= ESP_USB_MAX_XFER,
+               "USB RX stream must hold one maximum-size frame");
 #define ESP_USB_RX_TASK_STACK           4096
 #define ESP_USB_RX_TASK_PRIO            20
 #define ESP_USB_TINYUSB_TASK_PRIO       21
@@ -74,7 +86,7 @@ typedef struct {
     uint8_t *rx_stream;
     uint8_t *rx_read_buf;
     size_t rx_stream_len;
-    size_t ep_mps;
+    uint32_t rx_backpressure_count;
     uint32_t boot_cap;
     uint32_t boot_ext_cap;
     bool boot_cap_valid;
@@ -211,6 +223,11 @@ static bool usb_queue_frame(const uint8_t *frame, size_t frame_len)
     struct esp_payload_header *hdr;
     uint8_t *buf;
 
+    /* The parser is the only producer. Avoid allocation while the consumer
+     * owns all queue entries. A failed enqueue leaves the stream untouched. */
+    if (!uxQueueSpacesAvailable(s_usb.rx_queue))
+        return false;
+
     buf = heap_caps_malloc(frame_len, MALLOC_CAP_8BIT);
     if (!buf)
         return false;
@@ -262,13 +279,14 @@ static esp_err_t usb_parse_stream(void)
             break;
 
         if (!usb_queue_frame(s_usb.rx_stream, frame_len)) {
-            ESP_LOGW(TAG, "RX frame queue full, dropping %u bytes if=%u",
-                     (unsigned)frame_len, (unsigned)hdr->if_type);
-            if (hdr->if_type == ESP_RCP_IF &&
-                usb_stateful_rcp_loss("USB RX RCP queue loss")) {
-                s_usb.rx_stream_len = 0;
-                return ESP_FAIL;
-            }
+            /* USB OUT completion is not a consumer receipt. Keep this exact
+             * complete frame at the head of the bounded stream and stop
+             * draining the TinyUSB FIFO until the queue/heap has room.
+             * Never skip it or admit later frames ahead of it. */
+            uint32_t count = ++s_usb.rx_backpressure_count;
+            if (count && !(count & (count - 1)))
+                ESP_LOGI(TAG, "USB RX backpressure count=%" PRIu32, count);
+            return ESP_ERR_NO_MEM;
         }
 
         remaining = s_usb.rx_stream_len - frame_len;
@@ -280,47 +298,29 @@ static esp_err_t usb_parse_stream(void)
     return ESP_OK;
 }
 
-static esp_err_t usb_ingest(const uint8_t *data, size_t len)
-{
-    size_t copy;
-
-    while (len) {
-        if (s_usb.rx_stream_len == ESP_USB_RX_STREAM_CAP) {
-            ESP_LOGW(TAG, "RX stream overflow, dropping partial frame");
-            if (usb_stateful_rcp_loss("USB RX partial-stream overflow")) {
-                s_usb.rx_stream_len = 0;
-                return ESP_FAIL;
-            }
-            s_usb.rx_stream_len = 0;
-        }
-
-        copy = len;
-        if (copy > ESP_USB_RX_STREAM_CAP - s_usb.rx_stream_len)
-            copy = ESP_USB_RX_STREAM_CAP - s_usb.rx_stream_len;
-
-        memcpy(s_usb.rx_stream + s_usb.rx_stream_len, data, copy);
-        s_usb.rx_stream_len += copy;
-        data += copy;
-        len -= copy;
-        if (usb_parse_stream() != ESP_OK)
-            return ESP_FAIL;
-    }
-
-    return ESP_OK;
-}
-
 static esp_err_t usb_read_available_once(void)
 {
     uint32_t available;
     uint32_t read_len;
+    size_t free_bytes;
+    esp_err_t ret;
+
+    /* Retry queued complete frames before consuming any more USB bytes.
+     * TinyUSB retains unread OUT FIFO data and can apply USB backpressure. */
+    ret = usb_parse_stream();
+    if (ret != ESP_OK)
+        return ret;
 
     available = tud_vendor_n_available(0);
     if (!available)
         return ESP_ERR_TIMEOUT;
 
+    free_bytes = ESP_USB_RX_STREAM_CAP - s_usb.rx_stream_len;
     read_len = available;
-    if (read_len > ESP_USB_MAX_XFER)
-        read_len = ESP_USB_MAX_XFER;
+    if (read_len > ESP_USB_RX_READ_SIZE)
+        read_len = ESP_USB_RX_READ_SIZE;
+    if (read_len > free_bytes)
+        read_len = free_bytes;
 
     if (!s_usb.rx_read_buf)
         return ESP_ERR_NO_MEM;
@@ -329,7 +329,11 @@ static esp_err_t usb_read_available_once(void)
     if (!read_len)
         return ESP_ERR_TIMEOUT;
 
-    return usb_ingest(s_usb.rx_read_buf, read_len);
+    /* Append the entire read before parsing. A blocked parser must not
+     * strand bytes in a temporary buffer or lose a coalesced frame. */
+    memcpy(s_usb.rx_stream + s_usb.rx_stream_len, s_usb.rx_read_buf, read_len);
+    s_usb.rx_stream_len += read_len;
+    return usb_parse_stream();
 }
 
 static void usb_wake_rx_task(void)
@@ -388,7 +392,9 @@ static esp_err_t usb_write_all(const uint8_t *data, size_t len)
      * pad byte; the host byte-stream parser discards that byte before the
      * next valid header.
      */
-    if ((len % s_usb.ep_mps) == 0 && len < ESP_USB_MAX_XFER) {
+    const size_t ep_mps = tud_speed_get() == TUSB_SPEED_HIGH ?
+                          ESP_USB_HS_MPS : ESP_USB_FS_MPS;
+    if ((len % ep_mps) == 0 && len < ESP_USB_MAX_XFER) {
         const uint8_t pad = 0;
 
 #if CFG_TUD_VENDOR_TX_BUFSIZE > 0
@@ -444,14 +450,21 @@ static void usb_rx_task(void *arg)
             continue;
         }
 
+        esp_err_t ret = ESP_OK;
         while (drained < ESP_USB_RX_DRAIN_BURST &&
-               usb_read_available_once() == ESP_OK)
+               (ret = usb_read_available_once()) == ESP_OK)
             drained++;
 
-        if (!drained)
+        if (ret == ESP_ERR_NO_MEM) {
+            /* This task is higher priority than the Hosted consumer. A
+             * same-priority yield or a pending RX semaphore can starve it.
+             * Sleep at least one tick to let the queue/heap drain. */
+            vTaskDelay(1);
+        } else if (!drained) {
             xSemaphoreTake(s_usb.rx_sem, pdMS_TO_TICKS(ESP_USB_RX_WAIT_MS));
-        else
+        } else {
             taskYIELD();
+        }
     }
 
     s_usb.rx_task = NULL;
@@ -530,13 +543,12 @@ static interface_handle_t *esp_usb_init(void)
     memset(&s_usb, 0, sizeof(s_usb));
     usb_init_serial_string();
 
-    s_usb.ep_mps = ESP_USB_HS_MPS;
     s_usb.rx_stream = heap_caps_aligned_alloc(64, ESP_USB_RX_STREAM_CAP,
                                               MALLOC_CAP_DMA);
     if (!s_usb.rx_stream)
         goto nomem;
 
-    s_usb.rx_read_buf = heap_caps_aligned_alloc(64, ESP_USB_MAX_XFER,
+    s_usb.rx_read_buf = heap_caps_aligned_alloc(64, ESP_USB_RX_READ_SIZE,
                                                 MALLOC_CAP_DMA);
     if (!s_usb.rx_read_buf)
         goto nomem;
@@ -578,8 +590,8 @@ static interface_handle_t *esp_usb_init(void)
 
     s_usb.installed = true;
     s_usb.if_handle.state = INIT;
-    ESP_LOGI(TAG, "ESP32-S31 USB transport ready (max=%u mps=%u)",
-             ESP_USB_MAX_XFER, (unsigned)s_usb.ep_mps);
+    ESP_LOGI(TAG, "Hosted USB transport ready (max=%u)",
+             ESP_USB_MAX_XFER);
     return &s_usb.if_handle;
 
 nomem:
@@ -698,7 +710,7 @@ interface_context_t *interface_insert_driver(int (*event_handler)(uint8_t val))
     s_context.type = USB;
     s_context.if_ops = &s_if_ops;
     s_context.event_handler = event_handler;
-    ESP_LOGI(TAG, "Using ESP32-S31 USB interface");
+    ESP_LOGI(TAG, "Using Hosted USB interface");
     return &s_context;
 }
 
