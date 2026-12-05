@@ -25,7 +25,7 @@ struct esp_usb_context {
     size_t rx_stream_len;
     u16 bulk_in_mps;
     bool rx_pad_expected;
-    unsigned long rx_overflow_drops;
+    bool rx_blocked;
     unsigned frames;
     u8 ids[32];
     size_t lengths[32];
@@ -119,7 +119,7 @@ static void test_invalid_prefix_fails_closed(void)
     assert(!append_and_parse(&ctx, bytes, 7 + len, &loss));
     assert(loss && ctx.frames == 0 && ctx.rx_stream_len == 7 + len);
     /* The parser must not scan for plausible stateful headers at shifted
-     * offsets; the kernel ingest path quarantines this stream on loss. */
+     * offsets; the RX worker quarantines this stream on loss. */
     loss = false;
     assert(!esp_usb_parse_stream_locked(&ctx, &loss));
     assert(loss && ctx.frames == 0);
@@ -140,36 +140,11 @@ static void test_padding_exact_mps(void)
     assert(ctx.rx_stream_len == 0 && !ctx.rx_pad_expected && !loss);
 }
 
-static void test_queue_failure_requests_loss(void)
+static void test_queue_failure_blocks_and_retains(void)
 {
-    struct esp_usb_context ctx = {0};
-    u8 bytes[64];
-    bool loss = false;
-    size_t n = frame(bytes, 19, 7, ESP_HCI_IF);
-    ctx.fail_next_queue = true;
-    assert(!append_and_parse(&ctx, bytes, n, &loss));
-    assert(loss && ctx.frames == 0 && ctx.rx_stream_len == n);
-}
-
-static void test_queue_failure_drops_wifi_data(void)
-{
-    struct esp_usb_context ctx = {0};
-    u8 bytes[128];
-    bool loss = false;
-    size_t a = frame(bytes, 19, 7, ESP_STA_IF);
-    size_t b = frame(bytes + a, 9, 8, ESP_AP_IF);
-    ctx.fail_next_queue = true;
-    assert(append_and_parse(&ctx, bytes, a + b, &loss));
-    assert(!loss && ctx.rx_overflow_drops == 1 && ctx.rx_stream_len == 0);
-    assert(ctx.frames == 1 && ctx.ids[0] == 8);
-}
-
-static void test_wifi_control_overflow_fails_closed(void)
-{
-    const u8 interfaces[] = { ESP_STA_IF, ESP_AP_IF };
-    const u8 types[] = { PACKET_TYPE_COMMAND_REQUEST, PACKET_TYPE_COMMAND_RESPONSE,
-                         PACKET_TYPE_EVENT, PACKET_TYPE_EAPOL, PACKET_TYPE_RCP_SESSION,
-                         PACKET_TYPE_MONITOR };
+    const u8 interfaces[] = { ESP_STA_IF, ESP_AP_IF, ESP_HCI_IF };
+    const u8 types[] = { PACKET_TYPE_DATA, PACKET_TYPE_COMMAND_RESPONSE,
+                         PACKET_TYPE_EVENT, PACKET_TYPE_EAPOL };
     for (size_t i = 0; i < sizeof(interfaces); i++) {
         for (size_t j = 0; j < sizeof(types); j++) {
             struct esp_usb_context ctx = {0};
@@ -182,11 +157,36 @@ static void test_wifi_control_overflow_fails_closed(void)
             h.packet_type = types[j];
             memcpy(bytes, &h, sizeof(h));
             ctx.fail_next_queue = true;
+            /* A full consumer is backpressure, never loss or a drop. */
             assert(!append_and_parse(&ctx, bytes, n, &loss));
-            assert(loss && ctx.frames == 0 && ctx.rx_overflow_drops == 0);
+            assert(!loss && ctx.rx_blocked && ctx.frames == 0);
             assert(ctx.rx_stream_len == n);
+            assert(esp_usb_parse_stream_locked(&ctx, &loss));
+            assert(!loss && !ctx.rx_blocked && ctx.frames == 1);
+            assert(ctx.ids[0] == 7 && ctx.rx_stream_len == 0);
         }
     }
+}
+
+static void test_blocked_head_keeps_order(void)
+{
+    struct esp_usb_context ctx = {0};
+    u8 bytes[160];
+    bool loss = false;
+    size_t a = frame(bytes, 19, 7, ESP_STA_IF);
+    size_t b = frame(bytes + a, 9, 8, ESP_AP_IF);
+    size_t c = frame(bytes + a + b, 5, 9, ESP_HCI_IF);
+    assert(append_and_parse(&ctx, bytes, a, &loss));
+    ctx.fail_next_queue = true;
+    /* The blocked frame and its whole suffix stay in the stream. */
+    assert(!append_and_parse(&ctx, bytes + a, b + c, &loss));
+    assert(!loss && ctx.rx_blocked && ctx.frames == 1);
+    assert(ctx.rx_stream_len == b + c);
+    assert(esp_usb_parse_stream_locked(&ctx, &loss));
+    assert(!loss && !ctx.rx_blocked && ctx.frames == 3);
+    assert(ctx.ids[0] == 7 && ctx.ids[1] == 8 && ctx.ids[2] == 9);
+    assert(ctx.lengths[1] == b && ctx.lengths[2] == c);
+    assert(ctx.rx_stream_len == 0);
 }
 
 static void test_truncated_body_waits(void)
@@ -233,11 +233,10 @@ int main(void)
     test_short_urb_slices();
     test_invalid_prefix_fails_closed();
     test_padding_exact_mps();
-    test_queue_failure_requests_loss();
-    test_queue_failure_drops_wifi_data();
-    test_wifi_control_overflow_fails_closed();
+    test_queue_failure_blocks_and_retains();
+    test_blocked_head_keeps_order();
     test_truncated_body_waits();
     test_invalid_header_bounds();
-    puts("PASS: production USB stream parser fragment/coalesce/fail-closed/MPS/error");
+    puts("PASS: production USB stream parser fragment/coalesce/fail-closed/MPS/backpressure");
     return 0;
 }

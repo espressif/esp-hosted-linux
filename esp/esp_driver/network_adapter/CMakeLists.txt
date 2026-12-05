@@ -39,3 +39,13 @@ include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 set(EXCLUDE_COMPONENTS wpa_supplicant)
 project(network_adapter)
 idf_build_set_property(COMPILE_OPTIONS "-fdiagnostics-color=always" APPEND)
+
+# TinyUSB defaults to one OUT packet per transfer even with a larger DMA
+# endpoint buffer. Enable short-packet/ZLP-terminated multi-packet reception
+# for the S31 HS profile only. Linux Hosted OUT URBs use URB_ZERO_PACKET.
+# A build-wide definition reaches the managed TinyUSB component, which
+# does not see definitions local to the application component.
+if(CONFIG_ESP_USB_HOST_INTERFACE AND CONFIG_IDF_TARGET_ESP32S31 AND
+   CONFIG_TINYUSB_VENDOR_EPSIZE GREATER_EQUAL 8192)
+    idf_build_set_property(COMPILE_DEFINITIONS "CFG_TUD_VENDOR_RX_NEED_ZLP=1" APPEND)
+endif()

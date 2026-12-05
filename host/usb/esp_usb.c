@@ -30,6 +30,8 @@
 #define ESP_USB_MAX_XFER               (16 * 1024)
 #define ESP_USB_RX_URBS                8
 #define ESP_USB_TX_URBS                4
+#define ESP_USB_TX_BATCH_BYTES         (8 * 1024)
+#define ESP_USB_TX_BATCH_FRAMES        8
 #define ESP_USB_TX_QUEUE_MAX           256
 /* Preserve headroom for commands and stateful traffic; stop WLAN before
  * write() must consume a rejected skb. Resume only below the low mark. */
@@ -45,6 +47,8 @@
 #define ESP_USB_CTRL_TIMEOUT_MS        1000
 
 #define ESP_USB_VENDOR_REQ_READY_REPLAY 0xA0
+/* READY_REPLAY wValue: new binding, firmware may drop stale RX bytes. */
+#define ESP_USB_READY_REPLAY_RESYNC_RX  0x0001
 #define ESP_USB_VENDOR_REQ_SOFT_RESET   0xA1
 #define ESP_USB_VENDOR_STATUS_OK        0
 #define ESP_USB_VENDOR_STATUS_NOT_READY 1
@@ -55,11 +59,20 @@ struct esp_usb_rx_slot {
 	struct esp_usb_context *ctx;
 	struct urb *urb;
 	u8 *buf;
+	u64 sequence;
+	size_t completed_len;
+	bool completed;
 };
 
 struct esp_usb_tx_ctx {
 	struct esp_usb_context *ctx;
+	struct urb *urb;
+	bool busy;
 	struct sk_buff *skb;
+	struct sk_buff *extra[ESP_USB_TX_BATCH_FRAMES - 1];
+	u8 *batch_buf;
+	unsigned int frame_count;
+	size_t transfer_len;
 	u8 if_type;
 #if TEST_RAW_TP
 	u32 raw_tp_run_id;
@@ -88,6 +101,7 @@ struct esp_usb_context {
 	struct usb_anchor rx_anchor;
 	struct usb_anchor tx_anchor;
 	struct esp_usb_rx_slot rx_slot[ESP_USB_RX_URBS];
+	struct esp_usb_tx_ctx tx_slot[ESP_USB_TX_URBS];
 
 	struct sk_buff_head rx_queue;
 	struct sk_buff_head tx_queue[MAX_PRIORITY_QUEUES];
@@ -116,12 +130,16 @@ struct esp_usb_context {
 	size_t rx_stream_len;
 	size_t rx_stream_cap;
 	bool rx_pad_expected;
-	/* Wi-Fi data frames dropped on RX queue overflow (under rx_lock). */
-	unsigned long rx_overflow_drops;
+	/* Submission sequence is per endpoint/session, under rx_lock. */
+	u64 rx_submit_seq;
+	u64 rx_consume_seq;
+	bool rx_blocked;
+	struct delayed_work rx_work;
 	/* Set on framing/queue loss until every RX URB has been rearmed. */
 	bool rx_failed;
 	/* No completed frames become visible until every RX slot is armed. */
 	bool rx_rearming;
+	bool rx_stopping;
 
 };
 
@@ -229,7 +247,8 @@ static u8 esp_usb_skb_if_type(const struct sk_buff *skb)
 	return hdr->if_type < ESP_MAX_IF ? hdr->if_type : ESP_MAX_IF;
 }
 
-static int esp_usb_vendor_request(struct esp_usb_context *ctx, u8 request)
+static int esp_usb_vendor_request(struct esp_usb_context *ctx, u8 request,
+				  u16 wvalue)
 {
 	__le32 *status;
 	u8 ifnum;
@@ -248,7 +267,7 @@ static int esp_usb_vendor_request(struct esp_usb_context *ctx, u8 request)
 	ret = usb_control_msg(ctx->udev, usb_rcvctrlpipe(ctx->udev, 0),
 			      request,
 			      USB_DIR_IN | USB_TYPE_VENDOR | USB_RECIP_INTERFACE,
-			      0, ifnum, status, sizeof(*status),
+			      wvalue, ifnum, status, sizeof(*status),
 			      ESP_USB_CTRL_TIMEOUT_MS);
 	if (ret < 0)
 		goto out;
@@ -285,10 +304,7 @@ static bool esp_usb_queue_frame_locked(struct esp_usb_context *ctx,
 {
 	struct sk_buff *skb;
 
-	/* A slow/stalled consumer must not consume unbounded kernel memory.
-	 * The caller drops a Wi-Fi data frame on overflow (framing is intact),
-	 * and treats any other loss as stream loss: a truncated stateful
-	 * HCI/RCP/control stream recovers the session instead. */
+	/* A stalled consumer retains the complete head frame and parks URBs. */
 	if (skb_queue_len(&ctx->rx_queue) >= ESP_USB_RX_QUEUE_MAX)
 		return false;
 
@@ -304,76 +320,56 @@ static bool esp_usb_queue_frame_locked(struct esp_usb_context *ctx,
 static bool esp_usb_parse_stream_locked(struct esp_usb_context *ctx,
 					 bool *stream_loss)
 {
-	const struct esp_payload_header *hdr;
+	struct esp_payload_header hdr;
 	size_t frame_len;
-	size_t remaining;
+	size_t consumed = 0;
 	bool queued = false;
 
+	ctx->rx_blocked = false;
 	for (;;) {
-		/*
-		 * Firmware deliberately emits one zero byte after a short logical
-		 * frame whose length is an exact USB max-packet multiple. This avoids
-		 * relying on ZLP termination for the vendor byte stream. The byte is
-		 * transport framing, not Hosted data and therefore must not be treated
-		 * as stateful stream corruption.
-		 */
-		if (ctx->rx_pad_expected && ctx->rx_stream_len) {
-			if (ctx->rx_stream[0] == 0) {
-				remaining = ctx->rx_stream_len - 1;
-				if (remaining)
-					memmove(ctx->rx_stream, ctx->rx_stream + 1,
-						remaining);
-				ctx->rx_stream_len = remaining;
+		const u8 *frame = ctx->rx_stream + consumed;
+		size_t remaining = ctx->rx_stream_len - consumed;
+
+		/* Keep pad state across URB boundaries. */
+		if (ctx->rx_pad_expected && remaining) {
+			if (*frame == 0) {
+				consumed++;
+				frame++;
+				remaining--;
 			}
 			ctx->rx_pad_expected = false;
 		}
-
-		if (ctx->rx_stream_len < sizeof(*hdr))
+		if (remaining < sizeof(hdr))
 			break;
 
-		hdr = (const struct esp_payload_header *)ctx->rx_stream;
-		if (!esp_usb_valid_header(ctx, hdr, &frame_len)) {
-			/* A shifted-byte resync could turn corrupt or old HCI/RCP
-			 * bytes into a different valid-looking Hosted frame.
-			 * Fail this physical session closed, not opportunistically
-			 * scan for a new header inside the unknown byte stream. */
+		/* Coalesced frame headers need not be naturally aligned. */
+		memcpy(&hdr, frame, sizeof(hdr));
+		if (!esp_usb_valid_header(ctx, &hdr, &frame_len)) {
+			/* Invalid header: stream sync is lost; report it. */
 			if (stream_loss)
 				*stream_loss = true;
 			return queued;
 		}
 
-		if (ctx->rx_stream_len < frame_len)
+		if (remaining < frame_len)
 			break;
 
-		if (esp_usb_queue_frame_locked(ctx, ctx->rx_stream, frame_len)) {
-			queued = true;
-		} else if ((hdr->if_type == ESP_STA_IF || hdr->if_type == ESP_AP_IF) &&
-			   hdr->packet_type == PACKET_TYPE_DATA) {
-			/* Wi-Fi data tolerates loss like any NIC overflow; resetting
-			 * the chip for a short consumer stall is far worse. */
-			ctx->rx_overflow_drops++;
-		} else {
-			if (stream_loss)
-				*stream_loss = true;
-			return queued;
+		if (!esp_usb_queue_frame_locked(ctx, frame, frame_len)) {
+			ctx->rx_blocked = true;
+			break;
 		}
+		queued = true;
 
-		/*
-		 * Mirror usb_write_all() on the firmware. The device appends one
-		 * pad byte only for a short logical frame ending exactly on its IN
-		 * endpoint MPS boundary.
-		 */
 		ctx->rx_pad_expected =
 			ctx->bulk_in_mps && frame_len < ESP_USB_MAX_XFER &&
 			(frame_len % ctx->bulk_in_mps) == 0;
-
-		remaining = ctx->rx_stream_len - frame_len;
-		if (remaining)
-			memmove(ctx->rx_stream, ctx->rx_stream + frame_len,
-				remaining);
-		ctx->rx_stream_len = remaining;
+		consumed += frame_len;
 	}
 
+	ctx->rx_stream_len -= consumed;
+	if (consumed && ctx->rx_stream_len)
+		memmove(ctx->rx_stream, ctx->rx_stream + consumed,
+			ctx->rx_stream_len);
 	return queued;
 }
 
@@ -384,127 +380,157 @@ static void esp_usb_quarantine_rx_locked(struct esp_usb_context *ctx)
 	WRITE_ONCE(ctx->rx_failed, true);
 	ctx->rx_stream_len = 0;
 	ctx->rx_pad_expected = false;
+	ctx->rx_blocked = false;
 	skb_queue_purge(&ctx->rx_queue);
 }
 
-static void esp_usb_ingest_stream(struct esp_usb_context *ctx,
-				  const u8 *data, size_t len)
+static void esp_usb_rx_complete(struct urb *urb);
+
+/* The rearm owner or single ordered drain is the only submitter.
+ * Publish sequence before submitting, but do not hold rx_lock across
+ * usb_submit_urb(): an HCD may give back before submission returns. */
+static int esp_usb_submit_rx(struct esp_usb_rx_slot *slot)
 {
+	struct esp_usb_context *ctx = slot->ctx;
 	unsigned long flags;
-	size_t copy;
-	bool queued = false;
-	bool stream_loss = false;
-
-	if (!ctx || !data || !len)
-		return;
-
-	spin_lock_irqsave(&ctx->rx_lock, flags);
-	if (ctx->rx_failed || ctx->rx_rearming) {
-		/* Recovery drops pre-READY bytes while physical URB slots are
-		 * being reconstructed. No partly rearmed stream is published. */
-		spin_unlock_irqrestore(&ctx->rx_lock, flags);
-		return;
-	}
-	while (len) {
-		if (ctx->rx_stream_len == ctx->rx_stream_cap) {
-			stream_loss = true;
-			break;
-		}
-
-		copy = min(len, ctx->rx_stream_cap - ctx->rx_stream_len);
-		memcpy(ctx->rx_stream + ctx->rx_stream_len, data, copy);
-		ctx->rx_stream_len += copy;
-		data += copy;
-		len -= copy;
-		queued |= esp_usb_parse_stream_locked(ctx, &stream_loss);
-		if (stream_loss)
-			break;
-	}
-	if (stream_loss) {
-		/* RX frames copied before the first corrupt byte are part of
-		 * an untrusted stream episode. Purge them and fence subsequent
-		 * completions until the recovery worker drains/rearms RX URBs. */
-		esp_usb_quarantine_rx_locked(ctx);
-		queued = false;
-	}
-	spin_unlock_irqrestore(&ctx->rx_lock, flags);
-
-	if (stream_loss) {
-		dev_warn_ratelimited(&ctx->intf->dev,
-			"USB RX framing loss or queue overflow; recovering session\n");
-		esp_usb_schedule_stateful_fail(ctx, true);
-		return;
-	}
-	if (queued)
-		esp_process_new_packet_intr(ctx->adapter);
-}
-
-static void esp_usb_rx_complete(struct urb *urb)
-{
-	struct esp_usb_rx_slot *slot = urb->context;
-	struct esp_usb_context *ctx;
-	int status;
 	int ret;
 
-	if (!slot || !slot->ctx)
-		return;
-	ctx = slot->ctx;
-	status = urb->status;
-
-	/* Once a lost byte stream is quarantined, no old URB may
-	 * resubmit itself. Recovery explicitly kills/rearms all RX slots. */
-	if (!READ_ONCE(ctx->running) || READ_ONCE(ctx->rx_failed) ||
-	    status == -ENOENT || status == -ESHUTDOWN ||
-	    status == -ECONNRESET)
-		return;
-
-	if (status) {
-		unsigned long flags;
-
-		/* Do not resubmit a failing URB in a fast error loop, and do
-		 * not deliver later completions from this ambiguous stream. */
-		spin_lock_irqsave(&ctx->rx_lock, flags);
-		esp_usb_quarantine_rx_locked(ctx);
-		spin_unlock_irqrestore(&ctx->rx_lock, flags);
-		dev_warn_ratelimited(&ctx->intf->dev,
-			"USB RX URB failed: %d; quarantining session\n", status);
-		esp_usb_schedule_stateful_fail(ctx, true);
-		return;
-	}
-	if (urb->actual_length > 0)
-		esp_usb_ingest_stream(ctx, slot->buf, urb->actual_length);
-
-	if (!READ_ONCE(ctx->running) || READ_ONCE(ctx->rx_failed))
-		return;
-
+	spin_lock_irqsave(&ctx->rx_lock, flags);
+	slot->sequence = ctx->rx_submit_seq++;
+	slot->completed = false;
+	spin_unlock_irqrestore(&ctx->rx_lock, flags);
 	usb_fill_bulk_urb(slot->urb, ctx->udev,
 			  usb_rcvbulkpipe(ctx->udev, ctx->bulk_in_addr),
 			  slot->buf, ESP_USB_MAX_XFER,
 			  esp_usb_rx_complete, slot);
 	usb_anchor_urb(slot->urb, &ctx->rx_anchor);
-	ret = usb_submit_urb(slot->urb, GFP_ATOMIC);
-	if (ret) {
-		unsigned long flags;
-
+	/* Callers run in process context and never hold rx_lock here. */
+	ret = usb_submit_urb(slot->urb, GFP_KERNEL);
+	if (ret)
 		usb_unanchor_urb(slot->urb);
-		/* usb_kill_urb() raises the URB's reject count, so a completion
-		 * racing esp_usb_rearm_rx()'s kill loop gets -EPERM. The rearm
-		 * owns this slot and resubmits it (quiesce retires it); escalating
-		 * to a firmware reset would turn a live recovery into a reboot.
-		 * Any other error still quarantines: probe also sets rx_rearming
-		 * and does not revisit a slot that dies here. */
-		if (ret == -EPERM)
-			return;
-		/* This RX slot is no longer armed. Partial bytes from the same
-		 * stream are not usable until every slot is drained and rearmed;
-		 * never let another completion deliver them as intact HCI/RCP. */
-		spin_lock_irqsave(&ctx->rx_lock, flags);
-		esp_usb_quarantine_rx_locked(ctx);
-		spin_unlock_irqrestore(&ctx->rx_lock, flags);
-		if (READ_ONCE(ctx->running)) {
-			dev_err(&ctx->intf->dev, "USB RX resubmit failed: %d; quarantining session\n", ret);
-			esp_usb_schedule_stateful_fail(ctx, true);
+	return ret;
+}
+
+static struct esp_usb_rx_slot *esp_usb_next_rx_locked(struct esp_usb_context *ctx)
+{
+	int i;
+
+	for (i = 0; i < ESP_USB_RX_URBS; i++) {
+		struct esp_usb_rx_slot *slot = &ctx->rx_slot[i];
+
+		if (slot->completed && slot->sequence == ctx->rx_consume_seq)
+			return slot;
+	}
+	return NULL;
+}
+
+/* Only the ordered drain retires completed slots. Completed buffers remain
+ * owned by the driver when the frame queue/allocator is blocked. After at
+ * most RX_URBS completions the endpoint naturally backpressures the peer.
+ * No additional allocation is needed to park a completion. */
+static void esp_usb_rx_work(struct work_struct *work)
+{
+	struct esp_usb_context *ctx =
+		container_of(to_delayed_work(work), struct esp_usb_context, rx_work);
+	unsigned long flags;
+	bool queued = false, stream_loss = false;
+	int budget = ESP_USB_RX_URBS;
+
+	spin_lock_irqsave(&ctx->rx_lock, flags);
+	if (!READ_ONCE(ctx->running) || ctx->rx_failed || ctx->rx_rearming)
+		goto unlock;
+
+	queued |= esp_usb_parse_stream_locked(ctx, &stream_loss);
+	while (!stream_loss && !ctx->rx_blocked && budget--) {
+		struct esp_usb_rx_slot *slot = esp_usb_next_rx_locked(ctx);
+
+		if (!slot)
+			break;
+
+		/* A valid incomplete suffix is smaller than MAX_XFER; one
+		 * entire URB therefore fits the two-transfer stream buffer. */
+		if (slot->completed_len > ctx->rx_stream_cap - ctx->rx_stream_len) {
+			stream_loss = true;
+			break;
 		}
+		memcpy(ctx->rx_stream + ctx->rx_stream_len, slot->buf,
+		       slot->completed_len);
+		ctx->rx_stream_len += slot->completed_len;
+		ctx->rx_consume_seq++;
+		slot->completed = false;
+		queued |= esp_usb_parse_stream_locked(ctx, &stream_loss);
+		if (!stream_loss) {
+			int ret;
+
+			spin_unlock_irqrestore(&ctx->rx_lock, flags);
+			ret = esp_usb_submit_rx(slot);
+			spin_lock_irqsave(&ctx->rx_lock, flags);
+			/* A stop joins this worker before killing all URBs. */
+			if (!READ_ONCE(ctx->running) || ctx->rx_rearming ||
+			    ctx->rx_failed)
+				goto unlock;
+			if (ret)
+				stream_loss = true;
+		}
+	}
+	if (stream_loss) {
+		esp_usb_quarantine_rx_locked(ctx);
+		queued = false;
+	} else if (ctx->rx_blocked) {
+		/* Also retry heap pressure with no consumer wakeup. */
+		schedule_delayed_work(&ctx->rx_work, 1);
+	} else if (esp_usb_next_rx_locked(ctx)) {
+		schedule_delayed_work(&ctx->rx_work, 0);
+	}
+unlock:
+	spin_unlock_irqrestore(&ctx->rx_lock, flags);
+	if (stream_loss) {
+		dev_warn_ratelimited(&ctx->intf->dev,
+			"USB RX stream or submission failure; recovering session\n");
+		esp_usb_schedule_stateful_fail(ctx, true);
+	} else if (queued) {
+		esp_process_new_packet_intr(ctx->adapter);
+	}
+}
+
+static void esp_usb_rx_complete(struct urb *urb)
+{
+	struct esp_usb_rx_slot *slot = urb->context;
+	struct esp_usb_context *ctx = slot->ctx;
+	int status = urb->status;
+	unsigned long flags;
+	bool failed = false;
+
+	spin_lock_irqsave(&ctx->rx_lock, flags);
+	if (!READ_ONCE(ctx->running) || ctx->rx_failed)
+		goto unlock;
+	if (status) {
+		if (ctx->rx_stopping)
+			goto unlock;
+		/* This slot is now a permanent gap in the ordered drain, so
+		 * fence the stream either way. A cancellation is not a
+		 * transfer fault: on physical unplug usbcore flushes the
+		 * endpoint (-ESHUTDOWN) before disconnect() clears running.
+		 * Escalate only while the device is still attached. */
+		esp_usb_quarantine_rx_locked(ctx);
+		if ((status == -ENOENT || status == -ECONNRESET ||
+		     status == -ESHUTDOWN) &&
+		    ctx->udev->state == USB_STATE_NOTATTACHED)
+			goto unlock;
+		failed = !ctx->rx_rearming;
+		goto unlock;
+	}
+
+	slot->completed_len = ctx->rx_rearming ? 0 : urb->actual_length;
+	slot->completed = true;
+	if (!ctx->rx_rearming)
+		schedule_delayed_work(&ctx->rx_work, 0);
+unlock:
+	spin_unlock_irqrestore(&ctx->rx_lock, flags);
+	if (failed) {
+		dev_warn_ratelimited(&ctx->intf->dev,
+			"USB RX URB failed: %d; quarantining session\n", status);
+		esp_usb_schedule_stateful_fail(ctx, true);
 	}
 }
 
@@ -537,16 +563,9 @@ static int esp_usb_start_rx(struct esp_usb_context *ctx)
 			break;
 		}
 
-		usb_fill_bulk_urb(slot->urb, ctx->udev,
-				  usb_rcvbulkpipe(ctx->udev, ctx->bulk_in_addr),
-				  slot->buf, ESP_USB_MAX_XFER,
-				  esp_usb_rx_complete, slot);
-		usb_anchor_urb(slot->urb, &ctx->rx_anchor);
-		ret = usb_submit_urb(slot->urb, GFP_KERNEL);
-		if (ret) {
-			usb_unanchor_urb(slot->urb);
+		ret = esp_usb_submit_rx(slot);
+		if (ret)
 			break;
-		}
 	}
 
 	spin_lock_irqsave(&ctx->rx_lock, flags);
@@ -558,6 +577,8 @@ static int esp_usb_start_rx(struct esp_usb_context *ctx)
 	 * it marks this adapter removing. No half-started RX generation
 	 * can be consumed by the common worker in the meantime. */
 	WRITE_ONCE(ctx->rx_rearming, false);
+	if (!ret)
+		schedule_delayed_work(&ctx->rx_work, 0);
 	spin_unlock_irqrestore(&ctx->rx_lock, flags);
 	mutex_unlock(&ctx->rx_rearm_lock);
 	return ret;
@@ -694,6 +715,18 @@ static void esp_usb_wifi_pause_locked(struct esp_usb_context *ctx, u8 if_type)
 	}
 }
 
+static void esp_usb_release_tx_frames(struct esp_usb_tx_ctx *tx)
+{
+	unsigned int i;
+
+	dev_kfree_skb_any(tx->skb);
+	tx->skb = NULL;
+	for (i = 1; i < tx->frame_count; i++) {
+		dev_kfree_skb_any(tx->extra[i - 1]);
+		tx->extra[i - 1] = NULL;
+	}
+}
+
 static void esp_usb_tx_complete(struct urb *urb)
 {
 	struct esp_usb_tx_ctx *tx = urb->context;
@@ -701,12 +734,18 @@ static void esp_usb_tx_complete(struct urb *urb)
 	unsigned long flags;
 
 	if (!tx)
-		goto out_free_urb;
+		return;
 	ctx = tx->ctx;
 
 	if (ctx) {
-		if (urb->status && !READ_ONCE(ctx->tx_quiesced)) {
-			if (esp_usb_tx_failed(ctx, tx->skb, tx->if_type, urb->status, true))
+		if ((urb->status || urb->actual_length != urb->transfer_buffer_length) &&
+		    !READ_ONCE(ctx->tx_quiesced)) {
+			/* A partial transfer can truncate the firmware byte stream,
+			 * regardless of interface type. Notify command waiters too. */
+			if (urb->actual_length != urb->transfer_buffer_length &&
+			    (urb->actual_length || !urb->status))
+				esp_usb_schedule_stateful_fail(ctx, true);
+			if (esp_usb_tx_failed(ctx, tx->skb, tx->if_type, urb->status ? urb->status : -EREMOTEIO, true))
 				dev_warn_ratelimited(&ctx->intf->dev,
 					"USB stateful TX URB failed: if=%u status=%d\n",
 					tx->if_type, urb->status);
@@ -716,18 +755,18 @@ static void esp_usb_tx_complete(struct urb *urb)
 		 * SDIO accounts raw H2E after CMD53 commit; the USB transport
 		 * must also account each accepted raw frame only after the
 		 * associated bulk-out URB actually completed in full. The
-		 * submission-time run id keeps a late URB from contaminating
+		 * producer's immutable run id keeps a late URB from contaminating
 		 * a newly reconstructed test generation.
 		 *
 		 * This is host physical completion evidence, not proof that
 		 * firmware consumed the frame; that requires receiver counters.
 		 */
 		if (tx->if_type == ESP_TEST_IF && tx->raw_tp_run_id) {
-			if (!urb->status && urb->actual_length == tx->skb->len)
+			if (!urb->status && urb->actual_length == urb->transfer_buffer_length)
 				esp_raw_tp_tx_complete(ctx->adapter,
-							tx->raw_tp_run_id, 1);
+							tx->raw_tp_run_id, tx->frame_count);
 			else
-				esp_raw_tp_tx_failed_run(ctx->adapter, tx->raw_tp_run_id, 1);
+				esp_raw_tp_tx_failed_run(ctx->adapter, tx->raw_tp_run_id, tx->frame_count);
 		}
 #endif
 #if TEST_RAW_TP
@@ -748,7 +787,7 @@ static void esp_usb_tx_complete(struct urb *urb)
 #endif
 	}
 
-	dev_kfree_skb_any(tx->skb);
+	esp_usb_release_tx_frames(tx);
 	/* The anchor can be empty before giveback invokes this callback.
 	 * Publish completion only after every context/SKB use has finished.
 	 * The drain takes tx_state_lock after observing zero, joining this
@@ -763,55 +802,108 @@ static void esp_usb_tx_complete(struct urb *urb)
 		if (ctx->tx_wq && ctx->running && !ctx->tx_quiesced &&
 		    !ctx->flush_in_progress)
 			queue_work(ctx->tx_wq, &ctx->tx_work);
+		tx->frame_count = 0;
+		tx->busy = false;
 		if (atomic_dec_and_test(&ctx->tx_inflight))
 			wake_up_all(&ctx->tx_drain_wait);
 		spin_unlock_irqrestore(&ctx->tx_state_lock, flags);
 	}
-	kfree(tx);
-out_free_urb:
-	usb_free_urb(urb);
 }
 
-static int esp_usb_submit_tx(struct esp_usb_context *ctx, struct sk_buff *skb)
+/* Called under tx_state_lock. Slots are allocated once per binding. */
+static struct esp_usb_tx_ctx *esp_usb_idle_tx_locked(struct esp_usb_context *ctx)
 {
-	struct esp_usb_tx_ctx *tx;
-	struct urb *urb;
+	int i;
+
+	for (i = 0; i < ESP_USB_TX_URBS; i++)
+		if (!ctx->tx_slot[i].busy)
+			return &ctx->tx_slot[i];
+	return NULL;
+}
+
+/* Do not aggregate short/control/stateful records, mix interface types, or
+ * introduce padding on the wire. The first skb is retained until giveback. */
+static bool esp_usb_batchable(struct esp_usb_context *ctx,
+			      const struct sk_buff *skb, u8 if_type)
+{
+	const struct esp_payload_header *hdr;
+	size_t frame_len;
+
+	if (!skb || skb->len < 512 || skb->len > ESP_USB_TX_BATCH_BYTES)
+		return false;
+	if (if_type != ESP_STA_IF && if_type != ESP_AP_IF && if_type != ESP_TEST_IF)
+		return false;
+	hdr = (const void *)skb->data;
+	return hdr->if_type == if_type && hdr->packet_type == PACKET_TYPE_DATA &&
+	       esp_usb_valid_header(ctx, hdr, &frame_len) && frame_len == skb->len;
+}
+
+/* Called with tx_state_lock. No delay to form a batch; stop immediately
+ * for pending higher-priority work, ineligible head or the byte/frame cap.
+ * All original skbs stay owned by the slot until physical completion. */
+static void esp_usb_collect_batch_locked(struct esp_usb_context *ctx,
+					struct esp_usb_tx_ctx *tx)
+{
+	if (!ctx->high_speed || !tx->batch_buf ||
+	    esp_tx_priority(tx->if_type) != PRIO_Q_LOW ||
+	    !esp_usb_batchable(ctx, tx->skb, tx->if_type))
+		return;
+
+	while (tx->frame_count < ESP_USB_TX_BATCH_FRAMES) {
+		struct sk_buff *next;
+		u8 q;
+
+		for (q = 0; q < PRIO_Q_LOW; q++)
+			if (!skb_queue_empty(&ctx->tx_queue[q]))
+				return;
+		next = skb_peek(&ctx->tx_queue[PRIO_Q_LOW]);
+		if (!esp_usb_batchable(ctx, next, tx->if_type) ||
+		    next->len > ESP_USB_TX_BATCH_BYTES - tx->transfer_len)
+			return;
+#if TEST_RAW_TP
+		/* Never count records from distinct raw test generations together. */
+		if (tx->if_type == ESP_TEST_IF &&
+		    (!tx->raw_tp_run_id || esp_raw_tp_skb_run_id(next) != tx->raw_tp_run_id))
+			return;
+#endif
+		next = skb_dequeue(&ctx->tx_queue[PRIO_Q_LOW]);
+		tx->extra[tx->frame_count - 1] = next;
+		tx->frame_count++;
+		tx->transfer_len += next->len;
+	}
+}
+
+static int esp_usb_submit_tx(struct esp_usb_context *ctx,
+			     struct esp_usb_tx_ctx *tx)
+{
+	struct urb *urb = tx->urb;
+	u8 *buf = tx->skb->data;
 	int ret;
 
-	urb = usb_alloc_urb(0, GFP_KERNEL);
-	if (!urb)
-		return -ENOMEM;
+	if (tx->frame_count > 1) {
+		size_t pos = tx->skb->len;
+		unsigned int i;
 
-	tx = kzalloc(sizeof(*tx), GFP_KERNEL);
-	if (!tx) {
-		usb_free_urb(urb);
-		return -ENOMEM;
+		buf = tx->batch_buf;
+		memcpy(buf, tx->skb->data, pos);
+		for (i = 1; i < tx->frame_count; i++) {
+			struct sk_buff *skb = tx->extra[i - 1];
+
+			memcpy(buf + pos, skb->data, skb->len);
+			pos += skb->len;
+		}
 	}
-	tx->ctx = ctx;
-	tx->skb = skb;
-	tx->if_type = esp_usb_skb_if_type(skb);
-#if TEST_RAW_TP
-	if (tx->if_type == ESP_TEST_IF)
-		tx->raw_tp_run_id = esp_raw_tp_skb_run_id(skb);
-#endif
 
 	usb_fill_bulk_urb(urb, ctx->udev,
 			  usb_sndbulkpipe(ctx->udev, ctx->bulk_out_addr),
-			  skb->data, skb->len, esp_usb_tx_complete, tx);
-	urb->transfer_flags |= URB_ZERO_PACKET;
+			  buf, tx->transfer_len, esp_usb_tx_complete, tx);
+	urb->transfer_flags = URB_ZERO_PACKET;
 
-	atomic_inc(&ctx->tx_inflight);
 	usb_anchor_urb(urb, &ctx->tx_anchor);
 	ret = usb_submit_urb(urb, GFP_KERNEL);
-	if (ret) {
+	if (ret)
 		usb_unanchor_urb(urb);
-		atomic_dec(&ctx->tx_inflight);
-		kfree(tx);
-		usb_free_urb(urb);
-		return ret;
-	}
-
-	return 0;
+	return ret;
 }
 
 static unsigned int esp_usb_tx_queue_len(struct esp_usb_context *ctx)
@@ -833,6 +925,7 @@ static void esp_usb_tx_work(struct work_struct *work)
 
 	for (;;) {
 		unsigned long flags;
+		struct esp_usb_tx_ctx *tx;
 		u8 if_type;
 
 		spin_lock_irqsave(&ctx->tx_state_lock, flags);
@@ -841,9 +934,14 @@ static void esp_usb_tx_work(struct work_struct *work)
 			spin_unlock_irqrestore(&ctx->tx_state_lock, flags);
 			break;
 		}
+		tx = esp_usb_idle_tx_locked(ctx);
+		if (!tx) {
+			spin_unlock_irqrestore(&ctx->tx_state_lock, flags);
+			break;
+		}
 		skb = esp_priority_dequeue(ctx->tx_queue);
-		esp_usb_wifi_resume_locked(ctx);
 		if (!skb) {
+			esp_usb_wifi_resume_locked(ctx);
 			spin_unlock_irqrestore(&ctx->tx_state_lock, flags);
 			break;
 		}
@@ -853,14 +951,24 @@ static void esp_usb_tx_work(struct work_struct *work)
 		 * entering now can therefore see a packet already removed from the
 		 * software queue even if usb_submit_urb() has not happened yet.
 		 */
-		if_type = esp_usb_skb_if_type(skb);
+		tx->busy = true;
+		tx->skb = skb;
+		tx->frame_count = 1;
+		tx->transfer_len = skb->len;
+		tx->if_type = if_type = esp_usb_skb_if_type(skb);
+#if TEST_RAW_TP
+		tx->raw_tp_run_id = if_type == ESP_TEST_IF ? esp_raw_tp_skb_run_id(skb) : 0;
+#endif
+		esp_usb_collect_batch_locked(ctx, tx);
+		esp_usb_wifi_resume_locked(ctx);
+		atomic_inc(&ctx->tx_inflight);
 		if (if_type == ESP_RCP_IF)
 			atomic_inc(&ctx->rcp_tx_inflight);
 		else if (if_type == ESP_HCI_IF)
 			atomic_inc(&ctx->hci_tx_inflight);
 		spin_unlock_irqrestore(&ctx->tx_state_lock, flags);
 
-		ret = esp_usb_submit_tx(ctx, skb);
+		ret = esp_usb_submit_tx(ctx, tx);
 		if (ret) {
 			if (if_type == ESP_RCP_IF)
 				atomic_dec(&ctx->rcp_tx_inflight);
@@ -877,7 +985,17 @@ static void esp_usb_tx_work(struct work_struct *work)
 					"USB TX submit failed: %d if=%u\n",
 					ret, if_type);
 			}
-			dev_kfree_skb_any(skb);
+#if TEST_RAW_TP
+			if (if_type == ESP_TEST_IF)
+				esp_raw_tp_tx_failed_run(ctx->adapter, tx->raw_tp_run_id, tx->frame_count);
+#endif
+			esp_usb_release_tx_frames(tx);
+			spin_lock_irqsave(&ctx->tx_state_lock, flags);
+			tx->frame_count = 0;
+			tx->busy = false;
+			if (atomic_dec_and_test(&ctx->tx_inflight))
+				wake_up_all(&ctx->tx_drain_wait);
+			spin_unlock_irqrestore(&ctx->tx_state_lock, flags);
 			break;
 		}
 	}
@@ -885,14 +1003,20 @@ static void esp_usb_tx_work(struct work_struct *work)
 
 static struct sk_buff *esp_usb_read(struct esp_adapter *adapter)
 {
-	struct esp_usb_context *ctx;
+	struct esp_usb_context *ctx = esp_usb_adapter_context(adapter);
+	struct sk_buff *skb = NULL;
+	unsigned long flags;
 
-	ctx = esp_usb_adapter_context(adapter);
-	if (!ctx ||
-	    READ_ONCE(ctx->rx_failed) || READ_ONCE(ctx->rx_rearming))
+	if (!ctx)
 		return NULL;
-
-	return skb_dequeue(&ctx->rx_queue);
+	spin_lock_irqsave(&ctx->rx_lock, flags);
+	if (READ_ONCE(ctx->running) && !ctx->rx_failed && !ctx->rx_rearming) {
+		skb = skb_dequeue(&ctx->rx_queue);
+		if (skb && ctx->rx_blocked)
+			mod_delayed_work(system_wq, &ctx->rx_work, 0);
+	}
+	spin_unlock_irqrestore(&ctx->rx_lock, flags);
+	return skb;
 }
 
 static int esp_usb_write(struct esp_adapter *adapter, struct sk_buff *skb)
@@ -976,11 +1100,18 @@ static struct sk_buff *esp_usb_alloc_skb(u32 len)
 static void esp_usb_reset_rx_stream(struct esp_usb_context *ctx)
 {
 	unsigned long flags;
+	int i;
 
 	if (!ctx)
 		return;
 
 	spin_lock_irqsave(&ctx->rx_lock, flags);
+	ctx->rx_stopping = false;
+	ctx->rx_submit_seq = 0;
+	ctx->rx_consume_seq = 0;
+	ctx->rx_blocked = false;
+	for (i = 0; i < ESP_USB_RX_URBS; i++)
+		ctx->rx_slot[i].completed = false;
 	ctx->rx_stream_len = 0;
 	ctx->rx_pad_expected = false;
 	WRITE_ONCE(ctx->rx_failed, false);
@@ -1015,12 +1146,13 @@ static int esp_usb_rearm_rx(struct esp_usb_context *ctx)
 		goto out_unlock;
 	}
 
-	/* Prevent RX reads/ingest from observing partly armed slots. The
-	 * completion callback keeps those slots rearmed but discards bytes
-	 * until this entire physical session is ready for READY replay. */
+	/* Fence the drain and old completions before reconstructing slots.
+	 * Pre-READY bytes during rearm are intentionally not published. */
 	spin_lock_irqsave(&ctx->rx_lock, flags);
 	WRITE_ONCE(ctx->rx_rearming, true);
+	ctx->rx_stopping = true;
 	spin_unlock_irqrestore(&ctx->rx_lock, flags);
+	cancel_delayed_work_sync(&ctx->rx_work);
 
 	for (i = 0; i < ESP_USB_RX_URBS; i++)
 		if (ctx->rx_slot[i].urb)
@@ -1037,16 +1169,9 @@ static int esp_usb_rearm_rx(struct esp_usb_context *ctx)
 			goto fail;
 		}
 
-		usb_fill_bulk_urb(slot->urb, ctx->udev,
-				  usb_rcvbulkpipe(ctx->udev, ctx->bulk_in_addr),
-				  slot->buf, ESP_USB_MAX_XFER,
-				  esp_usb_rx_complete, slot);
-		usb_anchor_urb(slot->urb, &ctx->rx_anchor);
-		ret = usb_submit_urb(slot->urb, GFP_KERNEL);
-		if (ret) {
-			usb_unanchor_urb(slot->urb);
+		ret = esp_usb_submit_rx(slot);
+		if (ret)
 			goto fail;
-		}
 	}
 
 	spin_lock_irqsave(&ctx->rx_lock, flags);
@@ -1057,6 +1182,7 @@ static int esp_usb_rearm_rx(struct esp_usb_context *ctx)
 		ctx->rx_stream_len = 0;
 		ctx->rx_pad_expected = false;
 		WRITE_ONCE(ctx->rx_rearming, false);
+		schedule_delayed_work(&ctx->rx_work, 0);
 	}
 	spin_unlock_irqrestore(&ctx->rx_lock, flags);
 	if (ret)
@@ -1102,10 +1228,24 @@ static void esp_usb_quiesce(struct esp_usb_context *ctx, bool disconnect)
 	wait_event(ctx->tx_drain_wait, !atomic_read(&ctx->tx_inflight));
 	spin_lock_irqsave(&ctx->tx_state_lock, flags);
 	spin_unlock_irqrestore(&ctx->tx_state_lock, flags);
-	for (i = 0; i < MAX_PRIORITY_QUEUES; i++)
-		skb_queue_purge(&ctx->tx_queue[i]);
+	for (i = 0; i < MAX_PRIORITY_QUEUES; i++) {
+		struct sk_buff *skb;
+
+		while ((skb = skb_dequeue(&ctx->tx_queue[i])) != NULL) {
+#if TEST_RAW_TP
+			if (ctx->adapter && esp_usb_skb_if_type(skb) == ESP_TEST_IF)
+				esp_raw_tp_tx_failed_run(ctx->adapter, esp_raw_tp_skb_run_id(skb), 1);
+#endif
+			dev_kfree_skb_any(skb);
+		}
+	}
 
 	mutex_lock(&ctx->rx_rearm_lock);
+	spin_lock_irqsave(&ctx->rx_lock, flags);
+	WRITE_ONCE(ctx->rx_rearming, true);
+	ctx->rx_stopping = true;
+	spin_unlock_irqrestore(&ctx->rx_lock, flags);
+	cancel_delayed_work_sync(&ctx->rx_work);
 	for (i = 0; i < ESP_USB_RX_URBS; i++)
 		if (ctx->rx_slot[i].urb)
 			usb_kill_urb(ctx->rx_slot[i].urb);
@@ -1202,7 +1342,7 @@ static int esp_usb_recover_transport(struct esp_adapter *adapter)
 
 	/* READY replay publishes a fresh boot TLV asynchronously. Return zero so
 	 * the common recovery state machine waits for that event. */
-	return esp_usb_vendor_request(ctx, ESP_USB_VENDOR_REQ_READY_REPLAY);
+	return esp_usb_vendor_request(ctx, ESP_USB_VENDOR_REQ_READY_REPLAY, 0);
 }
 
 static void esp_usb_flush_if_traffic(struct esp_adapter *adapter, u8 if_type)
@@ -1322,9 +1462,15 @@ static void esp_usb_quiesce_context(struct esp_usb_context *ctx)
 /* Called only once every adapter-qualified dispatch has left the binding. */
 static void esp_usb_free_context(struct esp_usb_context *ctx)
 {
+	int i;
+
 	if (!ctx)
 		return;
 	esp_usb_free_rx_slots(ctx);
+	for (i = 0; i < ESP_USB_TX_URBS; i++) {
+		usb_free_urb(ctx->tx_slot[i].urb);
+		kfree(ctx->tx_slot[i].batch_buf);
+	}
 	if (ctx->tx_wq)
 		destroy_workqueue(ctx->tx_wq);
 	kfree(ctx->rx_stream);
@@ -1400,6 +1546,7 @@ static int esp_usb_probe(struct usb_interface *intf,
 	atomic_set(&ctx->hci_tx_inflight, 0);
 	atomic_set(&ctx->stateful_fail_force, 0);
 	INIT_WORK(&ctx->tx_work, esp_usb_tx_work);
+	INIT_DELAYED_WORK(&ctx->rx_work, esp_usb_rx_work);
 	INIT_WORK(&ctx->stateful_fail_work, esp_usb_stateful_fail_work);
 	INIT_WORK(&ctx->cmd_fail_work, esp_usb_cmd_fail_work);
 
@@ -1446,6 +1593,19 @@ static int esp_usb_probe(struct usb_interface *intf,
 		goto fail;
 	}
 
+	for (ret = 0; ret < ESP_USB_TX_URBS; ret++) {
+		ctx->tx_slot[ret].ctx = ctx;
+		/* Optional bounded HS aggregation storage. OOM preserves the
+		 * single-frame zero-copy path rather than failing the binding. */
+		if (ctx->high_speed)
+			ctx->tx_slot[ret].batch_buf = kmalloc(ESP_USB_TX_BATCH_BYTES, GFP_KERNEL);
+		ctx->tx_slot[ret].urb = usb_alloc_urb(0, GFP_KERNEL);
+		if (!ctx->tx_slot[ret].urb) {
+			ret = -ENOMEM;
+			goto fail;
+		}
+	}
+
 	ret = esp_usb_find_endpoints(ctx);
 	if (ret)
 		goto fail;
@@ -1471,7 +1631,11 @@ static int esp_usb_probe(struct usb_interface *intf,
 		goto fail_bound;
 
 
-	ret = esp_usb_vendor_request(ctx, ESP_USB_VENDOR_REQ_READY_REPLAY);
+	/* A previous binding may have been unbound with a bulk-OUT URB cut
+	 * mid-record and no USB detach. Nothing is sent on bulk OUT before
+	 * the READY event, so firmware can drop its stale partial tail. */
+	ret = esp_usb_vendor_request(ctx, ESP_USB_VENDOR_REQ_READY_REPLAY,
+				     ESP_USB_READY_REPLAY_RESYNC_RX);
 	if (ret)
 		dev_dbg(&intf->dev,
 			"USB READY replay request unavailable at probe: %d\n", ret);
@@ -1528,7 +1692,7 @@ static struct usb_driver esp_usb_driver = {
 
 static int esp_usb_shutdown(void *context)
 {
-	return esp_usb_vendor_request(context, ESP_USB_VENDOR_REQ_SOFT_RESET);
+	return esp_usb_vendor_request(context, ESP_USB_VENDOR_REQ_SOFT_RESET, 0);
 }
 
 static int esp_usb_reset_target(struct esp_adapter *adapter, u32 attempt_id)

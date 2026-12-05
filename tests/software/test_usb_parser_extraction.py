@@ -49,8 +49,8 @@ class UsbParserExtractionTests(unittest.TestCase):
 
     def test_kernel_path_invokes_parser(self):
         data = (ROOT / "host/usb/esp_usb.c").read_text()
-        self.assertIn("esp_usb_parse_stream_locked(ctx, &stream_loss)", data)
-        self.assertIn("esp_usb_ingest_stream(", data)
+        worker = module.extract_typed_function(data, "esp_usb_rx_work", "void")
+        self.assertIn("esp_usb_parse_stream_locked(ctx, &stream_loss)", worker)
 
 
 if __name__ == "__main__":
