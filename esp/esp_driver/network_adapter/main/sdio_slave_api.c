@@ -24,6 +24,7 @@
 #include "driver/gpio.h"
 #include <rom/rtc.h>
 #include "esp_log.h"
+#include "esp_system.h"
 #include "interface.h"
 #include "esp.h"
 #include "sdio_slave_api.h"
@@ -77,12 +78,14 @@ extern SemaphoreHandle_t wakeup_sem;
  * Reset blocks new submissions, lets IDF send_flush_data() unwind the
  * in-flight transmitter, then drains leftover tokens.
  */
+#define SDIO_CTRL_RX_DESCRIPTOR_FAULT (1u << 31)
 static volatile uint32_t s_sdio_host_events;
 static portMUX_TYPE s_sdio_evt_mux = portMUX_INITIALIZER_UNLOCKED;
 static volatile bool s_sdio_ctrl_stop;
 static volatile TaskHandle_t s_sdio_ctrl_task;
 static portMUX_TYPE s_sdio_tx_mux = portMUX_INITIALIZER_UNLOCKED;
 static volatile bool s_sdio_tx_blocked;
+static bool s_sdio_rx_fault_pending;
 static volatile int s_sdio_tx_inflight;
 static volatile bool s_sdio_tx_wait_idle;
 static SemaphoreHandle_t s_sdio_tx_idle;
@@ -287,7 +290,7 @@ static esp_err_t sdio_reset_hw_internal(bool restart_link)
         goto fail;
 
     portENTER_CRITICAL(&s_sdio_tx_mux);
-    s_sdio_tx_blocked = false;
+    s_sdio_tx_blocked = s_sdio_rx_fault_pending;
     portEXIT_CRITICAL(&s_sdio_tx_mux);
 
     if (dropped_e2h_tokens) {
@@ -311,6 +314,13 @@ fail:
 
 static void sdio_process_host_bits(uint32_t bits)
 {
+    if (bits & SDIO_CTRL_RX_DESCRIPTOR_FAULT) {
+        if_handle_g.state = DEACTIVE;
+        esp_err_t ret = sdio_reset_hw_internal(false);
+        ESP_LOGE(TAG, "SDIO RX descriptor fault; restarting (quiesce ret=0x%x)", ret);
+        esp_restart();
+    }
+
     if (bits & (1u << ESP_CLOSE_DATA_PATH)) {
         /* A host without DT-controlled EN uses CLOSE as its reboot
          * command. Acknowledge the exact generation through the
@@ -392,7 +402,7 @@ IRAM_ATTR static void event_cb(uint8_t val)
     BaseType_t hp_task = pdFALSE;
     TaskHandle_t task;
 
-    if (val >= 32)
+    if (val >= 8)
         return;
 
     portENTER_CRITICAL_ISR(&s_sdio_evt_mux);
@@ -415,8 +425,21 @@ static void sdio_free_rx_buffers(void)
     }
 }
 
+/* Borrow only for synchronous non-RCP writes. The RCP bounce remains
+ * independent because a timed-out descriptor can retain DMA ownership. */
+void sdio_share_tx_scratch(uint8_t *buffer, size_t size)
+{
+    if (context.priv == buffer)
+        return;
+    if (buffer && size >= SDIO_SMALL_TX_BOUNCE_SIZE &&
+        esp_ptr_dma_capable(buffer) && IS_SDIO_DMA_ALIGNED(buffer))
+        context.priv = buffer;
+}
+
 static void sdio_free_small_tx_buffer(void)
 {
+    /* send_task owns the borrowed storage; never free it here. */
+    context.priv = NULL;
 #ifdef CONFIG_ESP_HOSTED_RCP
     if (s_small_tx_dma_buf) {
         heap_caps_free(s_small_tx_dma_buf);
@@ -483,12 +506,35 @@ static void sdio_ctrl_teardown(void)
     sdio_ctrl_delete_sync();
 }
 
+/* The pinned IDF rejects invalid/already-loaded descriptors, not a
+ * stopped link. A real missing descriptor corrupts credit accounting.
+ * Latch the fault and let the control worker serialize fatal quiesce
+ * with any power-save reset already in progress. */
+static void sdio_rx_descriptor_fault(void)
+{
+    TaskHandle_t task;
+
+    portENTER_CRITICAL(&s_sdio_tx_mux);
+    s_sdio_rx_fault_pending = true;
+    s_sdio_tx_blocked = true;
+    portEXIT_CRITICAL(&s_sdio_tx_mux);
+
+    portENTER_CRITICAL(&s_sdio_evt_mux);
+    s_sdio_host_events |= SDIO_CTRL_RX_DESCRIPTOR_FAULT;
+    portEXIT_CRITICAL(&s_sdio_evt_mux);
+
+    task = s_sdio_ctrl_task;
+    if (task && !s_sdio_ctrl_stop)
+        xTaskNotifyGive(task);
+}
+
 static void sdio_read_done(void *handle)
 {
     esp_err_t ret;
 
     if (!handle) {
         ESP_LOGE(TAG, "SDIO_H2E_RELOAD_ERROR: null RX buffer handle");
+        sdio_rx_descriptor_fault();
         return;
     }
 
@@ -496,6 +542,7 @@ static void sdio_read_done(void *handle)
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "SDIO_H2E_RELOAD_ERROR: handle=%p ret=0x%x",
                  handle, ret);
+        sdio_rx_descriptor_fault();
     }
 }
 
@@ -567,6 +614,7 @@ static interface_handle_t * sdio_init(void)
     };
 
     s_sdio_ctrl_stop = false;
+    s_sdio_rx_fault_pending = false;
     s_sdio_tx_blocked = false;
     s_sdio_tx_inflight = 0;
     s_sdio_tx_wait_idle = false;
@@ -742,6 +790,7 @@ static int32_t sdio_write(interface_handle_t *handle, interface_buffer_handle_t 
     uint16_t wire_offset = 0;
     struct esp_payload_header *header = NULL;
     bool free_sendbuf = false;
+    uint8_t *sync_scratch = context.priv;
 
     if (!handle || !buf_handle) {
         ESP_LOGE(TAG, "Invalid arguments");
@@ -792,9 +841,9 @@ static int32_t sdio_write(interface_handle_t *handle, interface_buffer_handle_t 
         sendbuf = (uint8_t *)buf_handle->payload - sizeof(struct esp_payload_header) - align_padding;
         if (!esp_ptr_dma_capable(sendbuf) || !IS_SDIO_DMA_ALIGNED(sendbuf)) {
             align_padding = 0;
-            if (s_small_tx_dma_buf &&
+            if (sync_scratch &&
                 buf_handle->payload_len + offset <= SDIO_SMALL_TX_BOUNCE_SIZE) {
-                sendbuf = s_small_tx_dma_buf;
+                sendbuf = sync_scratch;
                 memcpy(sendbuf + offset, buf_handle->payload,
                        buf_handle->payload_len);
             } else {
@@ -813,14 +862,13 @@ static int32_t sdio_write(interface_handle_t *handle, interface_buffer_handle_t 
                 free_sendbuf = true;
             }
         }
-    } else if (s_small_tx_dma_buf &&
+    } else if (sync_scratch &&
                buf_handle->payload_len + offset <= SDIO_SMALL_TX_BOUNCE_SIZE) {
         /*
-         * SDIO E2H is serialized, so the small bounce can also carry HCI,
-         * command/control and other short non-Wi-Fi packets. This removes the
-         * remaining hot-path DMA malloc/free churn seen during RCP soak tests.
+         * The sole send_task serializes synchronous single-frame writes
+         * with aggregate writes. Do not use the RCP timeout bounce here.
          */
-        sendbuf = s_small_tx_dma_buf;
+        sendbuf = sync_scratch;
         memcpy(sendbuf + offset, buf_handle->payload, buf_handle->payload_len);
     } else {
         sendbuf = heap_caps_malloc(buf_handle->payload_len + offset, MALLOC_CAP_DMA);

@@ -498,7 +498,7 @@ static void raw_tp_timer_func(void *arg)
 static void raw_tp_tx_task(void *pvParameters)
 {
     uint32_t my_gen = (uint32_t)(uintptr_t)pvParameters;
-#if CONFIG_ESP_SPI_HOST_INTERFACE || CONFIG_ESP_SPI_HD_HOST_INTERFACE
+#if CONFIG_ESP_SPI_HOST_INTERFACE || CONFIG_ESP_SPI_HD_HOST_INTERFACE || CONFIG_ESP_SDIO_HOST_INTERFACE
     TickType_t last_idle_window = xTaskGetTickCount();
 #endif
 
@@ -587,6 +587,15 @@ static void raw_tp_tx_task(void *pvParameters)
 #if CONFIG_ESP_SPI_HOST_INTERFACE || CONFIG_ESP_SPI_HD_HOST_INTERFACE
         /* The queue owns the frame; do not block with producer ownership. */
         esp_hosted_spi_idle_window(&last_idle_window);
+#elif CONFIG_ESP_SDIO_HOST_INTERFACE
+        /* A continuously runnable raw producer can starve the idle task on
+         * single-core SDIO targets. Allow one idle tick at a bounded
+         * interval after queue ownership has transferred. */
+        TickType_t now = xTaskGetTickCount();
+        if ((TickType_t)(now - last_idle_window) >= pdMS_TO_TICKS(100)) {
+            vTaskDelay(1);
+            last_idle_window = xTaskGetTickCount();
+        }
 #endif
     }
 

@@ -1315,6 +1315,25 @@ static void free_tx_buf_handle(interface_buffer_handle_t *buf_handle)
     }
 }
 
+/* SDIO block-mode transfers avoid a separate byte-mode tail request.
+ * Only pad bulk low-priority aggregates, and only within existing storage.
+ * The host parser accepts zero-filled trailing space; per-frame lengths,
+ * offsets and wire-header layout are not changed.
+ */
+static inline uint16_t sdio_pad_tx_aggregate(uint8_t *buf, uint16_t len,
+                                            uint32_t capacity)
+{
+    enum { block_size = 512, min_aggregate = 2048, max_pad = block_size / 2 };
+    uint16_t pad = (block_size - (len % block_size)) % block_size;
+
+    if (len >= min_aggregate && pad && pad <= max_pad &&
+        (uint32_t)len + pad <= capacity) {
+        memset(buf + len, 0, pad);
+        len += pad;
+    }
+    return len;
+}
+
 static void process_low_prio_tx_packets(uint16_t queued, uint8_t *aggr_buf)
 {
     interface_buffer_handle_t buf_handle = {0};
@@ -1446,6 +1465,8 @@ static void process_low_prio_tx_packets(uint16_t queued, uint8_t *aggr_buf)
 
     if (aggr_len) {
         if (if_context && if_context->if_ops && if_context->if_ops->write) {
+            aggr_len = sdio_pad_tx_aggregate(aggr_buf, aggr_len,
+                                             SDIO_TX_AGGR_SIZE);
             int32_t ret = sdio_write_aggr(if_handle, aggr_buf, aggr_len);
 
             if (raw_tp_frames) {
@@ -1513,6 +1534,11 @@ void send_task(void* pvParameters)
 #endif
 
     while (1) {
+#if CONFIG_ESP_SDIO_HOST_INTERFACE
+        /* The send task owns this buffer for its lifetime. Re-publish
+         * after a transport reinit; the unchanged-pointer path is cheap. */
+        sdio_share_tx_scratch(sdio_aggr_buf, SDIO_TX_AGGR_SIZE);
+#endif
 #if CONFIG_ESP_SPI_HOST_INTERFACE || CONFIG_ESP_SPI_HD_HOST_INTERFACE
         esp_hosted_spi_idle_window(&last_idle_window);
 #endif
@@ -1826,7 +1852,15 @@ int event_handler(uint8_t val)
     switch (val) {
 
     case ESP_OPEN_DATA_PATH:
-
+#if CONFIG_ESP_SDIO_HOST_INTERFACE
+        /* OPEN can arrive before if_handle is published by the SDIO init. */
+        datapath = 1;
+        if (if_handle)
+            if_handle->state = ACTIVE;
+        ESP_EARLY_LOGI(TAG, "Start Data Path");
+        if (init_sem)
+            xSemaphoreGive(init_sem);
+#else
         if (if_handle) {
             if_handle->state = ACTIVE;
             datapath = 1;
@@ -1838,6 +1872,7 @@ int event_handler(uint8_t val)
         } else {
             ESP_EARLY_LOGI(TAG, "Failed to Start Data Path");
         }
+#endif
         break;
 
     case ESP_CLOSE_DATA_PATH:
@@ -1969,6 +2004,12 @@ void app_main()
         return;
     }
 
+#if CONFIG_ESP_SDIO_HOST_INTERFACE
+    /* Apply OPEN latched before the SDIO handle became available. */
+    if (datapath)
+        if_handle->state = ACTIVE;
+#endif
+
 #if !CONFIG_ESP_SPI_HOST_INTERFACE
     /* SPI boot readiness is synchronized in hardware via spi_post_setup_cb(),
      * which asserts HANDSHAKE and DATA_READY only after the boot-up event DMA
@@ -1979,6 +2020,13 @@ void app_main()
 
     for (prio_q_idx = 0; prio_q_idx < MAX_PRIORITY_QUEUES; prio_q_idx++) {
         unsigned int depth = TO_HOST_QUEUE_SIZE;
+#if CONFIG_ESP_SDIO_HOST_INTERFACE
+        /* Limit bulk backlog ownership independently of control and HCI.
+         * Four fewer entries retain ample aggregate headroom while bounding
+         * the maximum number of simultaneously owned payload buffers. */
+        if (prio_q_idx == PRIO_Q_LOW)
+            depth -= 4;
+#endif
 #if CONFIG_ESP_SPI_HD_HOST_INTERFACE && CONFIG_IDF_TARGET_ESP32C2
         /* A 20-frame bulk backlog can consume ~30 KiB on C2 before
          * the HD TX pool. Bound only the data queue; preserve control

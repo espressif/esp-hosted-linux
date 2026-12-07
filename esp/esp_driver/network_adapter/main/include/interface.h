@@ -23,6 +23,7 @@
 #define ESP_BOOTUP_EVENT_BUF_SIZE    256
 
 #include "esp_err.h"
+#include <stddef.h>
 
 #include "adapter.h"
 
@@ -129,6 +130,8 @@ interface_context_t * interface_insert_driver(int (*callback)(uint8_t val));
 int interface_remove_driver();
 /*void generate_startup_event(uint8_t cap);*/
 #ifdef CONFIG_ESP_SDIO_HOST_INTERFACE
+/* Sole send_task owns this synchronous aggregate storage. */
+void sdio_share_tx_scratch(uint8_t *buffer, size_t size);
 int32_t sdio_write_aggr(interface_handle_t *handle, uint8_t *payload,
                         uint16_t payload_len);
 #endif
