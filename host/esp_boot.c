@@ -136,10 +136,40 @@ int esp_parse_boot_metadata(struct esp_adapter *adapter,
 		return -EPROTO;
 	}
 
-	if (!adapter->if_ops || !(meta->capabilities & adapter->if_ops->wlan_cap)) {
-		esp_adapter_err(adapter, "Firmware lacks WLAN capability for %s (0x%x)\n",
-				adapter->if_ops ? adapter->if_ops->name : "unknown transport",
-				meta->capabilities);
+	if (!adapter->if_ops) {
+		esp_adapter_err(adapter, "BOOT has no transport operations\n");
+		return -EPROTO;
+	}
+	/* A new image explicitly identifies its physical bus. Old images
+	 * still require the matching WLAN capability. Never let an explicit
+	 * contradictory bus receipt pass through the legacy path. */
+	if (meta->ext_capabilities & ESP_EXT_CAP_TRANSPORT_MASK) {
+		u32 expected;
+
+		switch (adapter->if_ops->wlan_cap) {
+		case ESP_WLAN_SPI_SUPPORT:
+			expected = ESP_EXT_CAP_TRANSPORT_SPI;
+			break;
+		case ESP_WLAN_SDIO_SUPPORT:
+			expected = ESP_EXT_CAP_TRANSPORT_SDIO;
+			break;
+		case ESP_WLAN_USB_SUPPORT:
+			expected = ESP_EXT_CAP_TRANSPORT_USB;
+			break;
+		default:
+			esp_adapter_err(adapter, "BOOT unknown host transport capability 0x%x\n",
+					adapter->if_ops->wlan_cap);
+			return -EPROTO;
+		}
+		if ((meta->ext_capabilities & ESP_EXT_CAP_TRANSPORT_MASK) != expected) {
+			esp_adapter_err(adapter, "BOOT transport mismatch for %s: expected 0x%x reported 0x%x\n",
+					adapter->if_ops->name, expected,
+					meta->ext_capabilities & ESP_EXT_CAP_TRANSPORT_MASK);
+			return -EPROTO;
+		}
+	} else if (!(meta->capabilities & adapter->if_ops->wlan_cap)) {
+		esp_adapter_err(adapter, "Firmware lacks transport capability for %s (0x%x)\n",
+				adapter->if_ops->name, meta->capabilities);
 		return -EPROTO;
 	}
 

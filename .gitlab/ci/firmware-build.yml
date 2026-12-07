@@ -7,7 +7,7 @@
   tags:
     - build
   script:
-    - .gitlab/ci/scripts/build-firmware.sh "${IDF_TARGET}" "${TRANSPORT}"
+    - .gitlab/ci/scripts/build-firmware.sh "${IDF_TARGET}" "${TRANSPORT}" "${RADIO_PROFILE:-}"
   artifacts:
     when: always
     expire_in: 7 days
@@ -16,13 +16,15 @@
   rules:
     - if: '$CI_PIPELINE_SOURCE == "schedule"'
     - if: '$CI_PIPELINE_SOURCE == "web"'
-    - changes:
+    - changes: &firmware_changes
         - esp/esp_driver/network_adapter/**/*
         - host/include/esp_spi_hd_wire.h
         - esp/esp_driver/setup.sh
         - esp/esp_driver/setup.ps1
+        - esp/esp_driver/lib/idf-openthread-custom-rcp-v6.1.patch
         - .gitlab/ci/firmware-build.yml
         - .gitlab/ci/scripts/build-firmware.sh
+        - tests/software/radio_firmware_profiles.py
         - .gitlab-ci.yml
 
 firmware:
@@ -50,3 +52,76 @@ firmware:c5-sdio:
     IDF_TARGET: "esp32c5"
     TRANSPORT: "sdio"
   allow_failure: true
+
+# Ordinary change-triggered pipelines run only the representative subset.
+# Scheduled and manually started pipelines run the full matrix instead.
+.firmware_radio_smoke:
+  extends: .firmware_build
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" || $CI_PIPELINE_SOURCE == "web"'
+      when: never
+    - changes: *firmware_changes
+
+.firmware_radio_full:
+  extends: .firmware_build
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" || $CI_PIPELINE_SOURCE == "web"'
+    - when: never
+
+# Representative route coverage, including intended compile-time rejections.
+firmware:radio-profiles:
+  extends: .firmware_radio_smoke
+  parallel:
+    matrix:
+      - IDF_TARGET: ["esp32","esp32s3"]
+        TRANSPORT: ["spi"]
+        RADIO_PROFILE: ["wifi-bt-4wire"]
+      - IDF_TARGET: ["esp32c3","esp32c61"]
+        TRANSPORT: ["spi"]
+        RADIO_PROFILE: ["hosted-bt-only"]
+      - IDF_TARGET: ["esp32c2"]
+        TRANSPORT: ["spi"]
+        RADIO_PROFILE: ["wifi-bt-2wire","invalid-bt-4wire"]
+      - IDF_TARGET: ["esp32c6"]
+        TRANSPORT: ["sdio"]
+        RADIO_PROFILE: ["wifi-thread-uart","thread-uart-only","hosted-rcp-only","wifi-separated-4wire","wifi-bt-uart-hosted-rcp","wifi-hosted-bt-thread-uart","invalid-thread-pins","invalid-shared-uart"]
+      - IDF_TARGET: ["esp32s31"]
+        TRANSPORT: ["usb"]
+        RADIO_PROFILE: ["wifi-thread-uart","thread-uart-only","hosted-rcp-only","wifi-separated-4wire","wifi-bt-uart-hosted-rcp","wifi-hosted-bt-thread-uart","invalid-thread-pins","invalid-shared-uart"]
+
+# Preserve C5 SDIO's existing advisory status, including radio profiles.
+firmware:radio-profiles:c5-sdio:
+  extends: .firmware_radio_smoke
+  allow_failure: true
+  parallel:
+    matrix:
+      - IDF_TARGET: ["esp32c5"]
+        TRANSPORT: ["sdio"]
+        RADIO_PROFILE: ["wifi-thread-uart","thread-uart-only","hosted-rcp-only","wifi-separated-4wire","wifi-bt-uart-hosted-rcp","wifi-hosted-bt-thread-uart","invalid-thread-pins","invalid-shared-uart"]
+
+# Full radio-profile coverage (superset of the smoke matrix).
+firmware:radio-profiles:full:
+  extends: .firmware_radio_full
+  parallel:
+    matrix:
+      - IDF_TARGET: ["esp32","esp32c3","esp32s3","esp32c61"]
+        TRANSPORT: ["spi"]
+        RADIO_PROFILE: ["wifi-hosted-bt","wifi-bt-2wire","wifi-bt-4wire","hosted-bt-only","bt-uart-only"]
+      - IDF_TARGET: ["esp32c2"]
+        TRANSPORT: ["spi"]
+        RADIO_PROFILE: ["wifi-hosted-bt","wifi-bt-2wire","hosted-bt-only","bt-uart-only","invalid-bt-4wire"]
+      - IDF_TARGET: ["esp32c6"]
+        TRANSPORT: ["sdio"]
+        RADIO_PROFILE: ["wifi-hosted-bt","wifi-bt-2wire","wifi-bt-4wire","hosted-bt-only","bt-uart-only","wifi-hosted-rcp","hosted-rcp-only","wifi-thread-uart","thread-uart-only","wifi-hosted-radios","wifi-separated-2wire","wifi-separated-4wire","wifi-bt-uart-hosted-rcp","wifi-hosted-bt-thread-uart","invalid-thread-pins","invalid-shared-uart"]
+      - IDF_TARGET: ["esp32s31"]
+        TRANSPORT: ["usb","spi","spi_hd"]
+        RADIO_PROFILE: ["wifi-hosted-bt","wifi-bt-2wire","wifi-bt-4wire","hosted-bt-only","bt-uart-only","wifi-hosted-rcp","hosted-rcp-only","wifi-thread-uart","thread-uart-only","wifi-hosted-radios","wifi-separated-2wire","wifi-separated-4wire","wifi-bt-uart-hosted-rcp","wifi-hosted-bt-thread-uart","invalid-thread-pins","invalid-shared-uart"]
+
+firmware:radio-profiles:full:c5-sdio:
+  extends: .firmware_radio_full
+  allow_failure: true
+  parallel:
+    matrix:
+      - IDF_TARGET: ["esp32c5"]
+        TRANSPORT: ["sdio"]
+        RADIO_PROFILE: ["wifi-hosted-bt","wifi-bt-2wire","wifi-bt-4wire","hosted-bt-only","bt-uart-only","wifi-hosted-rcp","hosted-rcp-only","wifi-thread-uart","thread-uart-only","wifi-hosted-radios","wifi-separated-2wire","wifi-separated-4wire","wifi-bt-uart-hosted-rcp","wifi-hosted-bt-thread-uart","invalid-thread-pins","invalid-shared-uart"]

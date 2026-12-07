@@ -4,7 +4,7 @@ For hosted Bluetooth, ESP-Hosted-Linux registers a standard Linux HCI controller
 
 ## HCI over ESP-Hosted
 
-Hosted Bluetooth is a runtime-selectable secondary service. Wi-Fi remains available regardless of the Bluetooth selection.
+Hosted Bluetooth is a runtime-selectable service. Wi-Fi remains available regardless of the Bluetooth selection when it is enabled in firmware. For a Bluetooth-only image, disable **Enable Wi-Fi over ESP-Hosted** under **Example Configuration**; the host registers HCI without a WLAN interface.
 
 Request Bluetooth while loading the module:
 
@@ -20,7 +20,7 @@ echo bt | sudo tee /sys/module/esp32_usb/parameters/radio_service
 cat /sys/module/esp32_usb/parameters/radio_service_active
 ```
 
-Use the module for the selected transport: `esp32_sdio`, `esp32_spi` (FD or HD) or `esp32_usb`. Once firmware confirms the service, the driver registers an HCI controller with the Linux Bluetooth stack. With multiple adapters, use the intended binding's `esp_hosted_radio_service` and `esp_hosted_radio_service_active` files rather than the global runtime parameter; see [Multi-adapter operation](multi-adapter.md).
+Use the module for the selected transport: `esp32_sdio`, `esp32_spi` (FD or HD) or `esp32_usb`. Once firmware confirms the service, the driver registers an HCI controller with the Linux Bluetooth stack. Before powering it on, wait for the controller to appear and the per-device `esp_hosted_radio_service_status` to report `status=applied`. With multiple adapters, use the intended binding's `esp_hosted_radio_service` and `esp_hosted_radio_service_active` files rather than the global runtime parameter; see [Multi-adapter operation](multi-adapter.md).
 
 ESP32 and ESP32-S31 provide BR/EDR + BLE dual-mode HCI. The other Bluetooth-capable targets in the supported-hardware table provide BLE HCI.
 

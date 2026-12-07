@@ -1000,7 +1000,6 @@ struct wireless_dev *esp_cfg80211_add_iface(struct wiphy *wiphy,
 	if (!ndev)
 		return ERR_PTR(-ENOMEM);
 
-	set_bit(ESP_DRIVER_ACTIVE, &esp_dev->adapter->state_flags);
 	esp_wdev = netdev_priv(ndev);
 
 	ndev->ieee80211_ptr = &esp_wdev->wdev;
@@ -1054,7 +1053,6 @@ free_and_return:
 		cmd_deinit_interface(esp_wdev);
 	if (esp_wdev->adapter->priv[esp_nw_if_num] == esp_wdev)
 		esp_wdev->adapter->priv[esp_nw_if_num] = NULL;
-	clear_bit(ESP_DRIVER_ACTIVE, &esp_wdev->adapter->state_flags);
 	esp_mlme_cancel(esp_wdev);
 	dev_net_set(ndev, NULL);
 	free_netdev(ndev);

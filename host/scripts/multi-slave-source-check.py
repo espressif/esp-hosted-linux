@@ -629,20 +629,20 @@ def main() -> int:
             "if (READ_ONCE(adapter->host_sleep))" in src["sdio"],
             "SDIO suspended TX worker is polling or missing a wake boundary", errors)
     # A secondary-radio-only firmware is allowed to have no Wi-Fi station.
-    # The OTA command helpers are station-based and must fail cleanly instead
-    # of dereferencing a NULL priv during BOOT or concurrent physical unbind.
+    # Management commands use the adapter-owned pool and retain unbind fencing.
     ota_start = re.search(
         r"(?s)int esp_start_ota\([^;{}]*\)\s*\{(.*?)\n\}",
         src["ota"],
     )
     ota_body = ota_start.group(1) if ota_start else ""
     require("OTA",
-            "READ_ONCE(adapter->priv[ESP_STA_NW_IF])" in ota_body and
-            "return -ENODEV;" in ota_body and
+            "ESP_DRIVER_UNLOADING" in ota_body and
             "ESP_TRANSPORT_REMOVING" in ota_body and
-            ota_body.find("READ_ONCE(adapter->priv[ESP_STA_NW_IF])") <
-            ota_body.find("cmd_process_ota_start("),
-            "OTA may dereference an absent station channel or unbound slave",
+            "adapter->priv" not in ota_body and
+            all(f"cmd_process_ota_{stage}(adapter" in ota_body
+                for stage in ("start", "write", "end")) and
+            "esp_ota_finish_or_recover(adapter, ret)" in ota_body,
+            "OTA may depend on an absent station channel or unbound slave",
             errors)
 
     # Version writes during BOOT and reads from sysfs/debugfs/unbind

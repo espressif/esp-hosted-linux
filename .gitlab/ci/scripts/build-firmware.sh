@@ -3,6 +3,7 @@ set -euo pipefail
 
 IDF_TARGET="${1:?Usage: build-firmware.sh <idf-target> <sdio|spi|spi_hd|usb>}"
 TRANSPORT="${2:?Usage: build-firmware.sh <idf-target> <sdio|spi|spi_hd|usb>}"
+PROFILE="${3:-}"
 
 [[ "$TRANSPORT" == "sdio" || "$TRANSPORT" == "spi" || "$TRANSPORT" == "spi_hd" || "$TRANSPORT" == "usb" ]] || {
     echo "ERROR: transport must be sdio, spi, spi_hd or usb" >&2
@@ -27,6 +28,13 @@ PROJECT_ROOT="${CI_PROJECT_DIR:-$(pwd)}"
 DRIVER_ROOT="${PROJECT_ROOT}/esp/esp_driver"
 APP_ROOT="${DRIVER_ROOT}/network_adapter"
 ARTIFACT_DIR="${PROJECT_ROOT}/build-artifacts/firmware/${IDF_TARGET}/${TRANSPORT}"
+if [[ -n "$PROFILE" ]]; then
+    [[ "$PROFILE" =~ ^[a-z0-9-]+$ ]] || {
+        echo "ERROR: invalid firmware profile '$PROFILE'" >&2
+        exit 2
+    }
+    ARTIFACT_DIR="${ARTIFACT_DIR}/${PROFILE}"
+fi
 
 : "${IDF_PATH:?IDF_PATH is not set by firmware CI image}"
 
@@ -51,6 +59,21 @@ if ! git -C "$IDF_PATH" apply --reverse --check \
         "${DRIVER_ROOT}/lib/rom.patch"; then
     echo "ERROR: ESP-Hosted ROM patch is not applied in the firmware CI image"
     exit 1
+fi
+
+# The Hosted OpenThread RCP backend needs the custom RCP transport. The pinned
+# IDF lacks it and the CI image carries only rom.patch, so apply the same
+# backport setup.sh uses. Skip it when the IDF already provides the transport.
+CUSTOM_RCP_PATCH="${DRIVER_ROOT}/lib/idf-openthread-custom-rcp-v6.1.patch"
+if grep -q "config OPENTHREAD_RCP_CUSTOM" "$IDF_PATH/components/openthread/Kconfig"; then
+    echo "ESP-IDF provides the OpenThread custom RCP transport"
+else
+    git -C "$IDF_PATH" apply --recount --check "$CUSTOM_RCP_PATCH" || {
+        echo "ERROR: OpenThread custom RCP patch does not apply to the firmware CI image" >&2
+        exit 1
+    }
+    git -C "$IDF_PATH" apply --recount "$CUSTOM_RCP_PATCH"
+    echo "Applied OpenThread custom RCP patch"
 fi
 
 echo "ESP-IDF image validation passed"
@@ -143,6 +166,11 @@ elif [[ "$TRANSPORT" == "usb" ]]; then
     SDK_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.esp32s31;sdkconfig.defaults.esp32s31_usb"
 fi
 
+if [[ -n "$PROFILE" ]]; then
+    python3 "${PROJECT_ROOT}/tests/software/radio_firmware_profiles.py" write "$IDF_TARGET" "$TRANSPORT" "$PROFILE" > sdkconfig.radio-profile
+    SDK_DEFAULTS="${SDK_DEFAULTS};sdkconfig.radio-profile"
+fi
+
 printf '%s\n' \
     "=== ESP firmware build ===" \
     "IDF          : $(idf.py --version)" \
@@ -155,11 +183,41 @@ idf.py "${IDF_PREVIEW_ARGS[@]}" \
     -D "SDKCONFIG_DEFAULTS=${SDK_DEFAULTS}" \
     set-target "$IDF_TARGET"
 
+# Negative profiles must reach the actual compiler and fail the intended
+# pin/controller assertion, not pass because dependency setup failed.
+if [[ "$PROFILE" == invalid-* ]]; then
+    mkdir -p "$ARTIFACT_DIR"
+    build_log="$ARTIFACT_DIR/expected-failure.log"
+    case "$PROFILE" in
+        invalid-bt-4wire) diagnostic='Bluetooth HCI UART (RTS must be a valid output GPIO|CTS must be a valid GPIO)' ;;
+        invalid-thread-pins) diagnostic='Thread RCP UART TX and RX must use different GPIOs' ;;
+        invalid-shared-uart) diagnostic='Bluetooth HCI UART and Thread RCP UART must use different UART controllers' ;;
+        *) echo "ERROR: unknown negative profile '$PROFILE'" >&2; exit 2 ;;
+    esac
+    if idf.py "${IDF_PREVIEW_ARGS[@]}" -D "SDKCONFIG_DEFAULTS=${SDK_DEFAULTS}" build >"$build_log" 2>&1; then
+        echo "ERROR: negative profile unexpectedly compiled: $PROFILE" >&2
+        exit 1
+    fi
+    tail -n 80 "$build_log"
+    python3 "${PROJECT_ROOT}/tests/software/radio_firmware_profiles.py" verify "$IDF_TARGET" "$TRANSPORT" "$PROFILE" sdkconfig
+    if ! grep -Eq "error: static assertion failed:.*${diagnostic}" "$build_log"; then
+        echo "ERROR: negative profile failed without its expected pin assertion: $PROFILE" >&2
+        exit 1
+    fi
+    cp sdkconfig "$ARTIFACT_DIR/"
+    echo "Expected compile-time rejection verified: $PROFILE"
+    exit 0
+fi
+
 idf.py "${IDF_PREVIEW_ARGS[@]}" \
     -D "SDKCONFIG_DEFAULTS=${SDK_DEFAULTS}" \
     build
 
 test -s build/network_adapter.bin
+
+if [[ -n "$PROFILE" ]]; then
+    python3 "${PROJECT_ROOT}/tests/software/radio_firmware_profiles.py" verify "$IDF_TARGET" "$TRANSPORT" "$PROFILE" sdkconfig
+fi
 
 if [[ "$TRANSPORT" == "spi_hd" ]]; then
     grep -qx "CONFIG_ESP_SPI_HD_HOST_INTERFACE=y" sdkconfig || {
@@ -196,6 +254,7 @@ print(min(apps))
 {
     echo "target=${IDF_TARGET}"
     echo "transport=${TRANSPORT}"
+    echo "profile=${PROFILE:-default}"
     echo "commit=${CI_COMMIT_SHA:-unknown}"
     echo "idf_commit=${ACTUAL_IDF_COMMIT}"
     echo "idf_version=$(idf.py --version)"

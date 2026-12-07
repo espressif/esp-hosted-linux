@@ -11,6 +11,7 @@
 #ifdef CONFIG_ESP_THREAD_RCP_UART
 
 #include "driver/uart.h"
+#include "soc/soc_caps.h"
 #include "esp_check.h"
 #include "esp_coexist.h"
 #include "esp_event.h"
@@ -20,12 +21,6 @@
 #include "esp_vfs_eventfd.h"
 
 #include "thread_rcp_uart.h"
-
-#if defined(CONFIG_BT_ENABLED) && defined(CONFIG_BT_CTRL_HCI_INTERFACE_USE_UART)
-#if CONFIG_BT_CTRL_HCI_UART_PORT == CONFIG_ESP_THREAD_RCP_UART_PORT
-#error "Bluetooth HCI UART and Thread RCP UART must use different UART ports"
-#endif
-#endif
 
 static const char *TAG = "FW_THREAD_UART";
 
@@ -52,7 +47,11 @@ esp_err_t esp_thread_rcp_uart_start(void)
                         .stop_bits = UART_STOP_BITS_1,
                         .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
                         .rx_flow_ctrl_thresh = 0,
+#if SOC_UART_LP_NUM >= 1 && CONFIG_ESP_THREAD_RCP_UART_PORT >= SOC_UART_HP_NUM
+                        .lp_source_clk = LP_UART_SCLK_XTAL_D2,
+#else
                         .source_clk = UART_SCLK_DEFAULT,
+#endif
                     },
                     .rx_pin = (gpio_num_t)CONFIG_ESP_THREAD_RCP_UART_RX_PIN,
                     .tx_pin = (gpio_num_t)CONFIG_ESP_THREAD_RCP_UART_TX_PIN,

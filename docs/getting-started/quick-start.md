@@ -41,6 +41,8 @@ For SPI and SPI-HD/QSPI, keep the default pin assignment. Use custom GPIOs only 
 
 For Bluetooth, select **Bluetooth HCI interface** under **Example Configuration** after enabling Bluetooth in ESP-IDF. Keep **ESP-Hosted transport** to carry HCI over the selected bus, or choose **Dedicated UART (H4)** and configure its pins, baud rate and flow control. See [Bluetooth](../guides/bluetooth.md).
 
+For Thread, enable IEEE 802.15.4 / Thread RCP and select Hosted transport or dedicated UART in firmware, independently of Bluetooth. Disable **Enable Wi-Fi over ESP-Hosted** if no WLAN is required. See [Thread RCP](../guides/thread-rcp.md).
+
 Build and flash using a supported ESP programming port:
 
 ```sh
@@ -80,11 +82,11 @@ The default secondary-radio selection is `none`. To enable Bluetooth or Thread a
 
 ESP-Hosted kernel drivers do not take a `resetpin=` module argument. Connect EN and the additional GPIOs according to Hardware setup. For SDIO, configure MMC power sequencing; use `espressif,full-chip-reset` only when the power-sequence provider actually toggles ESP EN. For SPI and SPI-HD/QSPI, define the control GPIOs in Device Tree. See [Porting](../porting.md) for the respective bindings.
 
-Wi-Fi is independent of the secondary-radio selection. Current firmware keeps hosted Bluetooth and Thread off until requested with `radio_service`:
+Wi-Fi, if enabled in firmware, is independent of the secondary-radio selection. Firmware keeps Hosted Bluetooth and Thread off until requested with `radio_service`:
 
 | Value | Hosted secondary services |
 |---|---|
-| `none` | none (Wi-Fi only) |
+| `none` | none (Wi-Fi if enabled) |
 | `bt` | Bluetooth HCI |
 | `154` | IEEE 802.15.4 RCP |
 | `bt+154` | Bluetooth HCI and IEEE 802.15.4 RCP |
@@ -106,7 +108,7 @@ iw dev
 ip link
 ```
 
-A successful Wi-Fi bring-up creates a `wlanX` interface. If `radio_service` includes `bt`, Linux also registers an HCI controller. If it includes `154`, the driver creates `/dev/esp_rcp0` after firmware confirms RCP activation.
+A successful Wi-Fi bring-up creates a `wlanX` interface only when Wi-Fi is enabled in firmware. If `radio_service` includes `bt`, Linux also registers an HCI controller. If it includes `154`, the driver creates `/dev/esp_rcp0` after firmware confirms RCP activation.
 
 For example, with USB:
 

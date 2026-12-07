@@ -152,8 +152,16 @@ enum ESP_EXT_CAPABILITIES {
 	ESP_EXT_CAP_RCP_AVAILABLE = (1u << 15),
 	/* Firmware can append host-provided IEs to active-scan probe requests. */
 	ESP_EXT_CAP_SCAN_IE = (1u << 16),
+	/* Physical Hosted bus, independent of WLAN service availability. */
+	ESP_EXT_CAP_TRANSPORT_SDIO = (1u << 17),
+	ESP_EXT_CAP_TRANSPORT_SPI = (1u << 18),
+	ESP_EXT_CAP_TRANSPORT_USB = (1u << 19),
 	ESP_EXT_CAP_RAW_TP_FINITE = (1u << 22),
 };
+
+#define ESP_EXT_CAP_TRANSPORT_MASK (ESP_EXT_CAP_TRANSPORT_SDIO | \
+                                    ESP_EXT_CAP_TRANSPORT_SPI | \
+                                    ESP_EXT_CAP_TRANSPORT_USB)
 
 #define ESP_EXT_CAP_RCP_ANY (ESP_EXT_CAP_RCP | ESP_EXT_CAP_RCP_AVAILABLE)
 

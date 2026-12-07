@@ -84,7 +84,7 @@ enum esp_boot_publication {
 enum adapter_flags_e {
 	ESP_CLEANUP_IN_PROGRESS,    /* Driver unloading or ESP reset */
 	ESP_CMD_INIT_DONE,          /* Cmd component is initialized with esp_commands_setup() */
-	ESP_DRIVER_ACTIVE,          /* kernel module __exit is not yet invoked */
+	ESP_DRIVER_ACTIVE,          /* Adapter command transport is active */
 	ESP_INIT_DONE,              /* Driver init done */
 	ESP_OTA_IN_PROGRESS,        /* Firmware OTA in progress */
 	ESP_DRIVER_UNLOADING,       /* module exit owns teardown; reject boot/reprobe */

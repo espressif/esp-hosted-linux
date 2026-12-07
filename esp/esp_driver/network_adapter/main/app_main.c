@@ -980,7 +980,15 @@ static uint32_t get_extended_capabilities(void)
 {
     uint32_t cap = ESP_EXT_CAP_RAW_TP_FINITE;
 
-#if CONFIG_SOC_WIFI_SUPPORTED
+#if CONFIG_ESP_SDIO_HOST_INTERFACE
+    cap |= ESP_EXT_CAP_TRANSPORT_SDIO;
+#elif CONFIG_ESP_SPI_HOST_INTERFACE || CONFIG_ESP_SPI_HD_HOST_INTERFACE
+    cap |= ESP_EXT_CAP_TRANSPORT_SPI;
+#elif CONFIG_ESP_USB_HOST_INTERFACE
+    cap |= ESP_EXT_CAP_TRANSPORT_USB;
+#endif
+
+#if CONFIG_ESP_HOSTED_WIFI_ENABLED && CONFIG_SOC_WIFI_SUPPORTED
     cap |= ESP_EXT_CAP_SCAN_IE;
     ESP_LOGI(TAG, "- Probe-request IEs for host scans");
 #endif
@@ -1002,6 +1010,7 @@ static uint32_t get_capabilities()
     uint32_t cap = 0;
 
     ESP_LOGI(TAG, "Supported features are:");
+#if CONFIG_ESP_HOSTED_WIFI_ENABLED
 #if CONFIG_ESP_SPI_HD_HOST_INTERFACE
     ESP_LOGI(TAG, "- WLAN over SPI half-duplex/QIO");
     cap |= ESP_WLAN_SPI_SUPPORT;
@@ -1025,6 +1034,7 @@ static uint32_t get_capabilities()
     ESP_LOGI(TAG, "- GCMP");
     cap |= ESP_WLAN_GCMP_SUPPORT;
 #endif
+#endif /* CONFIG_ESP_HOSTED_WIFI_ENABLED */
 
 #if CONFIG_ESP_SPI_CHECKSUM || CONFIG_ESP_SPI_HD_CHECKSUM || CONFIG_ESP_SDIO_CHECKSUM
     cap |= ESP_CHECKSUM_ENABLED;
@@ -1948,8 +1958,12 @@ void app_main()
     }
     ESP_ERROR_CHECK(ret);
 
+#if CONFIG_ESP_HOSTED_WIFI_ENABLED
     ret = initialise_wifi();
     ESP_ERROR_CHECK(ret);
+#else
+    ESP_LOGI(TAG, "Wi-Fi service disabled");
+#endif
 
 #ifdef CONFIG_ESP_THREAD_RCP_UART
     /*
@@ -2056,6 +2070,8 @@ void app_main()
             ESP_LOGE(TAG, "Failed to publish boot event: %s", esp_err_to_name(ret));
     }
 
+#if CONFIG_ESP_HOSTED_WIFI_ENABLED
     debug_set_wifi_logging();
+#endif
     ESP_LOGI(TAG, "Initial set up done");
 }

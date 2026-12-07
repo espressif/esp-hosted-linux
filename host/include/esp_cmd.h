@@ -70,7 +70,7 @@ int cmd_set_wow_config(struct esp_wifi_device *priv, struct cfg80211_wowlan *wow
 int cmd_get_tx_power(struct esp_wifi_device *priv);
 int cmd_set_reg_domain(struct esp_wifi_device *priv, const char *country_code);
 int cmd_get_reg_domain(struct esp_wifi_device *priv);
-int cmd_init_raw_tp_task_timer(struct esp_wifi_device *priv);
+int cmd_init_raw_tp_task_timer(struct esp_adapter *adapter);
 int cmd_set_mac(struct esp_wifi_device *priv, uint8_t *mac_addr);
 int cmd_set_mode(struct esp_wifi_device *priv, uint8_t mode);
 int cmd_set_ie(struct esp_wifi_device *priv, enum ESP_IE_TYPE type, const uint8_t *ie, size_t ie_len);
@@ -81,10 +81,10 @@ int cmd_mgmt_request(struct esp_wifi_device *priv,
 int cmd_sta_change(struct esp_wifi_device *priv,
 		     struct station_parameters *sta_info);
 int cmd_update_fw_time(struct esp_wifi_device *priv);
-int cmd_process_ota_start(struct esp_wifi_device *priv);
-int cmd_process_ota_write(struct esp_wifi_device *priv, char *ota_chunk, ssize_t nread);
-int cmd_process_ota_end(struct esp_wifi_device *priv);
-int esp_ota_finish_or_recover(struct esp_wifi_device *priv, int ret);
+int cmd_process_ota_start(struct esp_adapter *adapter);
+int cmd_process_ota_write(struct esp_adapter *adapter, char *ota_chunk, ssize_t nread);
+int cmd_process_ota_end(struct esp_adapter *adapter);
+int esp_ota_finish_or_recover(struct esp_adapter *adapter, int ret);
 
 int cmd_set_radio_service(struct esp_adapter *adapter, u8 service);
 int cmd_get_radio_service(struct esp_adapter *adapter);

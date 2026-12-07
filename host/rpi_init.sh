@@ -780,8 +780,66 @@ wlan_init()
     echo "ESP32 host init completed"
 }
 
+# RP1 UART0 is a different controller from the Pi 5 debug UART.
+# Resolve the actual tty by its OF node, not /dev/serial0 or a tty number.
+bt_rp1_uart_device()
+{
+    local tree="$1" tty_class="$2" devdir="$3"
+    local alias node entry parent found="" name
+
+    [ -r "$tree/aliases/serial0" ] || return 1
+    alias="$(tr -d '\0' <"$tree/aliases/serial0")"
+    case "$alias" in */rp1/serial@30000) ;; *) return 1 ;; esac
+    node="$(readlink -f "$tree$alias")" || return 1
+    [ -d "$node" ] || return 1
+    for entry in "$tty_class"/ttyAMA*; do
+        name="${entry##*/}"
+        [ -c "$devdir/$name" ] || continue
+        parent="$(readlink -f "$entry/device")" || continue
+        while [ -n "$parent" ] && [ "$parent" != "/" ]; do
+            if [ -e "$parent/of_node" ] &&
+               [ "$(readlink -f "$parent/of_node")" = "$node" ]; then
+                [ -z "$found" ] || return 1
+                found="$devdir/$name"
+                break
+            fi
+            parent="${parent%/*}"
+        done
+    done
+    [ -n "$found" ] || return 1
+    printf '%s\n' "$found"
+}
+
+bt_rp1_uart_preflight()
+{
+    local i pin function state dev
+    local -a pins=(14 15) functions=(TXD0 RXD0)
+    if [ "$BT_INIT_SET" = "4" ]; then
+        pins+=(16 17)
+        functions+=(CTS0 RTS0)
+    fi
+    # The kernel must own the UART and its pinctrl group. Legacy BCM
+    # alternate function numbers select unrelated functions on RP1.
+    for i in "${!pins[@]}"; do
+        pin="${pins[$i]}"
+        function="${functions[$i]}"
+        state="$(run_root pinctrl get "$pin")" ||
+            die "Cannot read Raspberry Pi UART GPIO$pin"
+        [[ "$state" =~ =[[:space:]]${function}[[:space:]]*$ ]] ||
+            die "GPIO$pin is not $function; configure dtoverlay=uart0-pi5 (add ,ctsrts for four-wire HCI) and reboot"
+    done
+    dev="$(bt_rp1_uart_device /proc/device-tree /sys/class/tty /dev)" ||
+        die "RP1 UART0 tty is unavailable; configure dtoverlay=uart0-pi5 and reboot"
+    printf 'Dedicated HCI UART: %s (configure H4 attachment separately)\n' "$dev"
+}
+
 bt_init()
 {
+    # RP1 is configured by the kernel Device Tree before bring-up.
+    # The preflight has already checked it before changing WLAN state.
+    if rpi_compatible_has "brcm,bcm2712"; then
+        return 0
+    fi
     run_root pinctrl set 15 a0 pu
     run_root pinctrl set 14 a0 pu
     if [ "$BT_INIT_SET" = "4" ]; then
@@ -944,6 +1002,11 @@ fi
 # BCM12 by default for SPI-HD unless the caller explicitly overrides it.
 if [ "$IF_TYPE" = "spi_hd" ] && [ "$SPI_DATAREADYGPIO_SET" = "0" ]; then
     SPI_DATAREADYGPIO="12"
+fi
+
+# Reject an unconfigured Pi 5 header UART before modifying transport state.
+if [ "$BT_INIT_SET" != "0" ] && rpi_compatible_has "brcm,bcm2712"; then
+    bt_rp1_uart_preflight
 fi
 
 run_root modprobe bluetooth
