@@ -21,6 +21,7 @@
         - host/include/esp_spi_hd_wire.h
         - esp/esp_driver/setup.sh
         - esp/esp_driver/setup.ps1
+        - esp/esp_driver/lib/idf-openthread-custom-rcp-v6.1.patch
         - .gitlab/ci/firmware-build.yml
         - .gitlab/ci/scripts/build-firmware.sh
         - tests/software/radio_firmware_profiles.py

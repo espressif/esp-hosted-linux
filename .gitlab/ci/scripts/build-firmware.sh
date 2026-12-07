@@ -61,6 +61,21 @@ if ! git -C "$IDF_PATH" apply --reverse --check \
     exit 1
 fi
 
+# The Hosted OpenThread RCP backend needs the custom RCP transport. The pinned
+# IDF lacks it and the CI image carries only rom.patch, so apply the same
+# backport setup.sh uses. Skip it when the IDF already provides the transport.
+CUSTOM_RCP_PATCH="${DRIVER_ROOT}/lib/idf-openthread-custom-rcp-v6.1.patch"
+if grep -q "config OPENTHREAD_RCP_CUSTOM" "$IDF_PATH/components/openthread/Kconfig"; then
+    echo "ESP-IDF provides the OpenThread custom RCP transport"
+else
+    git -C "$IDF_PATH" apply --recount --check "$CUSTOM_RCP_PATCH" || {
+        echo "ERROR: OpenThread custom RCP patch does not apply to the firmware CI image" >&2
+        exit 1
+    }
+    git -C "$IDF_PATH" apply --recount "$CUSTOM_RCP_PATCH"
+    echo "Applied OpenThread custom RCP patch"
+fi
+
 echo "ESP-IDF image validation passed"
 
 #
