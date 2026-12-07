@@ -1998,8 +1998,19 @@ def main() -> int:
                     "adapter->cmd_wq = NULL;",
                     "spin_unlock_bh(&adapter->cmd_lock);",
                     "destroy_workqueue(wq);") and
-            "expected != (u32)atomic_read(&adapter->cmd_incarnation)" in
+            # Timeout recovery must reject stale command generations under
+            # the recovery lock. Physical CMD53 faults use the same helper
+            # but cannot be dismissed as stale command completions.
+            "esp_restart_firmware_generation_inner(adapter, expected, false);" in
                 function_body(src["main"], "esp_restart_firmware_generation") and
+            "return esp_restart_firmware_generation_inner(adapter, expected, true);" in
+                function_body(src["main"], "esp_restart_firmware_transport_generation") and
+            ordered(function_body(src["main"], "esp_restart_firmware_generation_inner"),
+                    "spin_lock_irqsave(&adapter->fw_recovery_lock, flags);",
+                    "(!transport_fault &&",
+                    "expected != (u32)atomic_read(&adapter->cmd_incarnation)",
+                    "return false;",
+                    "esp_schedule_recovery_locked(adapter, ESP_FW_RECOVERY_QUIET_MS, false, true);") and
             # Transport-only recovery keeps the firmware session: commands are
             # fenced by firmware incarnation, never by fw_recovery_gen.
             "atomic_read(&adapter->cmd_incarnation)" in

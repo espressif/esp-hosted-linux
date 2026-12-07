@@ -17,6 +17,7 @@
 #include <linux/property.h>
 #include <linux/slab.h>
 #include <linux/mm.h>
+#include <linux/net.h>
 #include <linux/workqueue.h>
 #include "esp_if.h"
 #include "esp_transport_tx.h"
@@ -434,26 +435,13 @@ static void esp_handle_isr(struct sdio_func *func)
 static int esp_sdio_generate_slave_intr(void *if_context, u8 data)
 {
 	struct esp_sdio_context *context = if_context;
-	u8 *val;
-	int ret = 0;
 
 	if (!context || !context->func)
 		return -EINVAL;
 
-	val = kmalloc(sizeof(u8), GFP_KERNEL);
-
-	if (!val) {
-		return -ENOMEM;
-	}
-
-	*val = data;
-
-	ret = esp_write_reg(context, ESP_SLAVE_SCRATCH_REG_7, val,
-			sizeof(*val), ACQUIRE_LOCK);
-
-	kfree(val);
-
-	return ret;
+	/* Single-byte register writes are CMD52, not DMA-backed CMD53. */
+	return esp_write_reg(context, ESP_SLAVE_SCRATCH_REG_7, &data,
+			     sizeof(data), ACQUIRE_LOCK);
 }
 
 static void deinit_sdio_func(struct esp_sdio_context *context)
@@ -496,17 +484,26 @@ static int esp_sdio_read_u32(struct esp_sdio_context *context, u32 reg,
 /* Establish the Host→ESP consumer for a new firmware incarnation. Live
  * transport recovery must not call this: it would invent ESP_MAX_BUF_CNT
  * free buffers while firmware still holds some of them. */
+static int esp_sdio_read_tx_token_count(struct esp_sdio_context *context,
+		u32 *token, u8 lock)
+{
+	u32 raw;
+	int ret;
+
+	ret = esp_sdio_read_u32(context, ESP_SLAVE_TOKEN_RDATA, &raw, lock);
+	if (!ret)
+		*token = (raw >> 16) & ESP_TX_BUFFER_MASK;
+	return ret;
+}
+
 static int esp_sdio_baseline_tx_credits(struct esp_sdio_context *context)
 {
 	u32 raw;
 	int ret;
 
-	ret = esp_sdio_read_u32(context, ESP_SLAVE_TOKEN_RDATA,
-				&raw, ACQUIRE_LOCK);
+	ret = esp_sdio_read_tx_token_count(context, &raw, ACQUIRE_LOCK);
 	if (ret)
 		return ret;
-
-	raw = (raw >> 16) & ESP_TX_BUFFER_MASK;
 	if (raw >= ESP_MAX_BUF_CNT)
 		context->tx_buffer_count = raw - ESP_MAX_BUF_CNT;
 	else
@@ -523,15 +520,18 @@ static int esp_slave_get_tx_buffer_num(struct esp_sdio_context *context, u32 *tx
 	if (!context || !context->func)
 		return -ENODEV;
 
-	ret = esp_sdio_read_u32(context, ESP_SLAVE_TOKEN_RDATA,
-				&raw, is_lock_needed);
+	ret = esp_sdio_read_tx_token_count(context, &raw, is_lock_needed);
 	if (ret)
 		return ret;
-
-	raw = (raw >> 16) & ESP_TX_BUFFER_MASK;
 	raw = (raw + ESP_TX_BUFFER_MAX - context->tx_buffer_count) % ESP_TX_BUFFER_MAX;
-	if (raw > ESP_MAX_BUF_CNT)
-		raw = ESP_MAX_BUF_CNT;
+	/* A live counter delta outside the physical credit window cannot
+	 * represent available buffers. Never turn it into permission to write. */
+	if (raw > ESP_MAX_BUF_CNT) {
+		esp_err("ESP_SDIO_TX_CREDIT_DESYNC: delta=%u max=%u consumer=%u\n",
+			raw, ESP_MAX_BUF_CNT, context->tx_buffer_count);
+		*tx_num = 0;
+		return -EPROTO;
+	}
 
 	*tx_num = raw;
 
@@ -820,10 +820,10 @@ static bool esp_sdio_aggr_has_stateful(const u8 *data, u16 size)
 static int esp_sdio_write_block_guard(struct esp_sdio_context *context, u32 reg,
 		u8 *data, u16 size, u8 lock)
 {
-	bool stateful = esp_sdio_aggr_has_stateful(data, size);
 	int ret = esp_write_block(context, reg, data, size, lock);
 
-	if (ret && stateful)
+	/* The TX worker owns the source until synchronous CMD53 returns. */
+	if (ret && esp_sdio_aggr_has_stateful(data, size))
 		atomic_set(&context->stateful_write_ambiguous, 1);
 	return ret;
 }
@@ -949,11 +949,30 @@ static int esp_sdio_handshake_slave_reset(struct esp_sdio_context *context, u8 i
 	return ret;
 }
 
+/* Caller owns the MMC host. Probe unwinds a partially enabled function;
+ * recovery retains the binding on failure. */
+static int esp_sdio_enable_block(struct sdio_func *func,
+		unsigned int timeout_ms, bool rollback)
+{
+	unsigned int old_timeout = func->enable_timeout;
+	int ret;
+
+	if (timeout_ms)
+		func->enable_timeout = timeout_ms;
+	ret = sdio_enable_func(func);
+	if (!ret) {
+		ret = sdio_set_block_size(func, ESP_BLOCK_SIZE);
+		if (ret && rollback)
+			sdio_disable_func(func);
+	}
+	func->enable_timeout = old_timeout;
+	return ret;
+}
+
 static int esp_sdio_reenable_func_timeout(struct esp_sdio_context *context,
 		unsigned int enable_timeout_ms)
 {
 	struct sdio_func *func;
-	unsigned int old_timeout;
 	int ret;
 
 	func = context->func;
@@ -966,15 +985,9 @@ static int esp_sdio_reenable_func_timeout(struct esp_sdio_context *context,
 		sdio_release_host(func);
 		return -ESHUTDOWN;
 	}
-	old_timeout = func->enable_timeout;
-	if (enable_timeout_ms)
-		func->enable_timeout = enable_timeout_ms;
-	else if (old_timeout < 5000)
-		func->enable_timeout = 5000;
-	ret = sdio_enable_func(func);
-	if (!ret)
-		ret = sdio_set_block_size(func, ESP_BLOCK_SIZE);
-	func->enable_timeout = old_timeout;
+	if (!enable_timeout_ms)
+		enable_timeout_ms = max(func->enable_timeout, 5000U);
+	ret = esp_sdio_enable_block(func, enable_timeout_ms, false);
 	if (ret) {
 		sdio_release_host(func);
 		return ret;
@@ -986,8 +999,13 @@ static int esp_sdio_reenable_func_timeout(struct esp_sdio_context *context,
 	 * esp_restart() the slave may have dropped those bits; re-arm
 	 * them before dropping the host. */
 	if (context->irq_claimed) {
-		sdio_release_irq(func);
+		int release_ret = sdio_release_irq(func);
+
+		/* Linux clears the handler before attempting the CCCR write.
+		 * The fresh claim is authoritative after firmware reboot. */
 		context->irq_claimed = false;
+		if (release_ret)
+			esp_warn("SDIO recover: old IRQ release failed %d; reclaiming\n", release_ret);
 	}
 	ret = sdio_claim_irq(func, esp_handle_isr);
 	if (!ret)
@@ -1392,32 +1410,13 @@ static int esp_sdio_recover_transport_inner(struct esp_adapter *adapter)
 	if (fw_reset)
 		atomic_set(&context->need_slave_reset, 0);
 	else if (atomic_xchg(&context->need_slave_reset, 0)) {
-		/* Data-phase CMD53 is commit-ambiguous. Reset the SDIO slave
-		 * FIFO/PKT_LEN/TOKEN without restarting firmware, then baseline
-		 * only after RESET_DONE matches this generation. */
-		ret = esp_sdio_handshake_slave_reset(context, ESP_RESET);
-		if (ret) {
-			esp_err("SDIO recover: ESP_RESET handshake failed %d; trying MMC hard reset\n", ret);
-			return esp_sdio_hard_reset_and_reopen(adapter, context,
-					"in-band ESP_RESET failed");
-		}
-		ret = esp_sdio_rebase_incarnation(context);
-		if (ret) {
-			atomic_set(&context->need_slave_reset, 1);
-			esp_err("SDIO recover: post-ESP_RESET rebase failed %d; trying MMC hard reset\n", ret);
-			return esp_sdio_hard_reset_and_reopen(adapter, context,
-					"post-ESP_RESET rebase failed");
-		}
-		if (test_bit(ESP_INIT_DONE, &adapter->state_flags)) {
-			context->buf_available = 0;
-			atomic_set(&adapter->state, ESP_CONTEXT_READY);
-			esp_process_new_packet_intr(adapter);
-			return 1;
-		}
-		ret = esp_sdio_open_and_poll(adapter, context);
-		if (ret)
-			return ret;
-		return 0;
+		/* Current firmware treats ESP_RESET as a fatal reboot, not a
+		 * FIFO-only reset. Never rebase and publish the old WLAN session
+		 * READY after that command. Promote the ambiguous data transfer
+		 * to the counted firmware recovery path; no command/data replay.
+		 */
+		return esp_sdio_hard_reset_and_reopen(adapter, context,
+					"ambiguous CMD53 requires fresh firmware incarnation");
 	}
 
 	if (atomic_xchg(&context->need_counter_rebase, 0)) {
@@ -1656,15 +1655,15 @@ static int init_context(struct esp_sdio_context *context)
 	return ret;
 }
 
-static void esp_sdio_fail_rcp_rx(struct esp_adapter *adapter,
+static void esp_sdio_fail_rx(struct esp_sdio_context *context,
 		const char *reason)
 {
-	if (!adapter || !esp_rcp_fail_closed_required(adapter))
-		return;
-
-	esp_err("RCP SDIO RX stream may be truncated: %s; resetting session\n",
-		reason);
-	esp_restart_firmware(adapter);
+	/* CMD53 already consumed this aggregate. A lost suffix can contain a
+	 * command response or stateful event, regardless of enabled radios.
+	 * Do not publish a partially parsed batch or continue the old session. */
+	esp_err("ESP_SDIO_RX_BATCH_LOST: %s; resetting session\n", reason);
+	skb_queue_purge(&context->rx_q);
+	esp_restart_firmware(context->adapter);
 }
 
 static struct sk_buff *read_packet(struct esp_adapter *adapter)
@@ -1673,7 +1672,7 @@ static struct sk_buff *read_packet(struct esp_adapter *adapter)
 	u32 len_to_read, read_len, num_blocks;
 	int ret = 0;
 	struct sk_buff *skb;
-	u8 *pos;
+	u8 *pos, *rx_data;
 	struct esp_sdio_context *context;
 	struct esp_payload_header *header;
 	u16 len, offset, frame_len, aligned_len, pos_in_aggr;
@@ -1724,19 +1723,8 @@ static struct sk_buff *read_packet(struct esp_adapter *adapter)
 		return NULL;
 	}
 
-	skb = esp_if_alloc_skb(context->adapter, padded_len);
-
-	if (!skb) {
-		esp_err("SKB alloc failed\n");
-		atomic_set(&context->rx_pending, 1);
-		schedule_delayed_work(&context->rx_len_retry_work,
-				      msecs_to_jiffies(10));
-		sdio_release_host(context->func);
-		return NULL;
-	}
-
-	skb_put(skb, padded_len);
-	pos = context->rx_bounce_buf;
+	rx_data = context->rx_bounce_buf;
+	pos = rx_data;
 
 	data_left = padded_len;
 	payload_left = len_from_slave;
@@ -1763,7 +1751,6 @@ static struct sk_buff *read_packet(struct esp_adapter *adapter)
 					ESP_SLAVE_CMD53_END_ADDR - len_to_read,
 					pos, read_len, LOCK_ALREADY_ACQUIRED);
 		}
-
 		if (ret) {
 			if (!test_bit(ESP_FW_RECOVERY_PENDING,
 				      &context->adapter->state_flags))
@@ -1774,8 +1761,6 @@ static struct sk_buff *read_packet(struct esp_adapter *adapter)
 					context->rx_byte_count,
 					atomic_read(&context->adapter->state));
 			esp_restart_firmware(context->adapter);
-			dev_kfree_skb(skb);
-			skb = NULL;
 			sdio_release_host(context->func);
 			return NULL;
 		}
@@ -1789,119 +1774,72 @@ static struct sk_buff *read_packet(struct esp_adapter *adapter)
 	} while (data_left > 0);
 
 	sdio_release_host(context->func);
-	memcpy(skb->data, context->rx_bounce_buf, padded_len);
-	skb_trim(skb, len_from_slave);
+	/* Serialized binding-local RX work owns the bounce storage. No skb
+	 * may retain a pointer into this reusable DMA buffer. */
 
+	/* Allocate only complete frames from the binding-owned DMA bounce.
+	 * Losing ordinary data is a network drop, not a broken radio session.
+	 * Continue parsing so a later control frame is never silently lost. */
 	if (len_from_slave < sizeof(*header)) {
-		esp_err("ESP_SDIO_RX_ERROR: runt aggregate len=%u header=%zu\n",
-			len_from_slave, sizeof(*header));
-		esp_restart_firmware(context->adapter);
-		dev_kfree_skb(skb);
+		esp_sdio_fail_rx(context, "runt aggregate");
 		return NULL;
-	}
-
-	header = (struct esp_payload_header *)skb->data;
-	len = esp_wire_le16_to_cpu(header->len);
-	offset = esp_wire_le16_to_cpu(header->offset);
-
-	if (len == 0) {
-		esp_err("ESP_SDIO_RX_FRAME_ERROR: zero payload len aggregate=%u "
-			"offset=%u if=%u pkt=%u rx_byte_count=%u\n",
-			len_from_slave, offset, header->if_type,
-			header->packet_type, context->rx_byte_count);
-		esp_sdio_fail_rcp_rx(context->adapter, "zero payload");
-		dev_kfree_skb(skb);
-		return NULL;
-	}
-	if (len > ESP_RX_BUFFER_SIZE || !ESP_OFFSET_VALID(offset)) {
-		esp_err("ESP_SDIO_RX_FRAME_ERROR: invalid first frame aggregate=%u "
-			"len=%u offset=%u if=%u pkt=%u checksum=0x%04x "
-			"rx_byte_count=%u\n",
-			len_from_slave, len, offset, header->if_type,
-			header->packet_type, esp_wire_le16_to_cpu(header->checksum),
-			context->rx_byte_count);
-		esp_sdio_fail_rcp_rx(context->adapter, "invalid length/offset");
-		dev_kfree_skb(skb);
-		return NULL;
-	}
-	frame_len = len + offset;
-	if (!esp_host_wire_span_valid(len, offset, len_from_slave, NULL)) {
-		esp_err("ESP_SDIO_RX_FRAME_ERROR: truncated first frame aggregate=%u "
-			"len=%u offset=%u frame=%u if=%u pkt=%u "
-			"rx_byte_count=%u\n",
-			len_from_slave, len, offset, frame_len, header->if_type,
-			header->packet_type, context->rx_byte_count);
-		esp_sdio_fail_rcp_rx(context->adapter, "truncated frame");
-		dev_kfree_skb(skb);
-		return NULL;
-	}
-	aligned_len = (frame_len + 3) & ~3;
-	if (aligned_len >= len_from_slave) {
-		if (frame_len < skb->len)
-			skb_trim(skb, frame_len);
-		return skb;
 	}
 
 	pos_in_aggr = 0;
 	while (pos_in_aggr + sizeof(*header) <= len_from_slave) {
-		struct sk_buff *frame_skb = NULL;
+		struct sk_buff *frame_skb;
 
-		header = (struct esp_payload_header *)(skb->data + pos_in_aggr);
+		header = (struct esp_payload_header *)(rx_data + pos_in_aggr);
 		len = esp_wire_le16_to_cpu(header->len);
 		offset = esp_wire_le16_to_cpu(header->offset);
-		if (!len && !memchr_inv(header, 0, sizeof(*header)))
+		if (pos_in_aggr && !len &&
+		    !memchr_inv(rx_data + pos_in_aggr, 0, len_from_slave - pos_in_aggr))
 			break;
-		if (!len) {
-			esp_err("ESP_SDIO_RX_FRAME_ERROR: zero payload in aggregate "
-				"aggregate=%u pos=%u offset=%u if=%u pkt=%u "
-				"rx_byte_count=%u\n",
-				len_from_slave, pos_in_aggr, offset, header->if_type,
+		if (!len || len > ESP_RX_BUFFER_SIZE || !ESP_OFFSET_VALID(offset) ||
+		    !esp_host_wire_span_valid(len, offset, len_from_slave - pos_in_aggr, NULL)) {
+			esp_err("ESP_SDIO_RX_FRAME_ERROR: aggregate=%u pos=%u len=%u offset=%u if=%u pkt=%u rx_byte_count=%u\n",
+				len_from_slave, pos_in_aggr, len, offset, header->if_type,
 				header->packet_type, context->rx_byte_count);
-			esp_sdio_fail_rcp_rx(context->adapter,
-					     "zero payload in aggregate");
-			break;
-		}
-		if (len > ESP_RX_BUFFER_SIZE || !ESP_OFFSET_VALID(offset)) {
-			esp_err("ESP_SDIO_RX_FRAME_ERROR: invalid aggregate frame "
-				"aggregate=%u pos=%u len=%u offset=%u if=%u pkt=%u "
-				"checksum=0x%04x rx_byte_count=%u\n",
-				len_from_slave, pos_in_aggr, len, offset,
-				header->if_type, header->packet_type,
-				esp_wire_le16_to_cpu(header->checksum),
-				context->rx_byte_count);
-			esp_sdio_fail_rcp_rx(context->adapter,
-					     "invalid aggregate length/offset");
-			break;
-		}
-		frame_len = len + offset;
-		aligned_len = (frame_len + 3) & ~3;
-		if (pos_in_aggr + frame_len > len_from_slave) {
-			esp_err("ESP_SDIO_RX_FRAME_ERROR: truncated aggregate frame "
-				"aggregate=%u pos=%u len=%u offset=%u frame=%u "
-				"if=%u pkt=%u rx_byte_count=%u\n",
-				len_from_slave, pos_in_aggr, len, offset, frame_len,
-					header->if_type, header->packet_type,
-					context->rx_byte_count);
-			esp_sdio_fail_rcp_rx(context->adapter,
-					     "truncated aggregate frame");
-			break;
+			esp_sdio_fail_rx(context, "invalid aggregate frame");
+			return NULL;
 		}
 
+		frame_len = len + offset;
+		aligned_len = ALIGN(frame_len, 4);
 		frame_skb = esp_if_alloc_skb(adapter, frame_len);
 		if (!frame_skb) {
-			esp_err("SKB alloc failed for aggregate frame\n");
-			esp_sdio_fail_rcp_rx(context->adapter,
-					     "aggregate frame allocation failure");
-			break;
+			/* Only known lossy data paths may drop frames. EAPOL,
+			 * BOOT, command/event, HCI/RCP and unknown types fail closed.
+			 * Monitor commands are distinct from capture frames. */
+			bool droppable =
+				((header->if_type == ESP_STA_IF ||
+				  header->if_type == ESP_AP_IF ||
+				  header->if_type == ESP_TEST_IF) &&
+				 header->packet_type == PACKET_TYPE_DATA) ||
+				(header->if_type == ESP_MONITOR_IF &&
+				 header->packet_type == PACKET_TYPE_MONITOR);
+
+			if (!droppable) {
+				esp_sdio_fail_rx(context, "stateful frame allocation failure");
+				return NULL;
+			}
+			if (net_ratelimit())
+				esp_warn("SDIO RX: dropping data on skb allocation failure if=%u type=%u\n",
+					 header->if_type, header->packet_type);
+		} else {
+			memcpy(skb_put(frame_skb, frame_len), rx_data + pos_in_aggr,
+			       frame_len);
+			skb_queue_tail(&context->rx_q, frame_skb);
 		}
-		skb_put(frame_skb, frame_len);
-		memcpy(frame_skb->data, skb->data + pos_in_aggr, frame_len);
-		skb_queue_tail(&(context->rx_q), frame_skb);
 		pos_in_aggr += aligned_len;
 	}
 
-	dev_kfree_skb(skb);
-	return skb_dequeue(&(context->rx_q));
+	/* If every frame was dropped, arrange another authoritative sample.
+	 * Do not fabricate a NEW_PACKET hint for an already consumed batch. */
+	skb = skb_dequeue(&context->rx_q);
+	if (!skb)
+		schedule_delayed_work(&context->rx_len_retry_work, msecs_to_jiffies(1));
+	return skb;
 }
 
 static int write_packet(struct esp_adapter *adapter, struct sk_buff *skb)
@@ -2068,20 +2006,22 @@ static int is_sdio_write_buffer_available(struct esp_sdio_context *context,
 }
 
 static bool sdio_cmd_is_current(struct esp_adapter *adapter, u8 cmd_code,
-		u16 cmd_seq)
+		u16 cmd_seq, u32 generation)
 {
 	bool is_current_cmd;
 
 	spin_lock_bh(&adapter->cmd_lock);
 	is_current_cmd = adapter->cur_cmd && adapter->cur_cmd->cmd_code == cmd_code &&
 		adapter->cur_cmd->cmd_seq == cmd_seq &&
+		adapter->cur_cmd->generation == generation &&
+		generation == (u32)atomic_read(&adapter->cmd_incarnation) &&
 		!adapter->cur_cmd->completed;
 	spin_unlock_bh(&adapter->cmd_lock);
 	return is_current_cmd;
 }
 
 static void sdio_fail_abandoned_cmd(struct esp_adapter *adapter, bool has_cmd,
-				    u8 cmd_code, u16 cmd_seq, int error,
+				    u8 cmd_code, u16 cmd_seq, u32 generation, int error,
 				    u8 stateful_mask, u32 raw_tp_frames, u32 raw_tp_run_id)
 {
 	if (!adapter)
@@ -2090,8 +2030,9 @@ static void sdio_fail_abandoned_cmd(struct esp_adapter *adapter, bool has_cmd,
 	if (raw_tp_frames)
 		esp_raw_tp_tx_failed_run(adapter, raw_tp_run_id, raw_tp_frames);
 #endif
-	if (has_cmd && sdio_cmd_is_current(adapter, cmd_code, cmd_seq))
-		esp_cmd_transport_failed(adapter, cmd_code, cmd_seq, error);
+	if (has_cmd && sdio_cmd_is_current(adapter, cmd_code, cmd_seq, generation))
+		esp_cmd_transport_failed_generation(adapter, cmd_code, cmd_seq,
+						     error, generation);
 	if (stateful_mask) {
 		struct esp_sdio_context *context = adapter->if_context;
 		esp_restart_firmware(adapter);
@@ -2128,6 +2069,7 @@ static int tx_process(void *data)
 	u8 aggr_cmd_code = 0;
 	u16 aggr_cmd_seq = 0;
 	u32 aggr_epoch = 0;
+	u32 aggr_cmd_generation = 0;
 	unsigned long credit_wait_start;
 	unsigned long credit_next_warn;
 	bool flush_after_pkt = false;
@@ -2189,6 +2131,7 @@ static int tx_process(void *data)
 		aggr_stateful_mask = 0;
 		aggr_cmd_code = 0;
 		aggr_cmd_seq = 0;
+		aggr_cmd_generation = 0;
 		drop_stale_cmd = false;
 		aggr_epoch = atomic_read(&context->tx_epoch);
 		while (aggr_len < tx_aggr_size) {
@@ -2288,15 +2231,14 @@ static int tx_process(void *data)
 				}
 				continue;
 			}
-			/* Never combine raw frames from different runs under one completion. */
+			len_to_send = (frame_len + 3) & ~3;
 #if TEST_RAW_TP
-			if (payload_header->if_type == ESP_TEST_IF && raw_tp_frames &&
-			    esp_raw_tp_skb_run_id(tx_skb) != raw_tp_run_id) {
+			if (raw_tp_frames && payload_header->if_type == ESP_TEST_IF &&
+			    raw_tp_run_id != esp_raw_tp_skb_run_id(tx_skb)) {
 				spin_unlock_irqrestore(&context->tx_q[prio].lock, qflags);
 				break;
 			}
 #endif
-			len_to_send = (frame_len + 3) & ~3;
 			flush_after_pkt = esp_tx_get_cmd_info(tx_skb, &aggr_cmd_code,
 					&aggr_cmd_seq) ||
 				payload_header->if_type == ESP_RCP_IF ||
@@ -2330,8 +2272,9 @@ static int tx_process(void *data)
 			if (atomic_read(&context->tx_pending))
 				atomic_dec(&context->tx_pending);
 			if (esp_tx_get_cmd_info(tx_skb, &aggr_cmd_code, &aggr_cmd_seq)) {
+				aggr_cmd_generation = ((struct esp_skb_cb *)tx_skb->cb)->cmd_generation;
 				if (!sdio_cmd_is_current(adapter, aggr_cmd_code,
-						aggr_cmd_seq)) {
+						aggr_cmd_seq, aggr_cmd_generation)) {
 					esp_err("CMD_SDIO_DROP_STALE_BEFORE_AGGR code=%u seq=%u\n",
 						aggr_cmd_code, aggr_cmd_seq);
 					dev_kfree_skb(tx_skb);
@@ -2370,7 +2313,7 @@ static int tx_process(void *data)
 					if (!raw_tp_frames)
 						raw_tp_first_seq = esp_wire_le32_to_cpu(tp_pkt->seq);
 				}
-				/* The producer's sequence and payload remain immutable. */
+				/* The producer already encoded the original sequence. */
 				if (adapter->capabilities & ESP_CHECKSUM_ENABLED) {
 					aggr_header->checksum = 0;
 					aggr_header->checksum = esp_wire_cpu_to_le16(compute_checksum(
@@ -2429,7 +2372,7 @@ static int tx_process(void *data)
 		credit_warn_count = 0;
 		do {
 			if (aggr_has_cmd && !sdio_cmd_is_current(adapter,
-					aggr_cmd_code, aggr_cmd_seq)) {
+					aggr_cmd_code, aggr_cmd_seq, aggr_cmd_generation)) {
 				drop_stale_cmd = true;
 				break;
 			}
@@ -2442,7 +2385,12 @@ static int tx_process(void *data)
 			if (ret > 0)
 				break;
 			if (ret < 0) {
-				esp_sdio_request_transport_recovery(context);
+				/* Reopening the same incarnation cannot repair a
+				 * contradictory token/consumer accounting pair. */
+				if (ret == -EPROTO)
+					esp_sdio_request_slave_reset(context);
+				else
+					esp_sdio_request_transport_recovery(context);
 				break;
 			}
 			H2E_HOST_STATS_INC(context->h2e_host_no_credit_waits);
@@ -2486,7 +2434,7 @@ static int tx_process(void *data)
 		H2E_HOST_STATS_TIME_ADD(context->h2e_host_time_credit_us, credit_start);
 		if (kthread_should_stop()) {
 			sdio_fail_abandoned_cmd(adapter, aggr_has_cmd,
-					aggr_cmd_code, aggr_cmd_seq, -ESHUTDOWN,
+					aggr_cmd_code, aggr_cmd_seq, aggr_cmd_generation, -ESHUTDOWN,
 					aggr_stateful_mask, raw_tp_frames, raw_tp_run_id);
 			break;
 		}
@@ -2495,7 +2443,7 @@ static int tx_process(void *data)
 				aggr_cmd_code, aggr_cmd_seq,
 				jiffies_to_msecs(jiffies - credit_wait_start),
 				buf_needed, credit_available);
-			sdio_fail_abandoned_cmd(adapter, false, 0, 0, -ETIMEDOUT,
+			sdio_fail_abandoned_cmd(adapter, false, 0, 0, 0, -ETIMEDOUT,
 					aggr_stateful_mask, raw_tp_frames, raw_tp_run_id);
 			context->buf_available = 0;
 			continue;
@@ -2504,7 +2452,7 @@ static int tx_process(void *data)
 		    test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags) ||
 		    ret < 0) {
 			sdio_fail_abandoned_cmd(adapter, aggr_has_cmd,
-					aggr_cmd_code, aggr_cmd_seq,
+					aggr_cmd_code, aggr_cmd_seq, aggr_cmd_generation,
 					ret < 0 ? ret : -EIO,
 					aggr_stateful_mask, raw_tp_frames, raw_tp_run_id);
 			context->buf_available = 0;
@@ -2530,12 +2478,12 @@ static int tx_process(void *data)
 		data_left += pad;
 
 		if (aggr_has_cmd && !sdio_cmd_is_current(adapter,
-				aggr_cmd_code, aggr_cmd_seq)) {
+				aggr_cmd_code, aggr_cmd_seq, aggr_cmd_generation)) {
 			esp_err("CMD_SDIO_DROP_STALE_BEFORE_CMD53 code=%u seq=%u\n",
 				aggr_cmd_code, aggr_cmd_seq);
 			/* The credit cache was reserved above, but this aggregate is not
 			 * written. Force the next TX to refresh authoritative TOKEN state. */
-			sdio_fail_abandoned_cmd(adapter, false, 0, 0, -EIO,
+			sdio_fail_abandoned_cmd(adapter, false, 0, 0, 0, -EIO,
 					aggr_stateful_mask, raw_tp_frames, raw_tp_run_id);
 			context->buf_available = 0;
 			continue;
@@ -2549,7 +2497,7 @@ static int tx_process(void *data)
 		    test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags) ||
 		    atomic_read(&context->tx_epoch) != aggr_epoch) {
 			sdio_fail_abandoned_cmd(adapter, aggr_has_cmd,
-					aggr_cmd_code, aggr_cmd_seq,
+					aggr_cmd_code, aggr_cmd_seq, aggr_cmd_generation,
 					kthread_should_stop() ? -ESHUTDOWN : -EIO,
 					aggr_stateful_mask, raw_tp_frames, raw_tp_run_id);
 			context->buf_available = 0;
@@ -2558,7 +2506,7 @@ static int tx_process(void *data)
 
 		if (!context->func) {
 			sdio_fail_abandoned_cmd(adapter, aggr_has_cmd,
-					aggr_cmd_code, aggr_cmd_seq, -ENODEV,
+					aggr_cmd_code, aggr_cmd_seq, aggr_cmd_generation, -ENODEV,
 					aggr_stateful_mask, raw_tp_frames, raw_tp_run_id);
 			context->buf_available = 0;
 			continue;
@@ -2575,7 +2523,7 @@ static int tx_process(void *data)
 			smp_mb();
 			atomic_set(&context->tx_in_flight, 0);
 			sdio_fail_abandoned_cmd(adapter, aggr_has_cmd,
-					aggr_cmd_code, aggr_cmd_seq, -EAGAIN,
+					aggr_cmd_code, aggr_cmd_seq, aggr_cmd_generation, -EAGAIN,
 					aggr_stateful_mask, raw_tp_frames, raw_tp_run_id);
 			context->buf_available = 0;
 			continue;
@@ -2625,10 +2573,12 @@ static int tx_process(void *data)
 				wake_up(&context->tx_aggr_stateful_waitq);
 			}
 			if (aggr_has_cmd) {
-				esp_sdio_request_fw_reset_recovery(context);
-				esp_cmd_transport_failed(adapter, aggr_cmd_code,
-						aggr_cmd_seq, ret);
-				esp_request_firmware_restart(adapter);
+				/* Physical ambiguity is independent of the command waiter.
+				 * If recovery is already owned elsewhere, retain reset intent. */
+				if (!esp_restart_firmware_transport_generation(adapter, aggr_cmd_generation))
+					esp_sdio_request_slave_reset(context);
+				esp_cmd_transport_failed_generation(adapter, aggr_cmd_code,
+						aggr_cmd_seq, ret, aggr_cmd_generation);
 			} else {
 				esp_sdio_request_slave_reset(context);
 			}
@@ -2698,30 +2648,10 @@ static struct esp_sdio_context *init_sdio_func(struct sdio_func *func,
 
 	sdio_claim_host(func);
 
-	/* Enable Function */
-	ret = sdio_enable_func(func);
+	ret = esp_sdio_enable_block(func, 0, true);
 	if (ret) {
-		esp_err("sdio_enable_func ret: %d\n", ret);
-		if (sdio_ret)
-			*sdio_ret = ret;
-		sdio_release_host(func);
-		cancel_delayed_work_sync(&context->rx_len_retry_work);
-		esp_sdio_free_dma_bufs(context);
-		context->func = NULL;
-		return NULL;
-	}
-
-	ret = sdio_set_block_size(func, ESP_BLOCK_SIZE);
-	if (ret) {
-		esp_err("sdio_set_block_size ret: %d\n", ret);
-		sdio_disable_func(func);
-		if (sdio_ret)
-			*sdio_ret = ret;
-		sdio_release_host(func);
-		cancel_delayed_work_sync(&context->rx_len_retry_work);
-		esp_sdio_free_dma_bufs(context);
-		context->func = NULL;
-		return NULL;
+		esp_err("SDIO function setup failed: %d\n", ret);
+		goto fail_func;
 	}
 
 	/* IRQ may arrive before claim_irq() returns; publish context first. */
@@ -2732,20 +2662,22 @@ static struct esp_sdio_context *init_sdio_func(struct sdio_func *func,
 		esp_err("sdio_claim_irq ret: %d\n", ret);
 		sdio_set_drvdata(func, NULL);
 		sdio_disable_func(func);
-
-		if (sdio_ret)
-			*sdio_ret = ret;
-		sdio_release_host(func);
-		cancel_delayed_work_sync(&context->rx_len_retry_work);
-		esp_sdio_free_dma_bufs(context);
-		context->func = NULL;
-		return NULL;
+		goto fail_func;
 	}
 	context->irq_claimed = true;
 
 	sdio_release_host(func);
 
 	return context;
+
+fail_func:
+	if (sdio_ret)
+		*sdio_ret = ret;
+	sdio_release_host(func);
+	cancel_delayed_work_sync(&context->rx_len_retry_work);
+	esp_sdio_free_dma_bufs(context);
+	context->func = NULL;
+	return NULL;
 }
 
 static int esp_probe(struct sdio_func *func,

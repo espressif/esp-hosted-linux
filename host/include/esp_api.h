@@ -62,6 +62,8 @@ void esp_schedule_fw_reset_recovery(struct esp_adapter *adapter);
 void esp_request_firmware_restart(struct esp_adapter *adapter);
 void esp_restart_firmware(struct esp_adapter *adapter);
 void esp_restart_firmware_generation(struct esp_adapter *adapter, u32 expected);
+bool esp_restart_firmware_transport_generation(struct esp_adapter *adapter,
+		u32 expected);
 bool esp_complete_reset_attempt(struct esp_adapter *adapter, u32 attempt_id, int ret);
 
 

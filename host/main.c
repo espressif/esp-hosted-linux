@@ -1559,23 +1559,49 @@ void esp_restart_firmware(struct esp_adapter *adapter)
 /* A timeout from an older firmware incarnation must not reset a newer one.
  * Transport-only recovery keeps the incarnation, so an ambiguous command that
  * timed out across it still forces the restart. */
-void esp_restart_firmware_generation(struct esp_adapter *adapter, u32 expected)
+static bool esp_restart_firmware_generation_inner(struct esp_adapter *adapter,
+		u32 expected, bool transport_fault)
 {
 	unsigned long flags;
 	u32 generation;
+	bool reconstructing;
 
 	spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
+	reconstructing = esp_boot_reconstructing(adapter);
 	if (!esp_recovery_allowed(adapter) ||
-	    expected != (u32)atomic_read(&adapter->cmd_incarnation) ||
-	    esp_boot_reconstructing(adapter) ||
-	    test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags)) {
+	    (!transport_fault &&
+	     (expected != (u32)atomic_read(&adapter->cmd_incarnation) || reconstructing)) ||
+	    (!reconstructing &&
+	     test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags))) {
 		spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
-		return;
+		return false;
 	}
+	/* The SDIO TX worker is joined before BOOT rebases credits. A
+	 * physical fault from that worker cannot be dismissed as a stale
+	 * command timeout merely because BOOT admission advanced incarnation.
+	 * A physically uncertain CMD53 invalidates bootstrap credits too.
+	 * Fence TX and the publication generation before waking its command
+	 * waiter. Let the reconstruction owner retire the failed publication;
+	 * do not dispatch a second reset concurrently with that owner. */
+	if (reconstructing)
+		esp_recovery_drop_tx_locked(adapter);
 	esp_schedule_recovery_locked(adapter, ESP_FW_RECOVERY_QUIET_MS, false, true);
 	generation = esp_mark_restart_locked(adapter);
 	spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
-	esp_dispatch_restart(adapter, generation);
+	if (!reconstructing)
+		esp_dispatch_restart(adapter, generation);
+	return true;
+}
+
+void esp_restart_firmware_generation(struct esp_adapter *adapter, u32 expected)
+{
+	esp_restart_firmware_generation_inner(adapter, expected, false);
+}
+
+bool esp_restart_firmware_transport_generation(struct esp_adapter *adapter,
+		u32 expected)
+{
+	return esp_restart_firmware_generation_inner(adapter, expected, true);
 }
 
 /* Publish reset quarantine before issuing a physical restart. */
