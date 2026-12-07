@@ -1312,6 +1312,26 @@ static long esp_cmd_wait_event_guard(struct esp_adapter *adapter,
 	return ret;
 }
 
+/* These commands use the established STA wire interface number, but do
+ * not own or require a Linux WLAN interface. Keep the allowlist explicit:
+ * WLAN response decoders may dereference priv. */
+static bool esp_cmd_adapter_owned(u8 cmd_code)
+{
+	switch (cmd_code) {
+	case CMD_SET_RADIO_SERVICE:
+	case CMD_GET_RADIO_SERVICE:
+	case CMD_START_OTA_UPDATE:
+	case CMD_START_OTA_WRITE:
+	case CMD_START_OTA_END:
+	case CMD_RAW_TP_ESP_TO_HOST:
+	case CMD_RAW_TP_HOST_TO_ESP:
+	case CMD_RAW_TP_BIDIRECTIONAL:
+		return true;
+	default:
+		return false;
+	}
+}
+
 static int wait_and_decode_cmd_resp(struct esp_wifi_device *priv,
 			struct command_node *cmd_node)
 {
@@ -1327,7 +1347,7 @@ static int wait_and_decode_cmd_resp(struct esp_wifi_device *priv,
 		return -EINVAL;
 	/* Do not dereference a possibly retired priv to find the owner. */
 	adapter = cmd_node->pool->adapter;
-	if (!priv) {
+	if (!priv && !esp_cmd_adapter_owned(cmd_node->cmd_code)) {
 		recycle_cmd_node(adapter, cmd_node);
 		return -EINVAL;
 	}
@@ -1825,6 +1845,9 @@ static struct command_node *prepare_command_request(struct esp_adapter *adapter,
 
 	if (!adapter)
 		return ERR_PTR(-EINVAL);
+
+	if (esp_cmd_adapter_owned(cmd_code))
+		return prepare_command_request_for_if(adapter, ESP_STA_IF, cmd_code, len);
 
 	priv = adapter->priv[ESP_STA_NW_IF];
 	if (!priv) {
@@ -3588,13 +3611,10 @@ int cmd_scan_request(struct esp_wifi_device *priv, struct cfg80211_scan_request 
 	return 0;
 }
 
-int esp_ota_finish_or_recover(struct esp_wifi_device *priv, int ret)
+int esp_ota_finish_or_recover(struct esp_adapter *adapter, int ret)
 {
-	struct esp_adapter *adapter;
-
-	if (!ret || !priv || !priv->adapter)
+	if (!ret || !adapter)
 		return ret;
-	adapter = priv->adapter;
 	if (test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags) ||
 	    test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags))
 		return ret;
@@ -3610,55 +3630,55 @@ int esp_ota_finish_or_recover(struct esp_wifi_device *priv, int ret)
 	return ret;
 }
 
-int cmd_process_ota_start(struct esp_wifi_device *priv)
+int cmd_process_ota_start(struct esp_adapter *adapter)
 {
 	u16 cmd_len;
 	struct command_node *cmd_node = NULL;
 	int ret;
 
-	if (!priv || !priv->adapter) {
+	if (!adapter) {
 		esp_err("Invalid argument\n");
 		return -EINVAL;
 	}
 
 	cmd_len = sizeof(struct command_header);
 
-	cmd_node = prepare_command_request(priv->adapter, CMD_START_OTA_UPDATE, cmd_len);
+	cmd_node = prepare_command_request(adapter, CMD_START_OTA_UPDATE, cmd_len);
 
 	if (IS_ERR_OR_NULL(cmd_node))
 		return cmd_prepare_err(cmd_node);
 
-	queue_cmd_node(priv->adapter, cmd_node, ESP_CMD_DFLT_PRIO);
+	queue_cmd_node(adapter, cmd_node, ESP_CMD_DFLT_PRIO);
 
-	ret = wait_and_decode_cmd_resp(priv, cmd_node);
+	ret = wait_and_decode_cmd_resp(NULL, cmd_node);
 
-	return esp_ota_finish_or_recover(priv, ret);
+	return esp_ota_finish_or_recover(adapter, ret);
 }
 
-int cmd_process_ota_write(struct esp_wifi_device *priv, char *ota_chunk, ssize_t nread)
+int cmd_process_ota_write(struct esp_adapter *adapter, char *ota_chunk, ssize_t nread)
 {
 	size_t cmd_len;
 	struct command_node *cmd_node = NULL;
 	struct cmd_ota_update_request * cmd_ota_req = NULL;
 	int ret;
 
-	if (!priv || !priv->adapter) {
+	if (!adapter) {
 		esp_err("Invalid argument\n");
 		return -EINVAL;
 	}
 	if (nread < 0 || nread > OTA_CHUNK_SIZE) {
 		esp_err("OTA write length invalid: %zd max=%u\n", nread, OTA_CHUNK_SIZE);
-		return esp_ota_finish_or_recover(priv, -EINVAL);
+		return esp_ota_finish_or_recover(adapter, -EINVAL);
 	}
 
 	if (esp_size_add_overflow(sizeof(struct cmd_ota_update_request),
 				  (size_t)nread, &cmd_len))
-		return esp_ota_finish_or_recover(priv, -EOVERFLOW);
+		return esp_ota_finish_or_recover(adapter, -EOVERFLOW);
 
-	cmd_node = prepare_command_request(priv->adapter, CMD_START_OTA_WRITE, cmd_len);
+	cmd_node = prepare_command_request(adapter, CMD_START_OTA_WRITE, cmd_len);
 
 	if (IS_ERR_OR_NULL(cmd_node))
-		return esp_ota_finish_or_recover(priv, cmd_prepare_err(cmd_node));
+		return esp_ota_finish_or_recover(adapter, cmd_prepare_err(cmd_node));
 
 	cmd_ota_req = (struct cmd_ota_update_request *) (cmd_node->cmd_skb->data +
 				sizeof(struct esp_payload_header));
@@ -3666,39 +3686,39 @@ int cmd_process_ota_write(struct esp_wifi_device *priv, char *ota_chunk, ssize_t
 	cmd_ota_req->ota_binary_len = esp_wire_cpu_to_le16((u16)nread);
 	memcpy(cmd_ota_req->ota_binary, ota_chunk, nread);
 
-	queue_cmd_node(priv->adapter, cmd_node, ESP_CMD_DFLT_PRIO);
+	queue_cmd_node(adapter, cmd_node, ESP_CMD_DFLT_PRIO);
 
-	ret = wait_and_decode_cmd_resp(priv, cmd_node);
+	ret = wait_and_decode_cmd_resp(NULL, cmd_node);
 
-	return esp_ota_finish_or_recover(priv, ret);
+	return esp_ota_finish_or_recover(adapter, ret);
 }
 
-int cmd_process_ota_end(struct esp_wifi_device *priv)
+int cmd_process_ota_end(struct esp_adapter *adapter)
 {
 	u16 cmd_len;
 	struct command_node *cmd_node = NULL;
 	int ret;
 
-	if (!priv || !priv->adapter) {
+	if (!adapter) {
 		esp_err("Invalid argument\n");
 		return -EINVAL;
 	}
 
 	cmd_len = sizeof(struct command_header);
 
-	cmd_node = prepare_command_request(priv->adapter, CMD_START_OTA_END, cmd_len);
+	cmd_node = prepare_command_request(adapter, CMD_START_OTA_END, cmd_len);
 
 	if (IS_ERR_OR_NULL(cmd_node))
-		return esp_ota_finish_or_recover(priv, cmd_prepare_err(cmd_node));
+		return esp_ota_finish_or_recover(adapter, cmd_prepare_err(cmd_node));
 
-	queue_cmd_node(priv->adapter, cmd_node, ESP_CMD_DFLT_PRIO);
+	queue_cmd_node(adapter, cmd_node, ESP_CMD_DFLT_PRIO);
 
-	ret = wait_and_decode_cmd_resp(priv, cmd_node);
+	ret = wait_and_decode_cmd_resp(NULL, cmd_node);
 
-	return esp_ota_finish_or_recover(priv, ret);
+	return esp_ota_finish_or_recover(adapter, ret);
 }
 
-int cmd_init_raw_tp_task_timer(struct esp_wifi_device *priv)
+int cmd_init_raw_tp_task_timer(struct esp_adapter *adapter)
 {
 	u16 cmd_len;
 	struct command_node *cmd_node = NULL;
@@ -3706,37 +3726,37 @@ int cmd_init_raw_tp_task_timer(struct esp_wifi_device *priv)
 	u32 run_id;
 	u32 mode;
 
-	if (!priv || !priv->adapter) {
+	if (!adapter) {
 		esp_err("Invalid argument\n");
 		return -EINVAL;
 	}
 
-	if (priv->adapter->raw_tp_frames > ESP_RAW_TP_MAX_FRAMES)
+	if (adapter->raw_tp_frames > ESP_RAW_TP_MAX_FRAMES)
 		return -EINVAL;
-	if (priv->adapter->raw_tp_frames &&
-	    !(priv->adapter->ext_capabilities & ESP_EXT_CAP_RAW_TP_FINITE))
+	if (adapter->raw_tp_frames &&
+	    !(adapter->ext_capabilities & ESP_EXT_CAP_RAW_TP_FINITE))
 		return -EOPNOTSUPP;
-	cmd_len = priv->adapter->raw_tp_frames ? sizeof(struct cmd_raw_tp_finite) :
+	cmd_len = adapter->raw_tp_frames ? sizeof(struct cmd_raw_tp_finite) :
 					       sizeof(struct cmd_raw_tp);
-	test_raw_tp_cleanup(priv->adapter);
-	mode = READ_ONCE(priv->adapter->raw_tp_mode);
-	run_id = esp_raw_tp_alloc_run_id(priv->adapter);
+	test_raw_tp_cleanup(adapter);
+	mode = READ_ONCE(adapter->raw_tp_mode);
+	run_id = esp_raw_tp_alloc_run_id(adapter);
 
 	/* Arm E2H before command publication, including the first seq0. */
 #if TEST_RAW_TP
 	if (mode & ESP_TEST_RAW_TP_ESP_TO_HOST)
-		RET_ON_FAIL(process_test_capabilities(priv->adapter,
+		RET_ON_FAIL(process_test_capabilities(adapter,
 						     ESP_TEST_RAW_TP_ESP_TO_HOST));
 #endif
 	if (mode == ESP_TEST_RAW_TP_ESP_TO_HOST) {
-		cmd_node = prepare_command_request(priv->adapter,
+		cmd_node = prepare_command_request(adapter,
 				CMD_RAW_TP_ESP_TO_HOST, cmd_len);
 	} else if (mode == ESP_TEST_RAW_TP_HOST_TO_ESP) {
-		cmd_node = prepare_command_request(priv->adapter,
+		cmd_node = prepare_command_request(adapter,
 				CMD_RAW_TP_HOST_TO_ESP, cmd_len);
 	} else if (mode == (ESP_TEST_RAW_TP_ESP_TO_HOST |
 			    ESP_TEST_RAW_TP_HOST_TO_ESP)) {
-		cmd_node = prepare_command_request(priv->adapter,
+		cmd_node = prepare_command_request(adapter,
 				CMD_RAW_TP_BIDIRECTIONAL, cmd_len);
 	} else {
 		return -EINVAL;
@@ -3748,13 +3768,13 @@ int cmd_init_raw_tp_task_timer(struct esp_wifi_device *priv)
 	cmd = (struct cmd_raw_tp *)(cmd_node->cmd_skb->data +
 				    sizeof(struct esp_payload_header));
 	cmd->run_id = esp_wire_cpu_to_le32(run_id);
-	if (priv->adapter->raw_tp_frames)
+	if (adapter->raw_tp_frames)
 		((struct cmd_raw_tp_finite *)cmd)->frame_count =
-			esp_wire_cpu_to_le32(priv->adapter->raw_tp_frames);
+			esp_wire_cpu_to_le32(adapter->raw_tp_frames);
 
-	queue_cmd_node(priv->adapter, cmd_node, ESP_CMD_DFLT_PRIO);
+	queue_cmd_node(adapter, cmd_node, ESP_CMD_DFLT_PRIO);
 
-	RET_ON_FAIL(wait_and_decode_cmd_resp(priv, cmd_node));
+	RET_ON_FAIL(wait_and_decode_cmd_resp(NULL, cmd_node));
 
 	return 0;
 }
@@ -3986,6 +4006,7 @@ int esp_commands_teardown(struct esp_adapter *adapter)
 
 	spin_lock_bh(&adapter->cmd_lock);
 	clear_bit(ESP_CMD_INIT_DONE, &adapter->state_flags);
+	clear_bit(ESP_DRIVER_ACTIVE, &adapter->state_flags);
 	spin_unlock_bh(&adapter->cmd_lock);
 
 	esp_cmd_abort_waiters(adapter);
@@ -4082,6 +4103,8 @@ int esp_commands_setup(struct esp_adapter *adapter)
 	}
 
 	spin_lock_bh(&adapter->cmd_lock);
+	/* Command transport belongs to the adapter, not a WLAN netdev. */
+	set_bit(ESP_DRIVER_ACTIVE, &adapter->state_flags);
 	set_bit(ESP_CMD_INIT_DONE, &adapter->state_flags);
 	spin_unlock_bh(&adapter->cmd_lock);
 	return 0;
@@ -4091,13 +4114,9 @@ int cmd_set_radio_service(struct esp_adapter *adapter, u8 service)
 {
     struct command_node *cmd_node;
     struct cmd_radio_service *cmd;
-    struct esp_wifi_device *priv;
 
     if (!adapter || service >= ESP_RADIO_SERVICE_MAX)
         return -EINVAL;
-    priv = adapter->priv[0];
-    if (!priv)
-        return -ENODEV;
 
     cmd_node = prepare_command_request(adapter, CMD_SET_RADIO_SERVICE,
                                        sizeof(struct cmd_radio_service));
@@ -4109,19 +4128,15 @@ int cmd_set_radio_service(struct esp_adapter *adapter, u8 service)
     cmd->requested = service;
 
     queue_cmd_node(adapter, cmd_node, ESP_CMD_HIGH_PRIO);
-    return wait_and_decode_cmd_resp(priv, cmd_node);
+    return wait_and_decode_cmd_resp(NULL, cmd_node);
 }
 
 int cmd_get_radio_service(struct esp_adapter *adapter)
 {
     struct command_node *cmd_node;
-    struct esp_wifi_device *priv;
 
     if (!adapter)
         return -EINVAL;
-    priv = adapter->priv[0];
-    if (!priv)
-        return -ENODEV;
 
     cmd_node = prepare_command_request(adapter, CMD_GET_RADIO_SERVICE,
                                        sizeof(struct command_header));
@@ -4129,7 +4144,7 @@ int cmd_get_radio_service(struct esp_adapter *adapter)
         return cmd_prepare_err(cmd_node);
 
     queue_cmd_node(adapter, cmd_node, ESP_CMD_HIGH_PRIO);
-    return wait_and_decode_cmd_resp(priv, cmd_node);
+    return wait_and_decode_cmd_resp(NULL, cmd_node);
 }
 
 int cmd_set_wow_config(struct esp_wifi_device *priv, struct cfg80211_wowlan *wowlan)

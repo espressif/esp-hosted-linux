@@ -144,7 +144,7 @@ EH_RTC32K_FREE(BT_CTS_PIN, "Bluetooth HCI UART CTS");
 
 #ifdef CONFIG_ESP_THREAD_RCP_UART
 _Static_assert(CONFIG_ESP_THREAD_RCP_UART_PORT >= 0 &&
-               CONFIG_ESP_THREAD_RCP_UART_PORT < SOC_UART_HP_NUM,
+               CONFIG_ESP_THREAD_RCP_UART_PORT < SOC_UART_NUM,
                "Thread RCP UART port is not available on this target");
 _Static_assert(CONFIG_ESP_THREAD_RCP_UART_TX_PIN >= 0 &&
                CONFIG_ESP_THREAD_RCP_UART_RX_PIN >= 0,
@@ -159,6 +159,13 @@ _Static_assert(GPIO_IS_VALID_GPIO(CONFIG_ESP_THREAD_RCP_UART_RX_PIN), "Thread RC
 _Static_assert(CONFIG_ESP_THREAD_RCP_UART_TX_PIN != CONFIG_ESP_THREAD_RCP_UART_RX_PIN, "Thread RCP UART TX and RX must use different GPIOs");
 EH_RTC32K_FREE(CONFIG_ESP_THREAD_RCP_UART_TX_PIN, "Thread RCP UART TX");
 EH_RTC32K_FREE(CONFIG_ESP_THREAD_RCP_UART_RX_PIN, "Thread RCP UART RX");
+#endif
+#if defined(CONFIG_IDF_TARGET_ESP32C5) || defined(CONFIG_IDF_TARGET_ESP32C6)
+_Static_assert(CONFIG_ESP_THREAD_RCP_UART_PORT < SOC_UART_HP_NUM ||
+               (CONFIG_ESP_THREAD_RCP_UART_PORT == SOC_UART_HP_NUM &&
+                CONFIG_ESP_THREAD_RCP_UART_TX_PIN == LP_U0TXD_GPIO_NUM &&
+                CONFIG_ESP_THREAD_RCP_UART_RX_PIN == LP_U0RXD_GPIO_NUM),
+               "C5/C6 Thread RCP LP UART must use its fixed TX/RX GPIOs");
 #endif
 #define EH_THREAD_FREE(pin, owner) _Static_assert((CONFIG_ESP_THREAD_RCP_UART_TX_PIN < 0 || CONFIG_ESP_THREAD_RCP_UART_TX_PIN != (pin)) && (CONFIG_ESP_THREAD_RCP_UART_RX_PIN < 0 || CONFIG_ESP_THREAD_RCP_UART_RX_PIN != (pin)), "Thread RCP UART pin conflicts with " owner)
 #endif

@@ -197,7 +197,14 @@ class PinValidationTests(unittest.TestCase):
             (root / "soc/uart_pins.h").write_text(
                 f"#define U0TXD_GPIO_NUM {tx}\n#define U0RXD_GPIO_NUM {rx}\n"
             )
-            (root / "soc/soc_caps.h").write_text(f"#define SOC_UART_HP_NUM {uart_count}\n")
+            lp_uart = target in ("ESP32C5", "ESP32C6")
+            if lp_uart:
+                with (root / "soc/uart_pins.h").open("a") as pins:
+                    pins.write("#define LP_U0TXD_GPIO_NUM 5\n#define LP_U0RXD_GPIO_NUM 4\n")
+            (root / "soc/soc_caps.h").write_text(
+                f"#define SOC_UART_HP_NUM {uart_count}\n"
+                f"#define SOC_UART_NUM {uart_count + int(lp_uart)}\n"
+            )
             slot = 1 if target == "ESP32" else 0
             (root / "soc/sdio_slave_pins.h").write_text(
                 "\n".join(
@@ -419,6 +426,37 @@ class PinValidationTests(unittest.TestCase):
                                "CONFIG_ESP_SPI_GPIO_DATA_READY": 14})
         self.compile(custom | {"CONFIG_ESP_SPI_GPIO_DATA_READY": 8},
                      "SPI bus, Handshake and Data Ready GPIOs must be unique")
+
+    def test_lp_thread_uart(self):
+        for target in ("ESP32C5", "ESP32C6"):
+            for mode in ("SPI", "QSPI", "SDIO"):
+                config = next(c for t, m, c in transport_configs()
+                              if t == target and m == mode)
+                # Card detect is optional; C5 GPIO4 is the LP UART RX.
+                config = config | {"CONFIG_SDIO_CARD_DETECTION_PIN_SUPPORT": 0}
+                thread = {
+                    "CONFIG_ESP_THREAD_RCP_UART": 1,
+                    "CONFIG_ESP_THREAD_RCP_UART_PORT": 2,
+                    "CONFIG_ESP_THREAD_RCP_UART_TX_PIN": 5,
+                    "CONFIG_ESP_THREAD_RCP_UART_RX_PIN": 4,
+                }
+                with self.subTest(target=target, mode=mode):
+                    self.compile(config | thread)
+                    self.compile(config | thread | hci_config(target, hci_pins(target, mode)), hci_check="")
+                    self.compile(config | thread | {"CONFIG_ESP_THREAD_RCP_UART_TX_PIN": 4},
+                                 "Thread RCP UART TX and RX must use different GPIOs")
+                    self.compile(config | thread | {"CONFIG_ESP_THREAD_RCP_UART_RX_PIN": 3},
+                                 "Thread RCP LP UART must use its fixed TX/RX GPIOs")
+                    self.compile(config | thread | {"CONFIG_ESP_THREAD_RCP_UART_PORT": 3},
+                                 "Thread RCP UART port is not available")
+                    self.compile(config | thread | hci_config(target, hci_pins(target, mode)) |
+                                 {"CONFIG_ESP_THREAD_RCP_UART_PORT": 1},
+                                 "Bluetooth HCI UART and Thread RCP UART must use different UART controllers", hci_check="")
+                    if target == "ESP32C5" and mode != "SDIO":
+                        self.compile(config | thread | hci_config(target, hci_pins(target, mode), True),
+                                     "Bluetooth HCI UART flow-control pin conflicts", hci_check="")
+                    else:
+                        self.compile(config | thread | hci_config(target, hci_pins(target, mode), True), hci_check="")
 
     def test_thread_on_download_strap(self):
         config = next(c for t, m, c in transport_configs()

@@ -242,9 +242,16 @@ The build checks GPIO validity, duplicate assignments and conflicts between acti
 
 See [Bluetooth](../guides/bluetooth.md#hci-over-uart) for Linux setup.
 
-## OpenThread RCP over UART on ESP32-S31
+## OpenThread RCP over UART
 
-Thread RCP normally uses the Hosted transport. For a dedicated UART, the default port is UART2 at 460800 baud without hardware flow control. The default TX/RX GPIOs are 16/17. Select different pins only if needed using `CONFIG_ESP_THREAD_RCP_UART_TX_PIN` and `CONFIG_ESP_THREAD_RCP_UART_RX_PIN`. Use a different UART for Bluetooth HCI if both are enabled. See [IEEE 802.15.4 / Thread RCP](../guides/thread-rcp.md).
+Thread RCP normally uses the Hosted transport. On ESP32-C5, ESP32-C6 and ESP32-S31, a dedicated UART is also available. The default port is UART2 at 460800 baud without hardware flow control.
+
+| ESP target | UART2 TX GPIO | UART2 RX GPIO |
+|---|---:|---:|
+| ESP32-C5 / ESP32-C6 (LP UART) | 5 | 4 |
+| ESP32-S31 | 16 | 17 |
+
+The C5/C6 LP UART2 pins are fixed by the IO-MUX. A free HP UART may use board-specific pins selected with `CONFIG_ESP_THREAD_RCP_UART_TX_PIN` and `CONFIG_ESP_THREAD_RCP_UART_RX_PIN`. Cross TX/RX, connect ground and match the I/O voltage. Use different UART controllers for Bluetooth HCI and Thread RCP, and keep both separate from the console and runtime transport. See [IEEE 802.15.4 / Thread RCP](../guides/thread-rcp.md).
 
 ## Manufacturing access
 

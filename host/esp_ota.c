@@ -17,14 +17,6 @@ int esp_start_ota(struct esp_adapter *adapter, const char *path)
 	if (test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags) ||
 	    test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags))
 		return -ESHUTDOWN;
-	/* OTA commands currently use the station command channel. An RCP-only
-	 * or partially reconstructed slave need not have a station interface;
-	 * never forward NULL priv through cmd_process_ota_*(). */
-	if (!READ_ONCE(adapter->priv[ESP_STA_NW_IF])) {
-		esp_adapter_warn(adapter, "OTA rejected: station command channel unavailable on esp%d\n",
-			 adapter->instance_id);
-		return -ENODEV;
-	}
 
 	ota_chunk = kmalloc(OTA_CHUNK_SIZE, GFP_KERNEL);
 
@@ -42,7 +34,7 @@ int esp_start_ota(struct esp_adapter *adapter, const char *path)
 	}
 
 	set_bit(ESP_OTA_IN_PROGRESS, &adapter->state_flags);
-	ret = cmd_process_ota_start(adapter->priv[ESP_STA_NW_IF]);
+	ret = cmd_process_ota_start(adapter);
 	if (ret) {
 		esp_adapter_err(adapter, "OTA start failed: %d\n", ret);
 		goto done;
@@ -57,7 +49,7 @@ int esp_start_ota(struct esp_adapter *adapter, const char *path)
 		while ((nread = esp_kernel_read(file, ota_chunk,
 					     OTA_CHUNK_SIZE, &file->f_pos)) > 0) {
 			chunk++;
-			ret = cmd_process_ota_write(adapter->priv[ESP_STA_NW_IF], ota_chunk, nread);
+			ret = cmd_process_ota_write(adapter, ota_chunk, nread);
 			if (ret) {
 				esp_adapter_err(adapter, "OTA write failed at chunk %d offset %zu nread=%zd\n",
 					chunk, written, nread);
@@ -75,11 +67,11 @@ int esp_start_ota(struct esp_adapter *adapter, const char *path)
 	if (nread < 0) {
 		esp_adapter_err(adapter, "Failed to read OTA image %s\n", path);
 		ret = (int)nread;
-		esp_ota_finish_or_recover(adapter->priv[ESP_STA_NW_IF], ret);
+		esp_ota_finish_or_recover(adapter, ret);
 		goto done;
 	}
 
-	ret = cmd_process_ota_end(adapter->priv[ESP_STA_NW_IF]);
+	ret = cmd_process_ota_end(adapter);
 	if (ret)
 		esp_adapter_err(adapter, "cmd_process_ota_end failed: %d\n", ret);
 

@@ -525,6 +525,8 @@ static bool esp_spi_bootstrap_frame_valid(struct esp_adapter *adapter,
 	 * unchecked all-zero checksum on the privileged reboot ACK path. */
 	bool needs_sum = !boot || rx_sum;
 	bool cap = false, chip = false, fw = false, clk = false;
+	bool ext_seen = false, wlan_spi = false;
+	u32 bus = 0;
 	u16 calc;
 	const u8 *pos;
 	int left;
@@ -580,8 +582,7 @@ static bool esp_spi_bootstrap_frame_valid(struct esp_adapter *adapter,
 						memcpy(&cap32, pos + 2, sizeof(cap32));
 						capability = le32_to_cpu(cap32);
 					}
-					if (!(capability & ESP_WLAN_SPI_SUPPORT))
-						return false;
+					wlan_spi = !!(capability & ESP_WLAN_SPI_SUPPORT);
 					if (capability & ESP_CHECKSUM_ENABLED)
 						needs_sum = true;
 				}
@@ -603,7 +604,16 @@ static bool esp_spi_bootstrap_frame_valid(struct esp_adapter *adapter,
 					return false;
 				clk = true;
 				break;
-			case ESP_BOOTUP_EXT_CAPABILITY:
+			case ESP_BOOTUP_EXT_CAPABILITY: {
+				__le32 value;
+
+				if (ext_seen || n != sizeof(value))
+					return false;
+				ext_seen = true;
+				memcpy(&value, pos + 2, sizeof(value));
+				bus = le32_to_cpu(value) & ESP_EXT_CAP_TRANSPORT_MASK;
+				break;
+			}
 			case ESP_BOOTUP_RX_BUF_SIZE:
 				if (n != sizeof(u32))
 					return false;
@@ -618,7 +628,8 @@ static bool esp_spi_bootstrap_frame_valid(struct esp_adapter *adapter,
 			pos += 2 + n;
 			left -= 2 + n;
 		}
-		if (!cap || !chip || !fw)
+		if (!cap || !chip || !fw ||
+		    (bus ? bus != ESP_EXT_CAP_TRANSPORT_SPI : !wlan_spi))
 			return false;
 	} else if (hdr->packet_type != PACKET_TYPE_COMMAND_RESPONSE ||
 		   len < sizeof(struct command_header)) {

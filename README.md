@@ -4,7 +4,7 @@
 
 # ESP-Hosted-Linux
 
-ESP-Hosted-Linux runs Wi-Fi and Bluetooth on supported Espressif SoCs. On targets with an IEEE 802.15.4 radio, it can also expose an IEEE 802.15.4 Radio Co-Processor (RCP) to the host. The firmware backend uses ESP-IDF's OpenThread RCP and HDLC-framed Spinel; compatible Thread and Zigbee Radio Spinel host stacks can use the same RCP interface. Wi-Fi data and control use SDIO, SPI, SPI-HD/QSPI or USB. Hosted Bluetooth HCI and RCP traffic can share that transport. Bluetooth HCI can use UART on supported targets, and ESP32-S31 can place the RCP on a dedicated UART.
+ESP-Hosted-Linux runs Wi-Fi and Bluetooth on supported Espressif SoCs. On targets with an IEEE 802.15.4 radio, it can also expose an IEEE 802.15.4 Radio Co-Processor (RCP) to the host. The firmware backend uses ESP-IDF's OpenThread RCP and HDLC-framed Spinel; compatible Thread and Zigbee Radio Spinel host stacks can use the same RCP interface. Wi-Fi data and control use SDIO, SPI, SPI-HD/QSPI or USB. Hosted Bluetooth HCI and RCP traffic can share that transport. Bluetooth HCI can use UART on supported targets, and ESP32-C5, ESP32-C6 and ESP32-S31 can place the RCP on a dedicated UART.
 
 Linux uses its normal interfaces: `cfg80211`/`nl80211` and a `wlanX` netdev for Wi-Fi, Linux HCI for Bluetooth, and `/dev/esp_rcp0` for the hosted OpenThread Spinel stream. Existing tools such as `wpa_supplicant`, `hostapd`, `iw`, BlueZ, and OpenThread POSIX (`ot-daemon`) are used on the host.
 

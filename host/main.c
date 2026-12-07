@@ -2041,7 +2041,7 @@ static void esp_radio_service_work(struct work_struct *work)
 again:
 	published = false;
 	generation = atomic_read(&adapter->fw_recovery_gen);
-	if (!esp_data_session_ready(adapter) || !adapter->priv[0] ||
+	if (!esp_data_session_ready(adapter) ||
 	    READ_ONCE(adapter->fw_publication) == ESP_BOOT_WLAN)
 		return;
 
@@ -2625,7 +2625,7 @@ static int process_event_esp_bootup(struct esp_adapter *adapter, u8 *evt_buf, u8
 #if TEST_RAW_TP
 		/* Firmware setup is a constituent of reconstruction. The host
 		 * producer/timer is published only after reconstruction succeeds. */
-		ret = cmd_init_raw_tp_task_timer(adapter->priv[ESP_STA_NW_IF]);
+		ret = cmd_init_raw_tp_task_timer(adapter);
 		if (ret)
 			goto fail_after_commit;
 #else
@@ -2931,12 +2931,23 @@ static int esp_add_card(struct esp_adapter *adapter)
 	if (!adapter)
 		return -EINVAL;
 
-	/* A firmware-only restart may retain the wiphy and an existing user
-	 * monitor interface. Never register a second wiphy for that binding. */
-	reuse_wiphy = !!adapter->wiphy;
 	ret = esp_commands_setup(adapter);
 	if (ret)
 		return ret;
+
+	/* Radio-only images retain adapter command admission, but own no WLAN. */
+	if (!(adapter->capabilities & adapter->if_ops->wlan_cap)) {
+		if (adapter->wiphy) {
+			ret = esp_remove_wiphy(adapter);
+			if (ret)
+				goto rollback_commands;
+		}
+		clear_bit(ESP_CLEANUP_IN_PROGRESS, &adapter->state_flags);
+		return 0;
+	}
+
+	/* A firmware-only restart may retain the wiphy and monitor interface. */
+	reuse_wiphy = !!adapter->wiphy;
 
 	if (!reuse_wiphy) {
 		ret = esp_add_wiphy(adapter);
@@ -3371,6 +3382,10 @@ static void process_rx_packet(struct esp_adapter *adapter, struct sk_buff *skb)
 	skb_pull(skb, offset);
 
 	if (payload_header->if_type == ESP_STA_IF || payload_header->if_type == ESP_AP_IF) {
+		if (payload_header->packet_type == PACKET_TYPE_COMMAND_RESPONSE) {
+			process_cmd_resp(adapter, skb);
+			return;
+		}
 		priv = get_priv_from_payload_header(adapter, payload_header);
 		if (!priv) {
 			dev_kfree_skb_any(skb);
@@ -3398,8 +3413,6 @@ static void process_rx_packet(struct esp_adapter *adapter, struct sk_buff *skb)
 			priv->stats.rx_bytes += skb->len;
 			NETIF_RX_NI(skb);
 			priv->stats.rx_packets++;
-		} else if (payload_header->packet_type == PACKET_TYPE_COMMAND_RESPONSE) {
-			process_cmd_resp(priv->adapter, skb);
 		} else if (payload_header->packet_type == PACKET_TYPE_EVENT) {
 			process_cmd_event(priv, skb);
 			dev_kfree_skb_any(skb);

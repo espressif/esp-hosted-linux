@@ -115,7 +115,27 @@ sudo systemctl disable hciuart
 
 Remove any `console=serial0,...` setting from the active kernel command line before using that UART for HCI. Recent Raspberry Pi OS images keep the command line in `/boot/firmware/cmdline.txt`.
 
-Raspberry Pi 5 has different default UART routing from earlier boards. Check the active `/dev/serial0` mapping before assuming it points to physical pins 8 and 10.
+### Raspberry Pi 5 and other RP1-based models
+
+On Raspberry Pi 5, the debug UART and the 40-pin header UART0 are separate
+controllers. Do not use the legacy pinmux values or assume `/dev/serial0`
+points to the header. In the active boot configuration, enable the RP1 UART:
+
+```text
+dtoverlay=uart0-pi5,ctsrts
+```
+
+For two-wire H4, use `dtoverlay=uart0-pi5` without `ctsrts`. The earlier
+`disable-bt` procedure applies to pre-RP1 boards that share their header UART
+with onboard Bluetooth; it is not required to enable RP1 UART0. Reboot, then
+check `sudo pinctrl get 14-17` for TXD0/RXD0 and, for four-wire HCI, CTS0/RTS0.
+Ensure the UART is not used by a console/getty or another service.
+
+The `rpi_init.sh btuart` and `btuart_2pins` options validate the live RP1
+pinmux and resolve the header tty from its Device Tree node before changing
+the Hosted transport. They do not remux RP1 GPIOs or attach HCI; use the
+reported device with the H4 attachment procedure in [Bluetooth](../guides/bluetooth.md#hci-over-uart).
+The ESP firmware pin assignments must match the actual board wiring.
 
 ## `rpi_init.sh` helper
 
@@ -140,8 +160,8 @@ Useful arguments include:
 | Argument | Purpose |
 |---|---|
 | `ap_support` | Build with access-point support |
-| `btuart` | Configure Raspberry Pi pins for 4-wire HCI UART |
-| `btuart_2pins` | Configure Raspberry Pi TX/RX pins for HCI UART without hardware flow control |
+| `btuart` | Prepare legacy Pi pins or validate RP1 pinmux and tty for four-wire HCI UART |
+| `btuart_2pins` | Prepare legacy Pi pins or validate RP1 TX/RX and tty for two-wire HCI UART |
 | `resetgpio=<BCM-number>` | Override ESP reset GPIO for SPI or SPI-HD; default is BCM6 (`resetpin=` is accepted as an alias) |
 | `handshakegpio=<BCM-number>` | Override Handshake GPIO in SPI Device Tree overlay; default is BCM22 |
 | `datareadygpio=<BCM-number>` | Set Data Ready GPIO; use BCM12 for the shared reference wiring in both transports |

@@ -4767,6 +4767,24 @@ int esp_cmd_dispatch(uint8_t if_type, uint8_t *payload, uint16_t payload_len)
         return ESP_ERR_NOT_SUPPORTED;
     }
 
+#if !CONFIG_ESP_HOSTED_WIFI_ENABLED
+    switch (header->cmd_code) {
+    case CMD_SET_RADIO_SERVICE:
+    case CMD_GET_RADIO_SERVICE:
+    case CMD_HOST_REBOOT:
+    case CMD_START_OTA_UPDATE:
+    case CMD_START_OTA_WRITE:
+    case CMD_START_OTA_END:
+    case CMD_RAW_TP_ESP_TO_HOST:
+    case CMD_RAW_TP_HOST_TO_ESP:
+    case CMD_RAW_TP_BIDIRECTIONAL:
+        break;
+    default:
+        send_command_resp(if_type, header->cmd_code, CMD_RESPONSE_UNSUPPORTED, NULL, 0);
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+#endif
+
     if (payload_len < entry->min_payload_len) {
         ESP_LOGE(TAG, "CMD_RX_TRUNCATED handler=%s len=%u expected=%u; rejecting command",
                  entry->name, payload_len, entry->min_payload_len);

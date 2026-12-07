@@ -486,28 +486,58 @@ menu "Example Configuration"
         help
             Enable/disable sleeps while OTA operations
 
-    config ESP_HOSTED_RCP
-        bool "IEEE 802.15.4 RCP byte stream over ESP-Hosted"
-        depends on SOC_IEEE802154_SUPPORTED
-        default y if IDF_TARGET_ESP32S31
-        default n
+    config ESP_HOSTED_WIFI_ENABLED
+        bool "Enable Wi-Fi over ESP-Hosted"
+        depends on SOC_WIFI_SUPPORTED
+        default y
         help
-            Add a stack-agnostic Spinel/HDLC byte-stream channel over the
-            selected ESP-Hosted transport. This is the preferred
-            ESP32-S31 product transport whenever ESP-Hosted is used: it reuses
-            the existing framed, flow-controlled host bus and avoids a separate
-            UART integration. Dedicated Thread UART RCP remains available as an
-            explicit opt-in for products that intentionally keep radio host
-            interfaces physically separate.
+            Disable Wi-Fi initialization and WLAN advertisement for radio-only
+            products. The selected Hosted bus remains available for control.
+
+    config OPENTHREAD_ENABLED # ignore: multiple-definition
+        bool "Enable IEEE 802.15.4 / Thread RCP"
+        depends on SOC_IEEE802154_SUPPORTED
+        help
+            Enable the native radio for host-controlled Spinel operation.
+
+    if OPENTHREAD_ENABLED
+    choice OPENTHREAD_DEVICE_TYPE # ignore: multiple-definition
+        prompt "IEEE 802.15.4 role"
+        default OPENTHREAD_RADIO
+
+        config OPENTHREAD_RADIO # ignore: multiple-definition
+            bool "Radio Co-Processor"
+    endchoice
+
+    choice OPENTHREAD_RCP_TRANSPORT # ignore: multiple-definition
+        prompt "Thread RCP host interface"
+        depends on OPENTHREAD_RADIO
+        default OPENTHREAD_RCP_CUSTOM
+
+        config OPENTHREAD_RCP_CUSTOM # ignore: multiple-definition
+            bool "ESP-Hosted transport"
+
+        config OPENTHREAD_RCP_UART # ignore: multiple-definition
+            bool "Dedicated UART"
+            depends on IDF_TARGET_ESP32C5 || IDF_TARGET_ESP32C6 || IDF_TARGET_ESP32S31
+            select UART_ISR_IN_IRAM
+    endchoice
+    endif
 
     config ESP_HOSTED_RCP_LOOPBACK_TEST
         bool "RCP transport loopback test backend"
-        depends on ESP_HOSTED_RCP
+        depends on SOC_IEEE802154_SUPPORTED
+        depends on !OPENTHREAD_ENABLED || (OPENTHREAD_RADIO && OPENTHREAD_RCP_CUSTOM)
         default n
         help
-            Echo Host-to-ESP RCP bytes back to the host instead of passing
-            them to a radio backend. Test-only; validates the Hosted byte
-            stream over the selected Hosted transport without an ESP-IDF custom RCP transport.
+            Test-only byte echo, not a radio implementation.
+
+    config ESP_HOSTED_RCP
+        bool
+        depends on SOC_IEEE802154_SUPPORTED
+        default y if ESP_HOSTED_RCP_LOOPBACK_TEST
+        default y if OPENTHREAD_ENABLED && OPENTHREAD_RADIO && OPENTHREAD_RCP_CUSTOM
+        default n
 
     config ESP_HOSTED_RCP_LOOPBACK_DELAY_MS
         int "RCP loopback response delay (test only)"
@@ -520,7 +550,7 @@ menu "Example Configuration"
             no effect unless the test-only loopback backend is enabled.
 
     config ESP_HOSTED_RCP_OPENTHREAD
-        bool "Bind Hosted RCP stream to ESP-IDF OpenThread RCP"
+        bool
         depends on ESP_HOSTED_RCP && !ESP_HOSTED_RCP_LOOPBACK_TEST
         depends on OPENTHREAD_ENABLED && OPENTHREAD_RADIO && OPENTHREAD_RCP_CUSTOM
         default y
@@ -539,11 +569,11 @@ menu "Example Configuration"
             Overflow is session-fatal rather than silently dropping Spinel bytes.
 
     config ESP_THREAD_RCP_UART
-        bool "Expose OpenThread RCP over a dedicated UART (explicit opt-in)"
-        depends on IDF_TARGET_ESP32S31 && SOC_IEEE802154_SUPPORTED
+        bool
+        depends on SOC_IEEE802154_SUPPORTED && (IDF_TARGET_ESP32C5 || IDF_TARGET_ESP32C6 || IDF_TARGET_ESP32S31)
         depends on OPENTHREAD_ENABLED && OPENTHREAD_RADIO && OPENTHREAD_RCP_UART
         depends on !ESP_HOSTED_RCP
-        default n
+        default y
         help
             Start the native IEEE 802.15.4 OpenThread RCP on a UART that is
             independent of ESP-Hosted. Prefer ESP_HOSTED_RCP when a Hosted transport
@@ -555,11 +585,13 @@ menu "Example Configuration"
     config ESP_THREAD_RCP_UART_PORT
         int "Dedicated Thread RCP UART port"
         depends on ESP_THREAD_RCP_UART
-        range 0 3
+        range 0 2 if IDF_TARGET_ESP32C5 || IDF_TARGET_ESP32C6
+        range 0 3 if IDF_TARGET_ESP32S31
         default 2
         help
-            ESP32-S31 high-performance UART used for Thread Spinel. UART2 is
-            the default so Bluetooth HCI can independently use UART1.
+            UART2 leaves UART1 available for independent Bluetooth HCI.
+            On C5/C6 UART2 is the LP UART with fixed IO-MUX pins.
+            UART0 requires the console to use a different interface.
 
     config ESP_THREAD_RCP_UART_BAUD
         int "Dedicated Thread RCP UART baud rate"
@@ -571,17 +603,19 @@ menu "Example Configuration"
         int "Dedicated Thread RCP UART TX GPIO"
         depends on ESP_THREAD_RCP_UART
         range 0 61
-        default 16
+        default 16 if IDF_TARGET_ESP32S31
+        default 5 if IDF_TARGET_ESP32C5 || IDF_TARGET_ESP32C6
         help
-            Select a free output GPIO. GPIO16 is the S31 default.
+            Select a free output GPIO. C5/C6 LP UART requires GPIO5.
 
     config ESP_THREAD_RCP_UART_RX_PIN
         int "Dedicated Thread RCP UART RX GPIO"
         depends on ESP_THREAD_RCP_UART
         range 0 61
-        default 17
+        default 17 if IDF_TARGET_ESP32S31
+        default 4 if IDF_TARGET_ESP32C5 || IDF_TARGET_ESP32C6
         help
-            Select a free input GPIO. GPIO17 is the S31 default.
+            Select a free input GPIO. C5/C6 LP UART requires GPIO4.
 
     config ESP_SERIAL_DEBUG
         bool "Debug Serial driver data path"
