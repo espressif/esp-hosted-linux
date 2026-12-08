@@ -569,6 +569,9 @@ static int spi_hd_queue_rx_frame(interface_buffer_handle_t *frame)
 static void spi_hd_consume_segment(const uint8_t *data, size_t len)
 {
     if (len & (SPIHD_FRAME_ALIGNMENT - 1)) {
+        ESP_LOGE(TAG, "SPI-HD RX DMA unaligned: actual=%u assembly=%u expected=%u credits=%" PRIu32,
+                 (unsigned int)len, (unsigned int)s_frame_len,
+                 (unsigned int)s_frame_expected, s_rx_ready_segments);
         spi_hd_transport_fatal("unaligned RX DMA segment", ESP_ERR_INVALID_SIZE);
         return;
     }
