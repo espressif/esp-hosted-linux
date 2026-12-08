@@ -554,15 +554,8 @@ static bool spi_hd_update_expected(void)
 
 static int spi_hd_queue_rx_frame(interface_buffer_handle_t *frame)
 {
-    QueueHandle_t queue;
+    QueueHandle_t queue = spi_hd_rx_queue[esp_hosted_spi_queue_priority(frame->if_type)];
     BaseType_t ret;
-
-    if (frame->if_type == ESP_INTERNAL_IF)
-        queue = spi_hd_rx_queue[PRIO_Q_HIGH];
-    else if (frame->if_type == ESP_HCI_IF || frame->if_type == ESP_RCP_IF)
-        queue = spi_hd_rx_queue[PRIO_Q_MID];
-    else
-        queue = spi_hd_rx_queue[PRIO_Q_LOW];
 
     ret = spi_hd_wait_queue_send(queue, frame);
     if (ret != pdTRUE)
@@ -630,8 +623,7 @@ static void spi_hd_consume_segment(const uint8_t *data, size_t len)
         s_frame_len = 0;
         s_frame_expected = 0;
         if (spi_hd_queue_rx_frame(&frame) != ESP_OK) {
-            if (frame.free_buf_handle && frame.priv_buffer_handle)
-                frame.free_buf_handle(frame.priv_buffer_handle);
+            esp_hosted_spi_release_owned(&frame);
             if (spi_hd_is_running())
                 spi_hd_transport_fatal("hosted RX queue ownership lost", ESP_FAIL);
             return;

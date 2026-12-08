@@ -618,16 +618,9 @@ static int process_spi_rx(interface_buffer_handle_t *buf_handle, size_t received
     buf_handle->payload_len = le16toh(header->len) + offset;
     buf_handle->priv_buffer_handle = buf_handle->payload;
 
-    if (header->if_type == ESP_INTERNAL_IF) {
-        ret = xQueueSend(spi_rx_queue[PRIO_Q_HIGH], buf_handle, portMAX_DELAY);
-    } else if (header->if_type == ESP_RCP_IF) {
-        ret = xQueueSend(spi_rx_queue[PRIO_Q_MID], buf_handle,
-                         pdMS_TO_TICKS(ESP_HOSTED_RCP_TX_TIMEOUT_MS));
-    } else if (header->if_type == ESP_HCI_IF) {
-        ret = xQueueSend(spi_rx_queue[PRIO_Q_MID], buf_handle, portMAX_DELAY);
-    } else {
-        ret = xQueueSend(spi_rx_queue[PRIO_Q_LOW], buf_handle, portMAX_DELAY);
-    }
+    ret = xQueueSend(spi_rx_queue[esp_hosted_spi_queue_priority(header->if_type)],
+                     buf_handle, header->if_type == ESP_RCP_IF ?
+                     pdMS_TO_TICKS(ESP_HOSTED_RCP_TX_TIMEOUT_MS) : portMAX_DELAY);
 
     if (ret != pdTRUE) {
         spi_fail_rcp_rx(header, "SPI H2E RX queue stalled");
@@ -1174,27 +1167,15 @@ static int32_t esp_spi_write(interface_handle_t *handle, interface_buffer_handle
     }
 #endif
 
-    if (header->if_type == ESP_INTERNAL_IF) {
-        ret = xQueueSend(spi_tx_queue[PRIO_Q_HIGH], &tx_buf_handle, portMAX_DELAY);
-    } else if (header->if_type == ESP_RCP_IF) {
-        /*
-         * The generic Hosted queue is bounded, but SPI has this second
-         * transport-specific queue. Do not let a stalled host pin the
-         * OpenThread/NCP send path here indefinitely.
-         */
-        ret = xQueueSend(spi_tx_queue[PRIO_Q_MID], &tx_buf_handle,
-                         pdMS_TO_TICKS(ESP_HOSTED_RCP_TX_TIMEOUT_MS));
-    } else if (header->if_type == ESP_HCI_IF) {
-        ret = xQueueSend(spi_tx_queue[PRIO_Q_MID], &tx_buf_handle, portMAX_DELAY);
-    } else {
-        ret = xQueueSend(spi_tx_queue[PRIO_Q_LOW], &tx_buf_handle, portMAX_DELAY);
-    }
+    /* Do not let a stalled host pin the OpenThread/NCP send path
+     * indefinitely in this second transport-specific queue. */
+    ret = xQueueSend(spi_tx_queue[esp_hosted_spi_queue_priority(header->if_type)],
+                     &tx_buf_handle, header->if_type == ESP_RCP_IF ?
+                     pdMS_TO_TICKS(ESP_HOSTED_RCP_TX_TIMEOUT_MS) : portMAX_DELAY);
 
     if (ret != pdTRUE) {
         if (tx_buf_handle.payload) {
-            if (tx_buf_handle.free_buf_handle && tx_buf_handle.priv_buffer_handle) {
-                tx_buf_handle.free_buf_handle(tx_buf_handle.priv_buffer_handle);
-            }
+            esp_hosted_spi_release_owned(&tx_buf_handle);
         }
         if (buf_handle->if_type == ESP_TEST_IF) {
             debug_raw_tp_tx_failed(buf_handle->raw_tp_run_id, 1);
