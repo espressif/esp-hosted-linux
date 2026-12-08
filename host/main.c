@@ -1211,6 +1211,61 @@ static bool esp_boot_generation_current_locked(struct esp_adapter *adapter,
 		generation == atomic_read(&adapter->fw_recovery_gen);
 }
 
+/* Reset intent is distinct from a transport resync. A queued BOOT may
+ * adopt the current transport generation, but never cross a firmware reset. */
+static bool esp_boot_reset_epoch_current_locked(struct esp_adapter *adapter,
+                                                u32 epoch)
+{
+	return esp_recovery_allowed(adapter) && epoch == adapter->boot_reset_epoch;
+}
+
+static void esp_boot_remember_nonce_locked(struct esp_adapter *adapter, u64 nonce)
+{
+	if (nonce && !esp_boot_nonce_seen(adapter->boot_nonce_history,
+					ARRAY_SIZE(adapter->boot_nonce_history), nonce)) {
+		adapter->boot_nonce_history[adapter->boot_nonce_next] = nonce;
+		adapter->boot_nonce_next = (adapter->boot_nonce_next + 1) %
+			ARRAY_SIZE(adapter->boot_nonce_history);
+	}
+}
+
+/* Pending candidates become stale on a new reset, even before the worker
+ * has admitted them. A transport-only resync never retires them. */
+static void esp_boot_advance_reset_epoch_locked(struct esp_adapter *adapter)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(adapter->boot_pending_nonce); i++) {
+		esp_boot_remember_nonce_locked(adapter, adapter->boot_pending_nonce[i]);
+		adapter->boot_pending_nonce[i] = 0;
+	}
+	WRITE_ONCE(adapter->boot_reset_epoch, adapter->boot_reset_epoch + 1);
+}
+
+static bool esp_boot_reserve_nonce_locked(struct esp_adapter *adapter, u64 nonce)
+{
+	unsigned int i;
+
+	if (!nonce)
+		return true;
+	for (i = 0; i < ARRAY_SIZE(adapter->boot_pending_nonce); i++) {
+		if (!adapter->boot_pending_nonce[i]) {
+			adapter->boot_pending_nonce[i] = nonce;
+			return true;
+		}
+	}
+	return false;
+}
+
+static void esp_boot_release_nonce_locked(struct esp_adapter *adapter, u64 nonce)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(adapter->boot_pending_nonce); i++)
+		if (adapter->boot_pending_nonce[i] == nonce)
+			adapter->boot_pending_nonce[i] = 0;
+}
+
 /* Only a deliberate live-transport recovery may reconstruct the current
  * firmware incarnation. The allowance is generation-scoped and consumed
  * at BOOT admission, never a substitute for a firmware reset receipt. */
@@ -1266,6 +1321,8 @@ static void esp_schedule_recovery_locked(struct esp_adapter *adapter,
 		unsigned int delay_ms, bool restart_timer, bool fw_reset)
 {
 	if (fw_reset) {
+		esp_boot_advance_reset_epoch_locked(adapter);
+		adapter->fw_live_recovery_deadline = 0;
 		set_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags);
 		/* Firmware state is being discarded: fence in-flight commands. */
 		atomic_inc(&adapter->cmd_incarnation);
@@ -1420,6 +1477,7 @@ void esp_schedule_fw_reset_recovery(struct esp_adapter *adapter)
 /* Clear a completed or abandoned request, not the independent boot budget. */
 static void esp_clear_recovery_request_locked(struct esp_adapter *adapter)
 {
+	adapter->fw_live_recovery_deadline = 0;
 	clear_bit(ESP_FW_RECOVERY_PENDING, &adapter->state_flags);
 	clear_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags);
 	clear_bit(ESP_FW_RESTART_NEEDED, &adapter->state_flags);
@@ -1696,6 +1754,20 @@ static void esp_fw_recovery_work(struct work_struct *work)
 		esp_retry_boot_locked(adapter);
 		goto restart;
 	}
+	/* A live USB READY request is asynchronous. A missing BOOT (including
+	 * a wedged RX path) must eventually consume the normal counted reset
+	 * budget. Repeated transport faults must not extend this deadline. */
+	if (adapter->if_type == ESP_IF_TYPE_USB && !fw_reset &&
+	    test_bit(ESP_FW_RECOVERY_PENDING, &adapter->state_flags) &&
+	    !adapter->fw_boot_deadline) {
+		if (!adapter->fw_live_recovery_deadline)
+			adapter->fw_live_recovery_deadline =
+				jiffies + msecs_to_jiffies(ESP_FW_BOOT_ACK_TIMEOUT_MS);
+		else if (time_after_eq(jiffies, adapter->fw_live_recovery_deadline)) {
+			esp_retry_boot_locked(adapter);
+			goto restart;
+		}
+	}
 	gen = atomic_read(&adapter->fw_recovery_gen);
 	spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
 
@@ -1746,6 +1818,7 @@ static void esp_fw_recovery_work(struct work_struct *work)
 		goto unlock;
 	}
 
+	adapter->fw_live_recovery_deadline = 0;
 	clear_bit(ESP_FW_RECOVERY_PENDING, &adapter->state_flags);
 	if (adapter->fw_publication == ESP_BOOT_RADIO) {
 		adapter->fw_reconstruct_gen = gen;
@@ -2184,6 +2257,14 @@ static int check_esp_version(struct esp_adapter *adapter, const struct fw_versio
 		 ver->major1, ver->major2, ver->minor,
 		 ver->revision_patch_1, ver->revision_patch_2);
 
+	/* Observed version is diagnostic only; an incompatible image must
+	 * never publish capabilities or endpoints. */
+	if (publish) {
+		spin_lock_irqsave(&adapter->firmware_version_lock, flags);
+		memcpy(adapter->firmware_version, version, sizeof(version));
+		spin_unlock_irqrestore(&adapter->firmware_version_lock, flags);
+	}
+
 	/* Host and firmware must come from the same release, as on master. */
 	if (strcmp(RELEASE_VERSION, version) != 0) {
 		esp_adapter_err(adapter, "Firmware version: %s, Host version: %s\n",
@@ -2193,12 +2274,6 @@ static int check_esp_version(struct esp_adapter *adapter, const struct fw_versio
 	}
 	if (!publish)
 		return 0;
-	/* Firmware BOOT may run concurrently with a diagnostic reader. Publish
-	 * a complete version string, never a partially constructed buffer. */
-	spin_lock_irqsave(&adapter->firmware_version_lock, flags);
-	memcpy(adapter->firmware_version, version, sizeof(version));
-	spin_unlock_irqrestore(&adapter->firmware_version_lock, flags);
-
 	esp_adapter_info(adapter, "ESP-Hosted Version: %s\n", version);
 	return 0;
 }
@@ -2261,26 +2336,23 @@ static bool esp_boot_duplicate_locked(struct esp_adapter *adapter, u64 nonce)
 }
 
 /* A stale BOOT must not clear the restart intent of a newer recovery. */
-static bool esp_admit_boot(struct esp_adapter *adapter, u32 generation,
+static bool esp_admit_boot(struct esp_adapter *adapter, u32 epoch, u32 *generation,
 			   const struct esp_boot_metadata *meta, bool *reinitializing)
 {
 	unsigned long flags;
 	bool admitted;
 
 	spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
-	admitted = esp_boot_generation_current_locked(adapter, generation) &&
+	admitted = esp_boot_reset_epoch_current_locked(adapter, epoch) &&
 		   !esp_boot_duplicate_locked(adapter, meta->boot_nonce);
 	if (admitted) {
+		*generation = atomic_read(&adapter->fw_recovery_gen);
 		adapter->boot_replay_expected = false;
+		adapter->fw_live_recovery_deadline = 0;
 		adapter->boot_current_nonce = meta->boot_nonce;
-		if (meta->boot_nonce &&
-		    !esp_boot_nonce_seen(adapter->boot_nonce_history,
-					 ARRAY_SIZE(adapter->boot_nonce_history),
-					 meta->boot_nonce)) {
-			adapter->boot_nonce_history[adapter->boot_nonce_next] = meta->boot_nonce;
-			adapter->boot_nonce_next = (adapter->boot_nonce_next + 1) %
-				ARRAY_SIZE(adapter->boot_nonce_history);
-		}
+		adapter->boot_current_epoch = epoch;
+		esp_boot_release_nonce_locked(adapter, meta->boot_nonce);
+		esp_boot_remember_nonce_locked(adapter, meta->boot_nonce);
 		*reinitializing = test_bit(ESP_INIT_DONE, &adapter->state_flags) ||
 			test_bit(ESP_FW_RECOVERY_PENDING, &adapter->state_flags) ||
 			test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags);
@@ -2493,9 +2565,10 @@ static void esp_clear_boot_metadata(struct esp_adapter *adapter)
 }
 
 static int process_event_esp_bootup(struct esp_adapter *adapter, u8 *evt_buf, u8 len,
-				    u32 generation)
+				    u32 epoch)
 {
 	struct esp_boot_metadata meta = { 0 };
+	u32 generation;
 	bool reinitializing = false;
 	unsigned long flags;
 	int ret;
@@ -2514,8 +2587,8 @@ static int process_event_esp_bootup(struct esp_adapter *adapter, u8 *evt_buf, u8
 		return -EHOSTDOWN;
 	}
 
-	/* RX stamps its generation before queueing. Never let delayed BOOT
-	 * adopt the generation of a reset requested while it was queued. */
+	/* RX stamps reset intent, not transport resyncs. Capture the current
+	 * publication generation only at admission under the recovery lock. */
 	ret = esp_parse_boot_metadata(adapter, evt_buf, len, &meta);
 	if (ret)
 		return ret;
@@ -2524,10 +2597,12 @@ static int process_event_esp_bootup(struct esp_adapter *adapter, u8 *evt_buf, u8
 		return ret;
 
 	spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
-	if (!esp_boot_generation_current_locked(adapter, generation))
+	if (!esp_boot_reset_epoch_current_locked(adapter, epoch))
 		ret = -EAGAIN;
-	else if (esp_boot_duplicate_locked(adapter, meta.boot_nonce))
+	else if (esp_boot_duplicate_locked(adapter, meta.boot_nonce)) {
+		esp_boot_release_nonce_locked(adapter, meta.boot_nonce);
 		ret = -EALREADY;
+	}
 	spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
 	if (ret)
 		return ret; /* Do not touch the watchdog for rejected events. */
@@ -2539,7 +2614,7 @@ static int process_event_esp_bootup(struct esp_adapter *adapter, u8 *evt_buf, u8
 		esp_adapter_info(adapter, "This may indicate a transport-layer timing mismatch\n");
 	}
 
-	if (!esp_admit_boot(adapter, generation, &meta, &reinitializing)) {
+	if (!esp_admit_boot(adapter, epoch, &generation, &meta, &reinitializing)) {
 		/* Cancellation may have joined a newer recovery. Preserve its
 		 * watchdog without creating recovery for a healthy session. */
 		spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
@@ -2548,6 +2623,8 @@ static int process_event_esp_bootup(struct esp_adapter *adapter, u8 *evt_buf, u8
 		     test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags) ||
 		     adapter->fw_boot_deadline))
 			esp_queue_recovery_locked(adapter, ESP_FW_RECOVERY_QUIET_MS, false);
+		if (epoch == adapter->boot_reset_epoch)
+			esp_boot_release_nonce_locked(adapter, meta.boot_nonce);
 		spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
 		return -EAGAIN;
 	}
@@ -3230,6 +3307,36 @@ static bool esp_bootup_event_structurally_valid(struct sk_buff *skb)
 	return true;
 }
 
+/* An invalid BOOT is evidence of an uncertain firmware session, not a
+ * valid incarnation. Do not publish any parsed capabilities. Fail closed
+ * and use the existing bounded restart worker, without resetting a known
+ * duplicate or allowing malformed input to extend an active reset budget. */
+static void esp_reject_invalid_boot(struct esp_adapter *adapter, u32 epoch,
+				    const struct esp_boot_metadata *meta)
+{
+	unsigned long flags;
+	bool recover = false;
+
+	spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
+	if (esp_boot_reset_epoch_current_locked(adapter, epoch) &&
+	    (!meta || !esp_boot_nonce_seen(adapter->boot_nonce_history,
+				ARRAY_SIZE(adapter->boot_nonce_history), meta->boot_nonce))) {
+		if (!test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags))
+			esp_schedule_recovery_locked(adapter, ESP_FW_RECOVERY_QUIET_MS,
+						     false, true);
+		esp_mark_restart_locked(adapter);
+		esp_queue_recovery_locked(adapter, ESP_FW_RECOVERY_QUIET_MS, false);
+		recover = true;
+	}
+	spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
+	if (!recover)
+		return;
+	if (meta)
+		check_esp_version(adapter, &meta->fw_data.version, true);
+	if (esp_rcp_fail_closed_required(adapter))
+		esp_rcp_note_boot_event(adapter, false);
+}
+
 /* Validate before the RX-side RCP generation boundary as well as before
  * reconstruction. The early note is required for legacy RCP firmware which
  * can send Spinel before the event worker publishes the endpoint. */
@@ -3239,32 +3346,37 @@ static bool esp_prepare_boot_rx(struct esp_adapter *adapter, struct sk_buff *skb
 	struct esp_boot_metadata meta = { 0 };
 	struct esp_skb_cb *cb = (struct esp_skb_cb *)skb->cb;
 	unsigned long flags;
-	u32 generation = atomic_read(&adapter->fw_recovery_gen);
-	bool admitted, legacy_rcp_active;
+	u32 epoch = READ_ONCE(adapter->boot_reset_epoch);
+	bool admitted, overflow = false, legacy_rcp_active;
 
-	if (!esp_bootup_event_structurally_valid(skb))
+	if (!esp_bootup_event_structurally_valid(skb)) {
+		esp_reject_invalid_boot(adapter, epoch, NULL);
 		return false;
+	}
 	evt = (struct esp_internal_bootup_event *)skb->data;
-	if (esp_parse_boot_metadata(adapter, evt->data, evt->len, &meta) ||
-	    esp_validate_boot_candidate(adapter, &meta))
+	if (esp_parse_boot_metadata(adapter, evt->data, evt->len, &meta)) {
+		esp_reject_invalid_boot(adapter, epoch, NULL);
 		return false;
+	}
+	if (esp_validate_boot_candidate(adapter, &meta)) {
+		esp_reject_invalid_boot(adapter, epoch, &meta);
+		return false;
+	}
 
 	spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
-	admitted = esp_boot_generation_current_locked(adapter, generation) &&
-		!esp_boot_duplicate_locked(adapter, meta.boot_nonce);
-	/* Suppress another copy while the original is still queued. A reset
-	 * superseding that candidate also makes its nonce stale. */
-	if (admitted && meta.boot_nonce &&
-	    adapter->boot_rx_nonce == meta.boot_nonce &&
-	    (adapter->boot_rx_generation == generation ||
-	     test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags)))
+	admitted = esp_boot_reset_epoch_current_locked(adapter, epoch) &&
+		!esp_boot_duplicate_locked(adapter, meta.boot_nonce) &&
+		!esp_boot_nonce_seen(adapter->boot_pending_nonce,
+				     ARRAY_SIZE(adapter->boot_pending_nonce), meta.boot_nonce);
+	if (admitted && !esp_boot_reserve_nonce_locked(adapter, meta.boot_nonce)) {
 		admitted = false;
-	if (admitted) {
-		adapter->boot_rx_nonce = meta.boot_nonce;
-		adapter->boot_rx_generation = generation;
-		cb->boot_generation = generation;
+		overflow = true;
 	}
+	if (admitted)
+		cb->boot_reset_epoch = epoch;
 	spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
+	if (overflow)
+		esp_reject_invalid_boot(adapter, epoch, &meta);
 	if (!admitted)
 		return false;
 
@@ -3285,8 +3397,10 @@ static void process_esp_bootup_event(struct esp_adapter *adapter,
 		return;
 	}
 	if (!esp_bootup_event_structurally_valid(skb)) {
-		esp_adapter_err(adapter, "Malformed ESP boot-up event skb_len=%u; dropping\n",
+		esp_adapter_err(adapter, "Malformed ESP boot-up event skb_len=%u; recovering\n",
 			skb->len);
+		esp_reject_invalid_boot(adapter,
+			((struct esp_skb_cb *)skb->cb)->boot_reset_epoch, NULL);
 		return;
 	}
 
@@ -3294,7 +3408,7 @@ static void process_esp_bootup_event(struct esp_adapter *adapter,
 
 	esp_adapter_info(adapter, "Received ESP boot-up event\n");
 	process_event_esp_bootup(adapter, evt->data, evt->len,
-				 ((struct esp_skb_cb *)skb->cb)->boot_generation);
+				 ((struct esp_skb_cb *)skb->cb)->boot_reset_epoch);
 }
 
 static int process_internal_event(struct esp_adapter *adapter,
@@ -3913,6 +4027,18 @@ static void esp_save_reprobe_state(struct esp_adapter *adapter)
 		memcpy(slot->boot_nonce_history, adapter->boot_nonce_history,
 		       sizeof(slot->boot_nonce_history));
 		slot->boot_nonce_next = adapter->boot_nonce_next;
+		/* If this incarnation already answered the outstanding reset,
+		 * a new binding may reconstruct it without spending another
+		 * attempt. Retain all older identities, including those retired
+		 * by a reset requested after this BOOT was admitted. */
+		if (adapter->boot_current_nonce &&
+		    adapter->boot_current_epoch == adapter->boot_reset_epoch) {
+			unsigned int i;
+
+			for (i = 0; i < ARRAY_SIZE(slot->boot_nonce_history); i++)
+				if (slot->boot_nonce_history[i] == adapter->boot_current_nonce)
+					slot->boot_nonce_history[i] = 0;
+		}
 		slot->radio_service_desired = adapter->radio_service_desired;
 		slot->radio_service_request_generation = adapter->radio_service_request_generation;
 		/* An image queued for this reset belongs to the same chip. */

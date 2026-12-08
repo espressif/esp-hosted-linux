@@ -263,14 +263,16 @@ struct esp_adapter {
 	struct delayed_work     fw_recovery_work;
 	spinlock_t              fw_recovery_lock;
 	/* Under fw_recovery_lock: recently admitted firmware incarnations and
-	 * the latest validated RX candidate. Fresh host bindings start empty. */
+	 * queued validated RX candidates. Fresh host bindings start empty. */
 	u64                     boot_nonce_history[4];
 	u8                      boot_nonce_next;
 	u64                     boot_current_nonce;
 	bool                    boot_replay_expected;
 	u32                     boot_replay_generation;
-	u64                     boot_rx_nonce;
-	u32                     boot_rx_generation;
+	u64                     boot_pending_nonce[4];
+	u32                     boot_reset_epoch;
+	u32                     boot_current_epoch;
+	unsigned long           fw_live_recovery_deadline;
 	unsigned int            fw_recovery_backoff_ms;
 	atomic_t                fw_recovery_gen;
 	/* Firmware incarnation for command fencing. Unlike fw_recovery_gen it
@@ -438,6 +440,6 @@ struct esp_wifi_device {
 struct esp_skb_cb {
 	struct esp_wifi_device      *priv;
 	u32                         cmd_generation;
-	u32                         boot_generation;
+	u32                         boot_reset_epoch;
 };
 #endif
