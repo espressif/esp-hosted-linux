@@ -34,8 +34,7 @@ void esp_hosted_spi_queues_destroy(QueueHandle_t *queues)
         if (!queues[q])
             continue;
         while (xQueueReceive(queues[q], &frame, 0) == pdTRUE) {
-            if (frame.free_buf_handle && frame.priv_buffer_handle)
-                frame.free_buf_handle(frame.priv_buffer_handle);
+            esp_hosted_spi_release_owned(&frame);
         }
         vQueueDelete(queues[q]);
         queues[q] = NULL;

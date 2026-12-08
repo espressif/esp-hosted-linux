@@ -26,6 +26,8 @@ software:foundation:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
       changes:
         - host/**/*
+        # Native tests compile or inspect production firmware sources.
+        - esp/esp_driver/network_adapter/**/*
         - tests/software/**/*
         - .gitlab/ci/software-framework.yml
         - .gitlab/ci/software/**/*
@@ -34,6 +36,8 @@ software:foundation:
     - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH'
       changes:
         - host/**/*
+        # Native tests compile or inspect production firmware sources.
+        - esp/esp_driver/network_adapter/**/*
         - tests/software/**/*
         - .gitlab/ci/software-framework.yml
         - .gitlab/ci/software/**/*
