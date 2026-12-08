@@ -1613,6 +1613,18 @@ static int spihd_send_queued_frame(struct esp_spi_hd_context *ctx,
 	return ret;
 }
 
+static bool spihd_cancel_is_expected(struct esp_spi_hd_context *ctx,
+				    bool cancelled)
+{
+	return cancelled &&
+	       (READ_ONCE(ctx->reset_attempt_id) ||
+		READ_ONCE(ctx->state) == SPIHD_STOPPED ||
+		test_bit(ESP_FW_RESET_EXPECTED, &ctx->adapter->state_flags) ||
+		test_bit(ESP_TRANSPORT_REMOVING, &ctx->adapter->state_flags) ||
+		(test_bit(ESP_DRIVER_UNLOADING, &ctx->adapter->state_flags) &&
+		 !ctx->tx_inflight && !ctx->rx_inflight));
+}
+
 static void spihd_work(struct work_struct *work)
 {
 	struct esp_spi_hd_context *ctx = container_of(work,
@@ -1748,13 +1760,7 @@ static void spihd_work(struct work_struct *work)
 			 * Live recovery must still see an ambiguous partial frame.
 			 * Never suppress an errno returned by the SPI controller.
 			 */
-			if (cancelled &&
-			    (READ_ONCE(ctx->reset_attempt_id) ||
-			     READ_ONCE(ctx->state) == SPIHD_STOPPED ||
-			     test_bit(ESP_FW_RESET_EXPECTED, &ctx->adapter->state_flags) ||
-			     test_bit(ESP_TRANSPORT_REMOVING, &ctx->adapter->state_flags) ||
-			     (test_bit(ESP_DRIVER_UNLOADING, &ctx->adapter->state_flags) &&
-			      !ctx->tx_inflight && !ctx->rx_inflight)))
+			if (spihd_cancel_is_expected(ctx, cancelled))
 				return;
 			esp_adapter_err(ctx->adapter, "SPI-HD transmit failed: %d\n", ret);
 			if (is_stateful) {

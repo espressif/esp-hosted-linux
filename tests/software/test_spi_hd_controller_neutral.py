@@ -25,7 +25,9 @@ class SpiHdControllerNeutralTests(unittest.TestCase):
                 self.assertNotRegex(code, r"\b(?:spi_controller_get_devdata|spi_master_get_devdata)\s*\(")
                 self.assertNotRegex(code, r"\b(?:readl|writel|ioremap|devm_ioremap)\s*\(")
         source = paths[0].read_text()
-        self.assertIn("spi_sync_transfer(", source)
+        self.assertIn("spi_sync(spi, &msg)", source)
+        self.assertIn("spi_message_init_with_transfers(", source)
+        self.assertIn("msg.actual_length != total", source)
         self.assertIn("spi_max_transfer_size(", source)
         self.assertIn("spi_max_message_size(", source)
 

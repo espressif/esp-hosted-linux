@@ -1,5 +1,5 @@
 /* Actual esp_spi_hd.c pure ACK/batching functions injected by generator.
- * Only logical fastpath/ACK gates; no DMA, QIO bus, IRQ or recovery tested.
+ * Logical fastpath/ACK and cancellation policy; no DMA, QIO bus, IRQ or\n * concurrent recovery tested.
  */
 #include <assert.h>
 #include <stdbool.h>
@@ -31,7 +31,26 @@ typedef uint32_t u32;
 #define SPIHD_BULK_MIN_BYTES 256U
 #define SPIHD_TX_MAX_PENDING 128
 #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
-struct esp_spi_hd_context { bool append_dma; void *spi; u32 rx_limit; };
+enum spihd_state {
+    SPIHD_STOPPED, SPIHD_INITIALIZING, SPIHD_BOOTSTRAP, SPIHD_RUNNING,
+    SPIHD_QUIESCING, SPIHD_RECOVERING,
+};
+/* Symbolic mock flags: no kernel lifecycle or concurrency is simulated. */
+enum { ESP_FW_RESET_EXPECTED, ESP_TRANSPORT_REMOVING, ESP_DRIVER_UNLOADING };
+struct mock_adapter { unsigned long state_flags; };
+static bool test_bit(unsigned int bit, const unsigned long *flags)
+{
+    return !!(*flags & (1UL << bit));
+}
+struct esp_spi_hd_context {
+    bool append_dma;
+    void *spi;
+    u32 rx_limit;
+    u32 reset_attempt_id;
+    enum spihd_state state;
+    struct mock_adapter *adapter;
+    bool tx_inflight, rx_inflight;
+};
 static struct esp_spi_hd_context spi_hd;
 static size_t transfer_limit = 3200, message_limit = 3209;
 static size_t spi_max_transfer_size(void *unused) { (void)unused; return transfer_limit; }
@@ -237,8 +256,35 @@ static void test_command_admission_under_data_saturation(void)
     assert(!spihd_tx_has_room(SPIHD_TX_MAX_PENDING + 1, true));
 }
 
+static void test_cancellation_policy(void)
+{
+    struct mock_adapter adapter = {0};
+    struct esp_spi_hd_context ctx = { .adapter = &adapter };
+    unsigned int cancelled, attempt, state, flags, inflight;
+    for (cancelled = 0; cancelled < 2; cancelled++)
+        for (attempt = 0; attempt < 2; attempt++)
+            for (state = SPIHD_STOPPED; state <= SPIHD_RECOVERING; state++)
+                for (flags = 0; flags < 8; flags++)
+                    for (inflight = 0; inflight < 4; inflight++) {
+                        bool expected = false;
+                        ctx.reset_attempt_id = attempt;
+                        ctx.state = state;
+                        adapter.state_flags = flags;
+                        ctx.tx_inflight = !!(inflight & 1);
+                        ctx.rx_inflight = !!(inflight & 2);
+                        if (cancelled) {
+                            if (attempt || state == SPIHD_STOPPED || (flags & 3))
+                                expected = true;
+                            else if ((flags & 4) && !inflight)
+                                expected = true;
+                        }
+                        assert(spihd_cancel_is_expected(&ctx, cancelled) == expected);
+                    }
+}
+
 int main(void)
 {
+    test_cancellation_policy();
     test_command_admission_under_data_saturation();
     assert(spihd_wide_payload_fits(2, 1472, true, true));
     assert(spihd_wide_payload_fits(4, 2944, true, true));
