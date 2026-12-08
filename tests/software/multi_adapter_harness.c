@@ -348,6 +348,41 @@ static void test_boot(void)
     assert(parse(&a, buf, pos, &meta) == -EPROTO);
     pos = append(buf, base, ESP_BOOTUP_RCP_SESSION_NONCE, nonce, sizeof(nonce));
     assert(parse(&a, buf, pos, &meta) == -EPROTO);
+
+    /* Runtime nonce is independent of legacy RCP and optional. */
+    u8 boot_ext[] = {0, 0, 0, ESP_EXT_CAP_BOOT_NONCE >> 24};
+    pos = append(buf, base, ESP_BOOTUP_EXT_CAPABILITY, boot_ext, sizeof(boot_ext));
+    assert(parse(&a, buf, pos, &meta) == -EPROTO);
+    size_t full = append(buf, pos, ESP_BOOTUP_BOOT_NONCE, nonce, sizeof(nonce));
+    assert(parse(&a, buf, full, &meta) == 0);
+    assert(meta.boot_nonce == UINT64_C(0x0807060504030201) && !meta.rcp_nonce);
+    assert(parse(&a, buf, full - 1, &meta) == -EPROTO);
+    size_t dup = append(buf, full, ESP_BOOTUP_BOOT_NONCE, nonce, sizeof(nonce));
+    assert(parse(&a, buf, dup, &meta) == -EPROTO);
+    memset(buf + pos + 2, 0, sizeof(nonce));
+    assert(parse(&a, buf, full, &meta) == -EPROTO);
+    full = append(buf, pos, ESP_BOOTUP_BOOT_NONCE, nonce, sizeof(nonce) - 1);
+    assert(parse(&a, buf, full, &meta) == -EPROTO);
+    u8 oversized_nonce[9] = {1};
+    full = append(buf, pos, ESP_BOOTUP_BOOT_NONCE, oversized_nonce, sizeof(oversized_nonce));
+    assert(parse(&a, buf, full, &meta) == -EPROTO);
+    full = append(buf, base, ESP_BOOTUP_BOOT_NONCE, nonce, sizeof(nonce));
+    assert(parse(&a, buf, full, &meta) == -EPROTO);
+    assert(parse(&a, buf, base, &meta) == 0 && !meta.boot_nonce);
+
+    u64 history[4] = {1, 2, 0, 0}, other[4] = {0};
+    assert(esp_boot_nonce_seen(history, 4, 1));
+    assert(esp_boot_nonce_seen(history, 4, 2));
+    assert(!esp_boot_nonce_seen(history, 4, 3));
+    assert(!esp_boot_nonce_seen(history, 4, 0));
+    assert(!esp_boot_nonce_seen(other, 4, 1));
+    /* An authorized transport replay can rebuild only the current session. */
+    assert(esp_boot_nonce_duplicate(history, 4, 2, 2, false));
+    assert(!esp_boot_nonce_duplicate(history, 4, 2, 2, true));
+    assert(esp_boot_nonce_duplicate(history, 4, 1, 2, true));
+    assert(!esp_boot_nonce_duplicate(history, 4, 3, 2, false));
+    assert(!esp_boot_nonce_duplicate(history, 4, 0, 2, false));
+    assert(!esp_boot_nonce_duplicate(other, 4, 2, 0, false));
 }
 
 static void test_cmd_generation(void)

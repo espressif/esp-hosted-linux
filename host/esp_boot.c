@@ -3,6 +3,27 @@
 #include "esp_if.h"
 #include "esp_utils.h"
 
+/* Zero means no runtime nonce (legacy firmware). Caller serializes access. */
+bool esp_boot_nonce_seen(const u64 *history, unsigned int count, u64 nonce)
+{
+	unsigned int i;
+
+	if (!nonce)
+		return false;
+	for (i = 0; i < count; i++)
+		if (history[i] == nonce)
+			return true;
+	return false;
+}
+
+bool esp_boot_nonce_duplicate(const u64 *history, unsigned int count, u64 nonce,
+			      u64 current_nonce, bool allow_current)
+{
+	if (allow_current && nonce && nonce == current_nonce)
+		return false;
+	return esp_boot_nonce_seen(history, count, nonce);
+}
+
 const u8 *esp_boot_tlv_next(const u8 **cursor, int *remaining)
 {
 	const u8 *tlv = *cursor;
@@ -34,7 +55,8 @@ int esp_parse_boot_metadata(struct esp_adapter *adapter,
 		tag_len = pos[1];
 
 		/* Known singleton tags occupy a compact, contiguous wire range. */
-		if (*pos <= ESP_BOOTUP_BASE_MAC_INFO && *pos != ESP_BOOTUP_TEST_RAW_TP) {
+		if ((*pos <= ESP_BOOTUP_BASE_MAC_INFO && *pos != ESP_BOOTUP_TEST_RAW_TP) ||
+		    *pos == ESP_BOOTUP_BOOT_NONCE) {
 			if (meta->seen & BIT(*pos))
 				goto malformed;
 			meta->seen |= BIT(*pos);
@@ -82,6 +104,17 @@ int esp_parse_boot_metadata(struct esp_adapter *adapter,
 				goto malformed;
 			meta->parsed_base_mac_count = pos[2 + MAC_ADDR_LEN];
 			break;
+		case ESP_BOOTUP_BOOT_NONCE: {
+			__le64 nonce_le;
+
+			if (tag_len != sizeof(nonce_le))
+				goto malformed;
+			memcpy(&nonce_le, pos + 2, sizeof(nonce_le));
+			meta->boot_nonce = le64_to_cpu(nonce_le);
+			if (!meta->boot_nonce)
+				goto malformed;
+			break;
+		}
 		case ESP_BOOTUP_RCP_SESSION_NONCE: {
 			__le64 nonce_le;
 
@@ -172,6 +205,10 @@ int esp_parse_boot_metadata(struct esp_adapter *adapter,
 				adapter->if_ops->name, meta->capabilities);
 		return -EPROTO;
 	}
+
+	if (!!(meta->ext_capabilities & ESP_EXT_CAP_BOOT_NONCE) !=
+	    !!(meta->seen & BIT(ESP_BOOTUP_BOOT_NONCE)))
+		goto malformed;
 
 	if ((meta->seen & BIT(ESP_BOOTUP_RCP_SESSION_NONCE)) &&
 	    (!(meta->ext_capabilities & ESP_EXT_CAP_RCP) || !meta->rcp_nonce)) {

@@ -32,6 +32,7 @@
 #include "esp_private/wifi.h"
 #include "esp.h"
 #include "interface.h"
+#include "hosted_boot_event.h"
 #if CONFIG_ESP_SDIO_HOST_INTERFACE
 #include "sdio_slave_api.h"
 #endif
@@ -1990,6 +1991,8 @@ void app_main()
     }
 #endif
 
+    /* Initialize once before any transport can publish or replay BOOT. */
+    esp_hosted_boot_nonce_init();
     if_context = interface_insert_driver(event_handler);
     if (!if_context || !if_context->if_ops) {
         ESP_LOGE(TAG, "Failed to insert driver\n");

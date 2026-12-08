@@ -74,7 +74,12 @@ class SpiParserExtractionTests(unittest.TestCase):
         # Firmware SPI mode must come from Kconfig, not hardcoded SPI_MODE_2
         self.assertIn(".mode = CONFIG_ESP_SPI_MODE", spi_init)
         # Boot event marks PACKET_TYPE_EVENT and defers data_ready to post_setup_cb
-        self.assertIn("header->packet_type = PACKET_TYPE_EVENT;", boot_fn)
+        serializer = (
+            ROOT / "esp/esp_driver/network_adapter/main/hosted_boot_event.c"
+        ).read_text()
+        self.assertIn("esp_hosted_build_boot_event(", boot_fn)
+        self.assertIn("header->packet_type = PACKET_TYPE_EVENT;", serializer)
+        self.assertIn("header->checksum = htole16(compute_checksum(", boot_fn)
         self.assertNotIn("gpio_data_ready", boot_fn)
         # Current-slot TX readiness is asserted inside spi_post_setup_cb() with handshake
         self.assertIn("slot->has_tx", post_setup)

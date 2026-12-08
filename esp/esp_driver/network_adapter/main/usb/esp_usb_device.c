@@ -31,6 +31,7 @@
 #include "freertos/task.h"
 #include "interface.h"
 #include "hosted_transport_backend.h"
+#include "hosted_boot_event.h"
 #include "stats.h"
 #include "tinyusb.h"
 #include "tinyusb_default_config.h"
@@ -935,13 +936,9 @@ uint32_t hosted_usb_rx_buf_size(void)
 
 esp_err_t hosted_usb_boot_event(uint32_t cap, uint32_t ext_cap)
 {
-    struct esp_internal_bootup_event *event;
-    struct fw_data *fw_p;
     interface_buffer_handle_t buf_handle = {0};
-    uint8_t *pos;
-    uint16_t len = 0;
-    uint32_t cap_le;
-    uint32_t rx_buf_sz;
+    uint16_t frame_len;
+    esp_err_t ret;
     BaseType_t queued;
 
     s_usb.boot_cap = cap;
@@ -959,62 +956,13 @@ esp_err_t hosted_usb_boot_event(uint32_t cap, uint32_t ext_cap)
     buf_handle.if_num = 0;
     buf_handle.pkt_type = PACKET_TYPE_EVENT;
 
-    event = (struct esp_internal_bootup_event *)buf_handle.payload;
-    event->header.event_code = ESP_INTERNAL_BOOTUP_EVENT;
-    event->header.status = 0;
-    pos = event->data;
-
-    *pos++ = ESP_BOOTUP_FIRMWARE_CHIP_ID;
-    *pos++ = LENGTH_1_BYTE;
-    *pos++ = CONFIG_IDF_FIRMWARE_CHIP_ID;
-    len += 3;
-
-    *pos++ = ESP_BOOTUP_CAPABILITY;
-    *pos++ = LENGTH_4_BYTE;
-    cap_le = htole32(cap);
-    memcpy(pos, &cap_le, sizeof(cap_le));
-    pos += sizeof(cap_le);
-    len += 2 + sizeof(cap_le);
-
-    if (ext_cap) {
-        uint32_t ext_cap_le = htole32(ext_cap);
-
-        *pos++ = ESP_BOOTUP_EXT_CAPABILITY;
-        *pos++ = sizeof(ext_cap_le);
-        memcpy(pos, &ext_cap_le, sizeof(ext_cap_le));
-        pos += sizeof(ext_cap_le);
-        len += 2 + sizeof(ext_cap_le);
+    ret = esp_hosted_build_boot_event(buf_handle.payload, ESP_USB_MAX_XFER,
+                                      cap, ext_cap, USB, 0, ESP_USB_MAX_XFER, &frame_len);
+    if (ret != ESP_OK) {
+        heap_caps_free(buf_handle.payload);
+        return ret;
     }
-
-/* RCP nonce is published only by CMD_SET_RADIO_SERVICE after activation. */
-
-    esp_hosted_add_boot_mac_tlv(&pos, &len);
-
-    *pos++ = ESP_BOOTUP_RX_BUF_SIZE;
-    *pos++ = LENGTH_4_BYTE;
-    rx_buf_sz = htole32(hosted_usb_rx_buf_size());
-    memcpy(pos, &rx_buf_sz, sizeof(rx_buf_sz));
-    pos += sizeof(rx_buf_sz);
-    len += 2 + sizeof(rx_buf_sz);
-
-    *pos++ = ESP_BOOTUP_FW_DATA;
-    *pos++ = sizeof(struct fw_data);
-    len += 2;
-    fw_p = (struct fw_data *)pos;
-    fw_p->last_reset_reason = htole32(rtc_get_reset_reason(0));
-    memcpy(fw_p->version.project_name, PROJECT_NAME, strlen(PROJECT_NAME));
-    fw_p->version.project_name[strlen(PROJECT_NAME)] = '\0';
-    fw_p->version.major1 = PROJECT_VERSION_MAJOR_1;
-    fw_p->version.major2 = PROJECT_VERSION_MAJOR_2;
-    fw_p->version.minor = PROJECT_VERSION_MINOR;
-    fw_p->version.revision_patch_1 = PROJECT_REVISION_PATCH_1;
-    fw_p->version.revision_patch_2 = PROJECT_REVISION_PATCH_2;
-    pos += sizeof(struct fw_data);
-    len += sizeof(struct fw_data);
-
-    event->len = len;
-    event->header.len = htole16(len + 1);
-    buf_handle.payload_len = len + sizeof(struct esp_internal_bootup_event);
+    buf_handle.payload_len = frame_len;
 
     queued = send_to_host(PRIO_Q_HIGH, &buf_handle);
     if (queued != pdTRUE) {

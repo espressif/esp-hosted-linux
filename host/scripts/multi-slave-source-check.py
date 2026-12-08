@@ -1888,6 +1888,19 @@ def main() -> int:
                     "esp_publish_base_mac_identity(adapter, meta.parsed_base_mac,",
                     "esp_begin_reconstruction(adapter, generation)"),
             "BOOT parser must validate a staged snapshot before publication", errors)
+    boot_rx = function_body(src["main"], "esp_prepare_boot_rx")
+    require("BOOT",
+            ordered(boot_rx, "esp_parse_boot_metadata(", "esp_validate_boot_candidate(",
+                    "esp_boot_generation_current_locked(", "esp_boot_duplicate_locked(",
+                    "cb->boot_generation = generation;", "esp_rcp_note_boot_event(") and
+            ordered(boot_handler, "esp_parse_boot_metadata(", "esp_validate_boot_candidate(",
+                    "esp_boot_generation_current_locked(", "esp_boot_duplicate_locked(",
+                    "cancel_delayed_work_sync(&adapter->fw_recovery_work)",
+                    "esp_admit_boot(", "esp_clear_boot_metadata(adapter);") and
+            "((struct esp_skb_cb *)skb->cb)->boot_generation" in
+                function_body(src["main"], "process_esp_bootup_event"),
+            "BOOT validation/replay rejection must precede session mutation and watchdog cancellation",
+            errors)
     identity_publish = src["main"].find(
         "ret = esp_publish_base_mac_identity(adapter, meta.parsed_base_mac,")
     identity_reconstruct = src["main"].find(
@@ -2099,7 +2112,7 @@ def main() -> int:
     # from the stale generation before the newer recovery episode runs.
     require("recovery",
             "static bool esp_commit_reconstruction(" in src["main"] and
-            "esp_admit_boot(adapter, generation, &reinitializing)" in src["main"] and
+            "esp_admit_boot(adapter, generation, &meta, &reinitializing)" in src["main"] and
             "esp_boot_generation_current_locked(adapter, generation)" in src["main"] and
             "static bool esp_reconstruction_publication_current(" in src["main"] and
             "static void esp_abort_reconstruction_publication(" in src["main"] and
