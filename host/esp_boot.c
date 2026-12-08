@@ -19,8 +19,8 @@ bool esp_boot_nonce_seen(const u64 *history, unsigned int count, u64 nonce)
 bool esp_boot_nonce_duplicate(const u64 *history, unsigned int count, u64 nonce,
 			      u64 current_nonce, bool allow_current)
 {
-	if (allow_current && nonce && nonce == current_nonce)
-		return false;
+	if (nonce && nonce == current_nonce)
+		return !allow_current;
 	return esp_boot_nonce_seen(history, count, nonce);
 }
 

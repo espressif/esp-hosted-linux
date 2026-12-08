@@ -3319,8 +3319,9 @@ static void esp_reject_invalid_boot(struct esp_adapter *adapter, u32 epoch,
 
 	spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
 	if (esp_boot_reset_epoch_current_locked(adapter, epoch) &&
-	    (!meta || !esp_boot_nonce_seen(adapter->boot_nonce_history,
-				ARRAY_SIZE(adapter->boot_nonce_history), meta->boot_nonce))) {
+	    (!meta || !esp_boot_nonce_duplicate(adapter->boot_nonce_history,
+				ARRAY_SIZE(adapter->boot_nonce_history), meta->boot_nonce,
+				adapter->boot_current_nonce, false))) {
 		if (!test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags))
 			esp_schedule_recovery_locked(adapter, ESP_FW_RECOVERY_QUIET_MS,
 						     false, true);
@@ -3990,6 +3991,32 @@ static void esp_restore_reprobe_state(struct esp_adapter *adapter)
 	}
 }
 
+/* Preserve only the still-stale incarnations across a counted rebind.
+ * If the current incarnation answered this reset, allow it to reconstruct
+ * again on the new binding. Otherwise retain it even if the ring wrapped. */
+static void esp_boot_copy_reprobe_history_locked(struct esp_adapter *adapter,
+						 struct esp_reprobe_state *slot)
+{
+	unsigned int i;
+
+	memcpy(slot->boot_nonce_history, adapter->boot_nonce_history,
+	       sizeof(slot->boot_nonce_history));
+	slot->boot_nonce_next = adapter->boot_nonce_next;
+	if (!adapter->boot_current_nonce)
+		return;
+	if (adapter->boot_current_epoch == adapter->boot_reset_epoch) {
+		for (i = 0; i < ARRAY_SIZE(slot->boot_nonce_history); i++)
+			if (slot->boot_nonce_history[i] == adapter->boot_current_nonce)
+				slot->boot_nonce_history[i] = 0;
+	} else if (!esp_boot_nonce_seen(slot->boot_nonce_history,
+					ARRAY_SIZE(slot->boot_nonce_history),
+					adapter->boot_current_nonce)) {
+		slot->boot_nonce_history[slot->boot_nonce_next] = adapter->boot_current_nonce;
+		slot->boot_nonce_next = (slot->boot_nonce_next + 1) %
+			ARRAY_SIZE(slot->boot_nonce_history);
+	}
+}
+
 /* Called after transport and adapter work have drained and registry removal
  * has fenced policy writes. Carry reset accounting and, only for an identified
  * device, the requested radio policy. Never carry applied state or endpoints.
@@ -4024,21 +4051,7 @@ static void esp_save_reprobe_state(struct esp_adapter *adapter)
 	slot->attempt_id = adapter->fw_boot_attempt_id;
 	slot->backoff_ms = adapter->fw_recovery_backoff_ms;
 	if (slot->identity_known) {
-		memcpy(slot->boot_nonce_history, adapter->boot_nonce_history,
-		       sizeof(slot->boot_nonce_history));
-		slot->boot_nonce_next = adapter->boot_nonce_next;
-		/* If this incarnation already answered the outstanding reset,
-		 * a new binding may reconstruct it without spending another
-		 * attempt. Retain all older identities, including those retired
-		 * by a reset requested after this BOOT was admitted. */
-		if (adapter->boot_current_nonce &&
-		    adapter->boot_current_epoch == adapter->boot_reset_epoch) {
-			unsigned int i;
-
-			for (i = 0; i < ARRAY_SIZE(slot->boot_nonce_history); i++)
-				if (slot->boot_nonce_history[i] == adapter->boot_current_nonce)
-					slot->boot_nonce_history[i] = 0;
-		}
+		esp_boot_copy_reprobe_history_locked(adapter, slot);
 		slot->radio_service_desired = adapter->radio_service_desired;
 		slot->radio_service_request_generation = adapter->radio_service_request_generation;
 		/* An image queued for this reset belongs to the same chip. */

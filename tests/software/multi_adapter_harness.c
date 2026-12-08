@@ -383,6 +383,8 @@ static void test_boot(void)
     assert(!esp_boot_nonce_duplicate(history, 4, 3, 2, false));
     assert(!esp_boot_nonce_duplicate(history, 4, 0, 2, false));
     assert(!esp_boot_nonce_duplicate(other, 4, 2, 0, false));
+    assert(esp_boot_nonce_duplicate(other, 4, 2, 2, false));
+    assert(!esp_boot_nonce_duplicate(other, 4, 2, 2, true));
 }
 
 static void test_cmd_generation(void)
