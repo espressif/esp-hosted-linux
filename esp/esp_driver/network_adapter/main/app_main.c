@@ -980,13 +980,7 @@ static uint32_t get_extended_capabilities(void)
 {
     uint32_t cap = ESP_EXT_CAP_RAW_TP_FINITE;
 
-#if CONFIG_ESP_SDIO_HOST_INTERFACE
-    cap |= ESP_EXT_CAP_TRANSPORT_SDIO;
-#elif CONFIG_ESP_SPI_HOST_INTERFACE || CONFIG_ESP_SPI_HD_HOST_INTERFACE
-    cap |= ESP_EXT_CAP_TRANSPORT_SPI;
-#elif CONFIG_ESP_USB_HOST_INTERFACE
-    cap |= ESP_EXT_CAP_TRANSPORT_USB;
-#endif
+    cap |= interface_transport_ext_capability();
 
 #if CONFIG_ESP_HOSTED_WIFI_ENABLED && CONFIG_SOC_WIFI_SUPPORTED
     cap |= ESP_EXT_CAP_SCAN_IE;
@@ -1011,19 +1005,8 @@ static uint32_t get_capabilities()
 
     ESP_LOGI(TAG, "Supported features are:");
 #if CONFIG_ESP_HOSTED_WIFI_ENABLED
-#if CONFIG_ESP_SPI_HD_HOST_INTERFACE
-    ESP_LOGI(TAG, "- WLAN over SPI half-duplex/QIO");
-    cap |= ESP_WLAN_SPI_SUPPORT;
-#elif CONFIG_ESP_SPI_HOST_INTERFACE
-    ESP_LOGI(TAG, "- WLAN over SPI");
-    cap |= ESP_WLAN_SPI_SUPPORT;
-#elif CONFIG_ESP_USB_HOST_INTERFACE
-    ESP_LOGI(TAG, "- WLAN over USB");
-    cap |= ESP_WLAN_USB_SUPPORT;
-#else
-    ESP_LOGI(TAG, "- WLAN over SDIO");
-    cap |= ESP_WLAN_SDIO_SUPPORT;
-#endif
+    ESP_LOGI(TAG, "- WLAN over %s", interface_transport_name());
+    cap |= interface_transport_wlan_capability();
 
 #if CONFIG_SOC_WIFI_SUPPORTED
     ESP_LOGI(TAG, "- WLAN monitor mode");
@@ -1947,6 +1930,12 @@ void app_main()
 #endif
     debug_log_firmware_version();
 
+    ret = interface_select_default_transport();
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to select transport: %s", esp_err_to_name(ret));
+        return;
+    }
+
     capa = get_capabilities();
 
     /*Initialize NVS*/
@@ -2002,18 +1991,23 @@ void app_main()
 #endif
 
     if_context = interface_insert_driver(event_handler);
-#if CONFIG_ESP_SPI_HOST_INTERFACE || CONFIG_ESP_USB_HOST_INTERFACE
-    datapath = 1;
-#endif
-
     if (!if_context || !if_context->if_ops) {
         ESP_LOGE(TAG, "Failed to insert driver\n");
         return;
     }
 
-    if_handle = if_context->if_ops->init();
+#if CONFIG_ESP_SPI_HOST_INTERFACE || CONFIG_ESP_USB_HOST_INTERFACE
+    datapath = 1;
+#endif
+
+    if_handle = interface_initialize_driver();
 
     if (!if_handle) {
+        datapath = 0;
+        /* Backend already unwound its failed initialization. The registry
+         * releases only the registration; it does not deinit or retry. */
+        interface_remove_driver();
+        if_context = NULL;
         ESP_LOGE(TAG, "Failed to initialize driver\n");
         return;
     }

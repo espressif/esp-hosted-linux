@@ -30,6 +30,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "interface.h"
+#include "hosted_transport_backend.h"
 #include "stats.h"
 #include "tinyusb.h"
 #include "tinyusb_default_config.h"
@@ -910,7 +911,7 @@ static void esp_usb_deinit(interface_handle_t *handle)
     memset(&s_usb, 0, sizeof(s_usb));
 }
 
-interface_context_t *interface_insert_driver(int (*event_handler)(uint8_t val))
+interface_context_t *hosted_usb_insert(int (*event_handler)(uint8_t val))
 {
     memset(&s_context, 0, sizeof(s_context));
     s_context.type = USB;
@@ -920,14 +921,19 @@ interface_context_t *interface_insert_driver(int (*event_handler)(uint8_t val))
     return &s_context;
 }
 
-int interface_remove_driver(void)
+int hosted_usb_remove(void)
 {
-    esp_usb_deinit(&s_usb.if_handle);
+    /* The registry deinitializes an active transport before removal. */
     memset(&s_context, 0, sizeof(s_context));
     return 0;
 }
 
-esp_err_t send_bootup_event_to_host(uint32_t cap, uint32_t ext_cap)
+uint32_t hosted_usb_rx_buf_size(void)
+{
+    return ESP_USB_MAX_XFER;
+}
+
+esp_err_t hosted_usb_boot_event(uint32_t cap, uint32_t ext_cap)
 {
     struct esp_internal_bootup_event *event;
     struct fw_data *fw_p;
@@ -986,7 +992,7 @@ esp_err_t send_bootup_event_to_host(uint32_t cap, uint32_t ext_cap)
 
     *pos++ = ESP_BOOTUP_RX_BUF_SIZE;
     *pos++ = LENGTH_4_BYTE;
-    rx_buf_sz = htole32(ESP_USB_MAX_XFER);
+    rx_buf_sz = htole32(hosted_usb_rx_buf_size());
     memcpy(pos, &rx_buf_sz, sizeof(rx_buf_sz));
     pos += sizeof(rx_buf_sz);
     len += 2 + sizeof(rx_buf_sz);

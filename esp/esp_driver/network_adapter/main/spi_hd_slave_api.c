@@ -35,6 +35,7 @@
 #include "hal/spi_types.h"
 #include "soc/soc_caps.h"
 #include "interface.h"
+#include "hosted_transport_backend.h"
 #include "hosted_spi_common.h"
 #include "stats.h"
 #include "endian.h"
@@ -1398,7 +1399,7 @@ static void esp_spi_hd_deinit(interface_handle_t *handle)
     spi_hd_cleanup_resources();
 }
 
-interface_context_t *interface_insert_driver(int (*event_handler)(uint8_t val))
+interface_context_t *hosted_spi_hd_insert(int (*event_handler)(uint8_t val))
 {
     ESP_LOGI(TAG, "Using SPI half-duplex/QIO interface");
     memset(&context, 0, sizeof(context));
@@ -1408,7 +1409,12 @@ interface_context_t *interface_insert_driver(int (*event_handler)(uint8_t val))
     return &context;
 }
 
-int interface_remove_driver(void)
+uint32_t hosted_spi_hd_rx_buf_size(void)
+{
+    return SPI_HD_FRAME_BUF_SIZE;
+}
+
+int hosted_spi_hd_remove(void)
 {
     memset(&context, 0, sizeof(context));
     return 0;
@@ -1473,7 +1479,7 @@ static esp_err_t spi_hd_send_bootup_event(uint32_t cap, uint32_t ext_cap)
 
     *pos++ = ESP_BOOTUP_RX_BUF_SIZE; len++;
     *pos++ = 4; len++;
-    rx_buf_sz = htole32(SPI_HD_FRAME_BUF_SIZE);
+    rx_buf_sz = htole32(hosted_spi_hd_rx_buf_size());
     memcpy(pos, &rx_buf_sz, sizeof(rx_buf_sz));
     pos += sizeof(rx_buf_sz);
     len += sizeof(rx_buf_sz);
@@ -1504,7 +1510,7 @@ static esp_err_t spi_hd_send_bootup_event(uint32_t cap, uint32_t ext_cap)
     return ret;
 }
 
-esp_err_t send_bootup_event_to_host(uint32_t cap, uint32_t ext_cap)
+esp_err_t hosted_spi_hd_boot_event(uint32_t cap, uint32_t ext_cap)
 {
     esp_err_t ret;
     if (!spi_hd_api_enter())

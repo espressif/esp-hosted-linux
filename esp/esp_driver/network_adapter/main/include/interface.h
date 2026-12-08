@@ -72,6 +72,7 @@ typedef enum {
     SPI = 1,
     USB = 2,
     SPI_HD = 3,
+    HOSTED_TRANSPORT_UNSELECTED = 255,
 } transport_layer;
 
 typedef enum {
@@ -126,8 +127,27 @@ typedef struct {
     int (*event_handler)(uint8_t bitmap);
 } interface_context_t;
 
-interface_context_t * interface_insert_driver(int (*callback)(uint8_t val));
-int interface_remove_driver();
+/* Lifecycle operations are owned by the boot task, not by transport
+ * callbacks. Selection is immutable until firmware restart. Removal requires
+ * all external users of the transport to be quiesced first. */
+esp_err_t interface_select_default_transport(void);
+esp_err_t interface_select_transport(transport_layer type);
+transport_layer interface_selected_transport(void);
+/* Human-readable name of the selected transport, for logs. */
+const char *interface_transport_name(void);
+interface_context_t *interface_insert_driver_for_transport(
+    transport_layer type, int (*callback)(uint8_t val));
+interface_context_t *interface_insert_driver(int (*callback)(uint8_t val));
+interface_handle_t *interface_initialize_driver(void);
+int interface_remove_driver(void);
+
+/* Existing wire capability bits, independent of whether WLAN/HCI is enabled.
+ * Zero before selection and once the transport has failed or been removed. */
+uint32_t interface_transport_wlan_capability(void);
+uint32_t interface_transport_bt_capability(void);
+uint32_t interface_transport_ext_capability(void);
+/* RX buffer size advertised in the BOOT event; zero unless initialized. */
+uint32_t esp_hosted_transport_rx_buf_size(void);
 /*void generate_startup_event(uint8_t cap);*/
 #ifdef CONFIG_ESP_SDIO_HOST_INTERFACE
 /* Sole send_task owns this synchronous aggregate storage. */
