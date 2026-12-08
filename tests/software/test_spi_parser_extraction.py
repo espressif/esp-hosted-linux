@@ -57,7 +57,7 @@ class SpiParserExtractionTests(unittest.TestCase):
             fw_source, "esp_spi_init", "interface_handle_t *"
         )
         boot_fn = fw_source.split(
-            "esp_err_t send_bootup_event_to_host(", 1
+            "esp_err_t hosted_spi_boot_event(", 1
         )[1].split("\n}\n", 1)[0]
         # Valid output GPIO checks precede raw register writes and bitmasks
         self.assertIn("GPIO_IS_VALID_OUTPUT_GPIO(gpio)", validate_gpio)

@@ -23,6 +23,7 @@
 #include "esp_log.h"
 #include "esp_idf_version.h"
 #include "slave_bt.h"
+#include "interface.h"
 
 #if defined(CONFIG_IDF_TARGET_ESP32C3) || defined(CONFIG_IDF_TARGET_ESP32S3)
 #include "esp_private/gdma.h"
@@ -529,16 +530,8 @@ uint32_t get_bluetooth_capabilities(void)
     uint32_t cap = 0;
     ESP_LOGI(BT_TAG, "- BT/BLE");
 #if BLUETOOTH_HCI
-#if CONFIG_ESP_SPI_HOST_INTERFACE || CONFIG_ESP_SPI_HD_HOST_INTERFACE
-    ESP_LOGI(BT_TAG, "   - HCI Over SPI");
-    cap |= ESP_BT_SPI_SUPPORT;
-#elif CONFIG_ESP_USB_HOST_INTERFACE
-    ESP_LOGI(BT_TAG, "   - HCI Over USB");
-    cap |= ESP_BT_USB_SUPPORT;
-#else
-    ESP_LOGI(BT_TAG, "   - HCI Over SDIO");
-    cap |= ESP_BT_SDIO_SUPPORT;
-#endif
+    ESP_LOGI(BT_TAG, "   - HCI Over %s", interface_transport_name());
+    cap |= interface_transport_bt_capability();
 #elif BLUETOOTH_UART
     ESP_LOGI(BT_TAG, "   - HCI Over UART");
     cap |= ESP_BT_UART_SUPPORT;

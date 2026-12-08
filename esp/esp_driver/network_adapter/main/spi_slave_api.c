@@ -23,6 +23,7 @@
 #include "esp.h"
 #include "esp_log.h"
 #include "interface.h"
+#include "hosted_transport_backend.h"
 #include "hosted_spi_common.h"
 #include "driver/spi_slave.h"
 #include "driver/gpio.h"
@@ -230,7 +231,7 @@ if_ops_t if_ops = {
     .deinit = esp_spi_deinit,
 };
 
-interface_context_t *interface_insert_driver(int (*event_handler)(uint8_t val))
+interface_context_t *hosted_spi_insert(int (*event_handler)(uint8_t val))
 {
     ESP_LOGI(TAG, "Using SPI interface");
     memset(&context, 0, sizeof(context));
@@ -242,7 +243,7 @@ interface_context_t *interface_insert_driver(int (*event_handler)(uint8_t val))
     return &context;
 }
 
-int interface_remove_driver()
+int hosted_spi_remove(void)
 {
     memset(&context, 0, sizeof(context));
     return 0;
@@ -281,7 +282,12 @@ static void register_hs_disable_pin(uint32_t gpio_num)
 }
 #endif
 
-esp_err_t send_bootup_event_to_host(uint32_t cap, uint32_t ext_cap)
+uint32_t hosted_spi_rx_buf_size(void)
+{
+    return RX_BUF_SIZE;
+}
+
+esp_err_t hosted_spi_boot_event(uint32_t cap, uint32_t ext_cap)
 {
     struct esp_payload_header *header = NULL;
     struct esp_internal_bootup_event *event = NULL;
@@ -355,7 +361,7 @@ esp_err_t send_bootup_event_to_host(uint32_t cap, uint32_t ext_cap)
     /* TLV - Slave RX Buffer Size */
     *pos = ESP_BOOTUP_RX_BUF_SIZE;        pos++; len++;
     *pos = 4;                             pos++; len++;
-    uint32_t rx_buf_sz = htole32(RX_BUF_SIZE);
+    uint32_t rx_buf_sz = htole32(hosted_spi_rx_buf_size());
     memcpy(pos, &rx_buf_sz, sizeof(rx_buf_sz));
     pos += sizeof(rx_buf_sz);             len += sizeof(rx_buf_sz);
 
