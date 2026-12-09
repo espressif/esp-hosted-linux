@@ -144,14 +144,18 @@ From `host/`:
 ```sh
 ./rpi_init.sh sdio
 # or
-./rpi_init.sh spi resetgpio=6 handshakegpio=22 datareadygpio=12
+./rpi_init.sh spi
 # or (Pi 5 with quad-capable controller driver)
-./rpi_init.sh spi_hd resetgpio=6 datareadygpio=12
+./rpi_init.sh spi_hd
 # or
 ./rpi_init.sh usb
 ```
 
-The helper combines the common module build/load flow with Raspberry Pi-specific bus and GPIO setup. For SPI, it compiles and applies the Device Tree overlay (`overlays/esp32-spi.dtbo` and `spidev_disabler.dtbo`) using the GPIOs specified in the command above. For SDIO, it builds `overlays/esp32-sdio-pwrseq.dtbo` when `dtc` is available and, after loading the driver, waits briefly for the ESP SDIO function to bind before verifying the full-chip-reset marker on that controller ancestry; neither `dtc` nor the hardware-reset overlay is required for the acknowledged software-reboot fallback. For USB runtime, no GPIO or Device Tree setup is required; `./rpi_init.sh usb` builds and loads `esp32_usb.ko`, and the USB core binds the device when connected.
+For non-reference wiring, pass the actual BCM GPIOs explicitly; for example,
+`./rpi_init.sh spi resetgpio=6 handshakegpio=5 datareadygpio=12`.
+For a board-owned boot Device Tree, set the GPIOs in that Device Tree instead.
+
+The helper combines the common module build/load flow with Raspberry Pi-specific bus and GPIO setup. For SPI, it compiles and applies the Device Tree overlay (`overlays/esp32-spi.dtbo` and `spidev_disabler.dtbo`) using the reference GPIOs unless explicitly overridden. For SDIO, it builds `overlays/esp32-sdio-pwrseq.dtbo` when `dtc` is available and, after loading the driver, waits briefly for the ESP SDIO function to bind before verifying the full-chip-reset marker on that controller ancestry; neither `dtc` nor the hardware-reset overlay is required for the acknowledged software-reboot fallback. For USB runtime, no GPIO or Device Tree setup is required; `./rpi_init.sh usb` builds and loads `esp32_usb.ko`, and the USB core binds the device when connected.
 
 The SPI and SDIO reference mappings are alternatives, not simultaneous configurations: Raspberry Pi legacy SDIO uses BCM22..27, which overlaps the recommended SPI Handshake at BCM22; the SDIO pwrseq and SPI also share BCM6 for reset. The helper reads the live SDIO `brcm,pins` group and pwrseq reset GPIO and refuses SPI only when those boot-owned GPIOs overlap SPI0 (GPIO7..11) or the selected ESP control GPIOs. Alternate Raspberry Pi SDIO groups such as GPIO34..39 can therefore coexist with SPI when the complete GPIO sets are disjoint. Unknown/custom active SDIO pinmuxes still fail closed.
 
@@ -163,12 +167,14 @@ Useful arguments include:
 | `btuart` | Prepare legacy Pi pins or validate RP1 pinmux and tty for four-wire HCI UART |
 | `btuart_2pins` | Prepare legacy Pi pins or validate RP1 TX/RX and tty for two-wire HCI UART |
 | `resetgpio=<BCM-number>` | Override ESP reset GPIO for SPI or SPI-HD; default is BCM6 (`resetpin=` is accepted as an alias) |
-| `handshakegpio=<BCM-number>` | Override Handshake GPIO in SPI Device Tree overlay; default is BCM22 |
-| `datareadygpio=<BCM-number>` | Set Data Ready GPIO; use BCM12 for the shared reference wiring in both transports |
+| `handshakegpio=<BCM-number>` | Override Handshake GPIO in SPI FD Device Tree overlay; default is BCM22 |
+| `datareadygpio=<BCM-number>` | Override Data Ready GPIO; default is BCM12 in both transports |
 | `rawtp_host_to_esp` | Run raw host-to-ESP transport traffic |
 | `rawtp_esp_to_host` | Run raw ESP-to-host transport traffic |
 | `ota_file=/path/to/firmware.bin` | After bring-up, queue the image on the single bound device (`esp_hosted_ota_path`) and reset it to start OTA |
 
+Use canonical decimal BCM GPIO numbers (no leading zeros). For custom SDIO EN
+wiring, set `resetgpio` on the boot-time `esp32-sdio-pwrseq` overlay instead.
 Run `./rpi_init.sh --help` for the complete argument list. When changing transports, start from a clean host boot without the previous transport overlay or driver and select the matching ESP firmware. Do not load both SPI transports on the same chip select.
 
 ### Select hosted Bluetooth or Thread

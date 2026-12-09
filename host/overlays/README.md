@@ -11,8 +11,9 @@ the production source of truth for:
 - `handshake-gpios` (required)
 - `data-ready-gpios` (required)
 
-The Raspberry Pi example preserves the historical ESP-Hosted wiring defaults:
-BCM GPIO6 for reset, GPIO22 for handshake, and GPIO27 for data-ready.
+The Raspberry Pi reference wiring uses BCM GPIO6 for reset, GPIO22 for
+Handshake (SPI FD only), and GPIO12 for Data Ready. Board-specific wiring
+must be explicitly configured rather than inferred from the ESP target.
 ESP-IDF SPI Slave expects standard active-low CS on the wire (idle high,
 asserted low when the master clocks a transfer). ESP-Hosted firmware does not
 invert CS in software, so these overlays do not request `spi-cs-high`. When an
@@ -103,14 +104,16 @@ sudo dtoverlay -d overlays esp32-spi \
     resetgpio=6 handshakegpio=5 datareadygpio=12 max_frequency=30000000
 ```
 
-Boards wired with Data Ready on the previous default, BCM27, must now pass
-`datareadygpio=27`.
+Boards wired with Data Ready on the previous default, BCM27, must explicitly pass
+`datareadygpio=27`. For a boot-time overlay, specify the overrides in `config.txt`
+and reboot; runtime helper arguments do not replace a board-owned Device Tree.
+For example, `dtoverlay=esp32-spi-gpio,resetgpio=6,handshakegpio=5,datareadygpio=12`.
 
 For the classic Raspberry Pi runtime overlay, `rpi_init.sh` accepts BCM GPIO
-numbers 0..53 but rejects GPIO7..GPIO11 because those pins are already consumed
+numbers 0..53 in canonical decimal (no leading zeros) but rejects GPIO7..GPIO11 because those pins are already consumed
 by SPI0 chip-select/MISO/MOSI/SCLK. Reset, handshake, and data-ready must also
 be three distinct GPIOs. The default SPI and SDIO mappings overlap (SDIO
-GPIO22..27 versus SPI Handshake/Data Ready, plus BCM6 when the default SDIO
+GPIO22..27 versus SPI FD Handshake on BCM22, plus BCM6 when the default SDIO
 pwrseq and SPI reset are both used). Alternate SDIO pin groups can coexist with
 SPI when the live SDIO data pins, pwrseq reset GPIO, SPI0 GPIO7..11, and the
 selected ESP control GPIOs are all disjoint. The helper checks that live set
@@ -171,6 +174,6 @@ firmware configuration, runtime setup and qualification scope.
 
 ## Runtime SPI configuration
 
-All three hardware SPI overlays use the unified `esp32_spi.ko` module. Existing compatible strings select the engine. Override CPOL/CPHA using `runtime_cpol` and `runtime_cpha`; set `rx_sample_delay_ns` only when needed by the host controller and board. Existing defaults are unchanged. Use `rpi_init.sh spi runtime_spi_mode=2` or `rpi_init.sh spi_hd runtime_spi_mode=3` as appropriate.
+All three hardware SPI overlays use the unified `esp32_spi.ko` module. Existing compatible strings select the engine. Override CPOL/CPHA using `runtime_cpol` and `runtime_cpha`; set `rx_sample_delay_ns` only when needed by the host controller and board. Existing SPI mode defaults are unchanged. Use `rpi_init.sh spi runtime_spi_mode=2` or `rpi_init.sh spi_hd runtime_spi_mode=3` as appropriate.
 
 For GPIO SPI, build `esp32-spi-gpio.dtbo`, install it in the boot overlays directory and select it instead of conflicting SPI/SDIO overlays. This example uses BCM10/9/11/8 and defaults to firmware mode 2 and 1 MHz maximum. The board must own the pinmux and set the matching sideband GPIOs in boot DT. After reboot run `./rpi_init.sh spi spi_controller=gpio`. No live controller takeover or ROM provisioning is supported by this profile.
