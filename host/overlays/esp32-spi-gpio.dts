@@ -34,7 +34,7 @@
 					spi-cpol;
 					reset-gpios = <&gpio 6 1>;
 					handshake-gpios = <&gpio 22 0>;
-					data-ready-gpios = <&gpio 27 0>;
+					data-ready-gpios = <&gpio 12 0>;
 					status = "okay";
 				};
 			};

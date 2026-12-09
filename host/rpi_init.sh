@@ -18,8 +18,7 @@ OTA_FILE=""
 # Historical Raspberry Pi wiring defaults. Override these for another board.
 SPI_RESETGPIO="6"
 SPI_HANDSHAKEGPIO="22"
-SPI_DATAREADYGPIO="27"
-SPI_DATAREADYGPIO_SET="0"
+SPI_DATAREADYGPIO="12"
 SPI_MAX_FREQUENCY="30000000"
 SPI_CS_CHANGE="0"
 SPI_RUNTIME_MODE="auto"
@@ -869,7 +868,7 @@ Common options:
 SPI Device Tree options:
   resetgpio=N           ESP EN/reset BCM GPIO (default: 6)
   handshakegpio=N       ESP handshake BCM GPIO (default: 22)
-  datareadygpio=N       ESP data-ready BCM GPIO (SPI: 27; SPI-HD: 12)
+  datareadygpio=N       ESP data-ready BCM GPIO (default: 12)
   max_frequency=N       spi-max-frequency in Hz (default: 30000000)
   runtime_spi_mode=auto|0|1|2|3  Match firmware CPOL/CPHA (auto: overlay default)
   rx_sample_delay_ns=N  Controller RX sample delay in ns (default: 0)
@@ -915,7 +914,6 @@ parse_arguments()
                 ;;
             datareadygpio=*)
                 SPI_DATAREADYGPIO="${1#*=}"
-                SPI_DATAREADYGPIO_SET="1"
                 ;;
             max_frequency=*)
                 SPI_MAX_FREQUENCY="${1#*=}"
@@ -995,13 +993,6 @@ ORIGINAL_ARGS=("$@")
 parse_arguments "$@"
 if [ "$RAW_TP_FRAMES" != "0" ] && [ "$RAW_TP_MODE" = "0" ]; then
     die "raw_tp_frames requires a raw throughput direction"
-fi
-
-# The existing full-duplex mating-board default is BCM27. QIO needs a
-# separate Data Ready line because SPI0 consumes the extra quad pins; use
-# BCM12 by default for SPI-HD unless the caller explicitly overrides it.
-if [ "$IF_TYPE" = "spi_hd" ] && [ "$SPI_DATAREADYGPIO_SET" = "0" ]; then
-    SPI_DATAREADYGPIO="12"
 fi
 
 # Reject an unconfigured Pi 5 header UART before modifying transport state.

@@ -35,7 +35,7 @@
 
 				/* ESP -> host signals, active high in this example. */
 				handshake-gpios = <&gpio 22 0>;
-				data-ready-gpios = <&gpio 27 0>;
+				data-ready-gpios = <&gpio 12 0>;
 
 				pinctrl-names = "default";
 				pinctrl-0 = <&esp_spi_pins>;
@@ -49,7 +49,7 @@
 
 		__overlay__ {
 			esp_spi_pins: esp_spi_pins {
-				brcm,pins = <6 22 27>;
+				brcm,pins = <6 22 12>;
 				/*
 				 * Request safe input directions through Device Tree
 				 * pinctrl. The runtime helper deliberately does not

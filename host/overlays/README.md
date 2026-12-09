@@ -87,9 +87,10 @@ supplied on the command line.
 
 ## Wiring overrides
 
-The historical defaults are reset=BCM6, handshake=BCM22 and data-ready=BCM27.
-Override them directly through the bring-up helper when the board is wired
-differently:
+The defaults are reset=BCM6, handshake=BCM22 and data-ready=BCM12, the same
+Data Ready GPIO used by SPI-HD. Override them directly through the bring-up
+helper when the board is wired differently. For example, the
+ESP-RPI-Hosted-Interface C5/C6 mating boards wire Handshake to BCM5:
 
 ```bash
 ./rpi_init.sh spi resetgpio=6 handshakegpio=5 datareadygpio=12
@@ -101,6 +102,9 @@ The equivalent direct overlay command is:
 sudo dtoverlay -d overlays esp32-spi \
     resetgpio=6 handshakegpio=5 datareadygpio=12 max_frequency=30000000
 ```
+
+Boards wired with Data Ready on the previous default, BCM27, must now pass
+`datareadygpio=27`.
 
 For the classic Raspberry Pi runtime overlay, `rpi_init.sh` accepts BCM GPIO
 numbers 0..53 but rejects GPIO7..GPIO11 because those pins are already consumed
