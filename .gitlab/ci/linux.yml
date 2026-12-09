@@ -23,7 +23,7 @@
     - .linux_rules
   stage: compile
   tags:
-    - x86_64
+    - build_linux
   interruptible: true
   retry:
     max: 1

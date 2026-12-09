@@ -1,6 +1,6 @@
 # Immutable linux/amd64 cross-SDK images for ARM64/ARMv7 qualification.
 #
-# The containers run on the BuildSH/x86_64 runner fleet and cross-compile the
+# The containers run on runners tagged build_linux + x86_64 and cross-compile the
 # target architectures. Images are built and SDK/toolchain-verified out of band;
 # CI performs the mandatory real esp-hosted driver compilation against them.
 variables:

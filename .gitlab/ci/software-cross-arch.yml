@@ -1,9 +1,10 @@
 # Five immutable linux/amd64 cross-SDK refs in .gitlab/ci/arm-images.yml.
-# They run on BuildSH/x86_64 and cross-compile ARM64/ARMv7 targets. Runner
+# They run on runners tagged build_linux + x86_64 and cross-compile ARM64/ARMv7 targets. Runner
 # selection remains manifest-owned through CI_CROSS_SDK_RUNNER_TAG.
 .software_arm_compile:
   stage: compile
   tags:
+    - build_linux
     - "$CI_CROSS_SDK_RUNNER_TAG"
   interruptible: true
   variables:
