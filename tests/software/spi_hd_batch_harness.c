@@ -1,5 +1,6 @@
 /* Actual esp_spi_hd.c pure ACK/batching functions injected by generator.
- * Logical fastpath/ACK and cancellation policy; no DMA, QIO bus, IRQ or\n * concurrent recovery tested.
+ * Logical fastpath/ACK and cancellation policy; no DMA, QIO bus, IRQ or
+ * concurrent recovery tested.
  */
 #include <assert.h>
 #include <stdbool.h>
