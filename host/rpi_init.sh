@@ -15,11 +15,10 @@ RAW_TP_FRAMES="0"
 AP_SUPPORT="0"
 OTA_FILE=""
 
-# Historical Raspberry Pi wiring defaults. Override these for another board.
+# Raspberry Pi reference wiring defaults. Override these explicitly for other boards.
 SPI_RESETGPIO="6"
 SPI_HANDSHAKEGPIO="22"
-SPI_DATAREADYGPIO="27"
-SPI_DATAREADYGPIO_SET="0"
+SPI_DATAREADYGPIO="12"
 SPI_MAX_FREQUENCY="30000000"
 SPI_CS_CHANGE="0"
 SPI_RUNTIME_MODE="auto"
@@ -358,10 +357,11 @@ require_gpio()
     local name="$1"
     local value="$2"
 
+    # Canonical decimal only: comparisons and overlay parameters must agree.
+    # The length bound also prevents integer overflow during validation.
     case "$value" in
-        ''|*[!0-9]*)
-            die "$name must be a BCM GPIO number"
-            ;;
+        0|[1-9]|[1-9][0-9]) ;;
+        *) die "$name must be a canonical decimal BCM GPIO number (0..53)" ;;
     esac
 
     [ "$value" -le 53 ] || die "$name GPIO$value is outside BCM GPIO0..53"
@@ -370,6 +370,64 @@ require_gpio()
     if [ "$value" -ge 7 ] && [ "$value" -le 11 ]; then
         die "$name GPIO$value conflicts with SPI0"
     fi
+}
+
+# Check the requested runtime hardware configuration before any module or
+# overlay changes, including before comparing against live SDIO pin ownership.
+# GPIO SPI is board-owned and uses boot DT instead.
+validate_spi_config()
+{
+    [ "$SPI_CONTROLLER" = hardware ] || return 0
+    case "$IF_TYPE" in
+        spi)
+            require_gpio resetgpio "$SPI_RESETGPIO"
+            require_gpio handshakegpio "$SPI_HANDSHAKEGPIO"
+            require_gpio datareadygpio "$SPI_DATAREADYGPIO"
+
+            if [ "$SPI_RESETGPIO" = "$SPI_HANDSHAKEGPIO" ] ||
+               [ "$SPI_RESETGPIO" = "$SPI_DATAREADYGPIO" ] ||
+               [ "$SPI_HANDSHAKEGPIO" = "$SPI_DATAREADYGPIO" ]; then
+                die "resetgpio, handshakegpio and datareadygpio must be distinct"
+            fi
+
+            case "$SPI_MAX_FREQUENCY" in
+                ''|*[!0-9]*) die "max_frequency must be an integer in Hz" ;;
+            esac
+            [ "$SPI_MAX_FREQUENCY" -gt 0 ] || die "max_frequency must be greater than zero"
+            [ "$SPI_MAX_FREQUENCY" -le 60000000 ] ||
+                die "max_frequency exceeds the ESP-Hosted SPI 60 MHz protocol limit"
+
+            case "$SPI_CS_CHANGE" in
+                0|1) ;;
+                *) die "spi_cs_change must be 0 or 1" ;;
+            esac
+            ;;
+        spi_hd)
+            if ! rpi_compatible_has "brcm,bcm2712"; then
+                die "SPI-HD/QIO requires an RP1/BCM2712 Raspberry Pi (Pi 5-class). Pi 4 and earlier onboard SPI controllers do not support quad SPI."
+            fi
+
+            require_gpio resetgpio "$SPI_RESETGPIO"
+            require_gpio datareadygpio "$SPI_DATAREADYGPIO"
+
+            [ "$SPI_RESETGPIO" != "$SPI_DATAREADYGPIO" ] ||
+                die "resetgpio and datareadygpio must be distinct"
+
+            # RP1 SPI0 QIO consumes GPIO0/1 and GPIO8..11.
+            case "$SPI_RESETGPIO:$SPI_DATAREADYGPIO" in
+                0:*|1:*|8:*|9:*|10:*|11:*|*:0|*:1|*:8|*:9|*:10|*:11)
+                    die "SPI-HD control GPIOs must not overlap RP1 SPI0 QIO GPIO0/1/8/9/10/11"
+                    ;;
+            esac
+
+            case "$SPI_MAX_FREQUENCY" in
+                ''|*[!0-9]*) die "max_frequency must be an integer in Hz" ;;
+            esac
+            [ "$SPI_MAX_FREQUENCY" -gt 0 ] || die "max_frequency must be greater than zero"
+            [ "$SPI_MAX_FREQUENCY" -le 40000000 ] ||
+                die "max_frequency exceeds the initial SPI-HD 40 MHz qualification limit"
+            ;;
+    esac
 }
 
 wait_for_spi_bind()
@@ -520,28 +578,6 @@ setup_spi()
     local overlay_name
     local -a overlay_args
 
-    require_gpio resetgpio "$SPI_RESETGPIO"
-    require_gpio handshakegpio "$SPI_HANDSHAKEGPIO"
-    require_gpio datareadygpio "$SPI_DATAREADYGPIO"
-
-    if [ "$SPI_RESETGPIO" = "$SPI_HANDSHAKEGPIO" ] ||
-       [ "$SPI_RESETGPIO" = "$SPI_DATAREADYGPIO" ] ||
-       [ "$SPI_HANDSHAKEGPIO" = "$SPI_DATAREADYGPIO" ]; then
-        die "resetgpio, handshakegpio and datareadygpio must be distinct"
-    fi
-
-    case "$SPI_MAX_FREQUENCY" in
-        ''|*[!0-9]*) die "max_frequency must be an integer in Hz" ;;
-    esac
-    [ "$SPI_MAX_FREQUENCY" -gt 0 ] || die "max_frequency must be greater than zero"
-    [ "$SPI_MAX_FREQUENCY" -le 60000000 ] ||
-        die "max_frequency exceeds the ESP-Hosted SPI 60 MHz protocol limit"
-
-    case "$SPI_CS_CHANGE" in
-        0|1) ;;
-        *) die "spi_cs_change must be 0 or 1" ;;
-    esac
-
     # Only runtime SPI overlays are safe to replace here. A boot-time SDIO
     # configuration owns the MMC pinmux (and, with our pwrseq overlay, ESP EN)
     # before this script runs; it cannot be safely repurposed into SPI at runtime.
@@ -586,32 +622,6 @@ setup_spi()
 setup_spi_hd()
 {
     local -a module_args overlay_args
-
-    if [ ! -r /proc/device-tree/compatible ] ||
-       ! tr '\0' '\n' </proc/device-tree/compatible | grep -qx 'brcm,bcm2712'; then
-        die "SPI-HD/QIO requires an RP1/BCM2712 Raspberry Pi (Pi 5-class). Pi 4 and earlier onboard SPI controllers do not support quad SPI."
-    fi
-
-    require_gpio resetgpio "$SPI_RESETGPIO"
-    require_gpio datareadygpio "$SPI_DATAREADYGPIO"
-
-    [ "$SPI_RESETGPIO" != "$SPI_DATAREADYGPIO" ] ||
-        die "resetgpio and datareadygpio must be distinct"
-
-    # RP1 SPI0 QIO consumes GPIO0/1 and GPIO8..11.
-    case "$SPI_RESETGPIO:$SPI_DATAREADYGPIO" in
-        0:*|1:*|8:*|9:*|10:*|11:*|*:0|*:1|*:8|*:9|*:10|*:11)
-            die "SPI-HD control GPIOs must not overlap RP1 SPI0 QIO GPIO0/1/8/9/10/11"
-            ;;
-    esac
-
-    case "$SPI_MAX_FREQUENCY" in
-        ''|*[!0-9]*) die "max_frequency must be an integer in Hz" ;;
-    esac
-    [ "$SPI_MAX_FREQUENCY" -gt 0 ] || die "max_frequency must be greater than zero"
-    [ "$SPI_MAX_FREQUENCY" -le 40000000 ] ||
-        die "max_frequency exceeds the initial SPI-HD 40 MHz qualification limit"
-
 
     remove_runtime_overlay esp32-spi-hd-rpi5
     remove_runtime_overlay esp32-spi
@@ -868,8 +878,8 @@ Common options:
 
 SPI Device Tree options:
   resetgpio=N           ESP EN/reset BCM GPIO (default: 6)
-  handshakegpio=N       ESP handshake BCM GPIO (default: 22)
-  datareadygpio=N       ESP data-ready BCM GPIO (SPI: 27; SPI-HD: 12)
+  handshakegpio=N       ESP handshake BCM GPIO, SPI FD only (default: 22)
+  datareadygpio=N       ESP data-ready BCM GPIO (default: 12)
   max_frequency=N       spi-max-frequency in Hz (default: 30000000)
   runtime_spi_mode=auto|0|1|2|3  Match firmware CPOL/CPHA (auto: overlay default)
   rx_sample_delay_ns=N  Controller RX sample delay in ns (default: 0)
@@ -886,10 +896,11 @@ Legacy:
 Examples:
   ./rpi_init.sh sdio
   ./rpi_init.sh spi
-  ./rpi_init.sh spi_hd resetgpio=6 datareadygpio=12
+  ./rpi_init.sh spi_hd
   ./rpi_init.sh usb
-  ./rpi_init.sh spi handshakegpio=5 datareadygpio=12
+  # Custom wiring (BCM numbers):
   ./rpi_init.sh spi resetgpio=6 handshakegpio=5 datareadygpio=12
+  ./rpi_init.sh spi datareadygpio=27
 EOF
 }
 
@@ -915,7 +926,6 @@ parse_arguments()
                 ;;
             datareadygpio=*)
                 SPI_DATAREADYGPIO="${1#*=}"
-                SPI_DATAREADYGPIO_SET="1"
                 ;;
             max_frequency=*)
                 SPI_MAX_FREQUENCY="${1#*=}"
@@ -993,15 +1003,9 @@ parse_arguments()
 
 ORIGINAL_ARGS=("$@")
 parse_arguments "$@"
+validate_spi_config
 if [ "$RAW_TP_FRAMES" != "0" ] && [ "$RAW_TP_MODE" = "0" ]; then
     die "raw_tp_frames requires a raw throughput direction"
-fi
-
-# The existing full-duplex mating-board default is BCM27. QIO needs a
-# separate Data Ready line because SPI0 consumes the extra quad pins; use
-# BCM12 by default for SPI-HD unless the caller explicitly overrides it.
-if [ "$IF_TYPE" = "spi_hd" ] && [ "$SPI_DATAREADYGPIO_SET" = "0" ]; then
-    SPI_DATAREADYGPIO="12"
 fi
 
 # Reject an unconfigured Pi 5 header UART before modifying transport state.
