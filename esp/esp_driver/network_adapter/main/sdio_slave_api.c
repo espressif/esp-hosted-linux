@@ -27,6 +27,7 @@
 #include "esp_system.h"
 #include "interface.h"
 #include "hosted_transport_backend.h"
+#include "hosted_boot_event.h"
 #include "esp.h"
 #include "sdio_slave_api.h"
 #include "driver/sdio_slave.h"
@@ -986,13 +987,10 @@ uint32_t hosted_sdio_rx_buf_size(void)
 
 esp_err_t hosted_sdio_boot_event(uint32_t cap, uint32_t ext_cap)
 {
-    struct esp_payload_header *header = NULL;
-    struct esp_internal_bootup_event *event = NULL;
-    struct fw_data * fw_p = NULL;
+    struct esp_payload_header *header __attribute__((unused));
     interface_buffer_handle_t buf_handle = {0};
-    uint8_t * pos = NULL;
     esp_err_t ret = ESP_OK;
-    uint16_t len = 0;
+    uint16_t frame_len;
 
     memset(&buf_handle, 0, sizeof(buf_handle));
 
@@ -1006,88 +1004,16 @@ esp_err_t hosted_sdio_boot_event(uint32_t cap, uint32_t ext_cap)
         return ESP_ERR_NO_MEM;
     }
 
-    header = (struct esp_payload_header *) buf_handle.payload;
-
-    header->if_type = ESP_INTERNAL_IF;
-    header->if_num = 0;
-    header->packet_type = PACKET_TYPE_EVENT;
-    header->offset = htole16(sizeof(struct esp_payload_header));
-
-    event = (struct esp_internal_bootup_event*)(buf_handle.payload + sizeof(struct esp_payload_header));
-
-    event->header.event_code = ESP_INTERNAL_BOOTUP_EVENT;
-    event->header.status = 0;
-
-    pos = event->data;
-
-    /* TLVs start */
-
-    /* TLV - Board type */
-    *pos = ESP_BOOTUP_FIRMWARE_CHIP_ID;   pos++; len++;
-    *pos = LENGTH_1_BYTE;                 pos++; len++;
-    *pos = CONFIG_IDF_FIRMWARE_CHIP_ID;   pos++; len++;
-
-    /* TLV - Capability */
-    *pos = ESP_BOOTUP_CAPABILITY;         pos++; len++;
-    *pos = 4;                             pos++; len++;
-    uint32_t cap_le = htole32(cap);
-    memcpy(pos, &cap_le, sizeof(cap_le));
-    pos += sizeof(cap_le);                len += sizeof(cap_le);
-
-    /* TLV - Extended capabilities and RCP firmware incarnation. */
-    if (ext_cap) {
-        uint32_t ext_cap_le = htole32(ext_cap);
-
-        *pos = ESP_BOOTUP_EXT_CAPABILITY; pos++; len++;
-        *pos = sizeof(ext_cap_le);         pos++; len++;
-        memcpy(pos, &ext_cap_le, sizeof(ext_cap_le));
-        pos += sizeof(ext_cap_le);          len += sizeof(ext_cap_le);
-    }
-
-    /* RCP nonce is published only by CMD_SET_RADIO_SERVICE after activation. */
-
-    esp_hosted_add_boot_mac_tlv(&pos, &len);
-
-    /* TLV - Slave RX Buffer Size */
-    *pos = ESP_BOOTUP_RX_BUF_SIZE;        pos++; len++;
-    *pos = 4;                             pos++; len++;
-    uint32_t rx_buf_sz = htole32(hosted_sdio_rx_buf_size());
-    memcpy(pos, &rx_buf_sz, sizeof(rx_buf_sz));
-    pos += sizeof(rx_buf_sz);             len += sizeof(rx_buf_sz);
-
-    /* TLV - FW data */
-    *pos = ESP_BOOTUP_FW_DATA;            pos++; len++;
-    *pos = sizeof(struct fw_data);        pos++; len++;
-    fw_p = (struct fw_data *) pos;
-    /* core0 sufficient now */
     ESP_LOGI(TAG, "last reset cause: %0xx", rtc_get_reset_reason(0));
-    fw_p->last_reset_reason = htole32(rtc_get_reset_reason(0));
-    memcpy(fw_p->version.project_name, PROJECT_NAME, strlen(PROJECT_NAME));
-    fw_p->version.project_name[strlen(PROJECT_NAME)] = '\0';
-    fw_p->version.major1 = PROJECT_VERSION_MAJOR_1;
-    fw_p->version.major2 = PROJECT_VERSION_MAJOR_2;
-    fw_p->version.minor  = PROJECT_VERSION_MINOR;
-    fw_p->version.revision_patch_1  = PROJECT_REVISION_PATCH_1;
-    fw_p->version.revision_patch_2  = PROJECT_REVISION_PATCH_2;
-    pos += sizeof(struct fw_data);
-    len += sizeof(struct fw_data);
-
-    /* TLVs end */
-    event->len = len;
-    buf_handle.payload_len = len + sizeof(struct esp_internal_bootup_event) + sizeof(struct esp_payload_header);
-
-    /* payload len = Event len + sizeof(event len) */
-    len += 1;
-    event->header.len = htole16(len);
-
-    header->len = htole16(buf_handle.payload_len - sizeof(struct esp_payload_header));
-
-    if (buf_handle.payload_len > ESP_BOOTUP_EVENT_BUF_SIZE) {
-        ESP_LOGE(TAG, "Boot event too large len=%u max=%u",
-                 buf_handle.payload_len, ESP_BOOTUP_EVENT_BUF_SIZE);
+    ret = esp_hosted_build_boot_event(buf_handle.payload, ESP_BOOTUP_EVENT_BUF_SIZE,
+                                      cap, ext_cap, SDIO, 0,
+                                      RX_BUF_SIZE, &frame_len);
+    if (ret != ESP_OK) {
         heap_caps_free(buf_handle.payload);
-        return ESP_ERR_INVALID_SIZE;
+        return ret;
     }
+    buf_handle.payload_len = frame_len;
+    header = (struct esp_payload_header *)buf_handle.payload;
 
 #if CONFIG_ESP_SDIO_CHECKSUM
     header->checksum = htole16(compute_checksum(buf_handle.payload, buf_handle.payload_len));

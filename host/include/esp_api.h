@@ -58,6 +58,7 @@ int esp_get_single_adapter_firmware_version(char *buf, size_t size);
 int esp_transport_shutdown(struct esp_adapter *adapter);
 int esp_start_ota(struct esp_adapter *adapter, const char *path);
 void esp_schedule_transport_recovery(struct esp_adapter *adapter);
+bool esp_expect_boot_replay(struct esp_adapter *adapter, u32 generation);
 void esp_schedule_fw_reset_recovery(struct esp_adapter *adapter);
 void esp_request_firmware_restart(struct esp_adapter *adapter);
 void esp_restart_firmware(struct esp_adapter *adapter);

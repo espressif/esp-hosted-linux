@@ -1316,6 +1316,7 @@ static int esp_usb_reinit_after_fw_reset(struct esp_adapter *adapter)
 static int esp_usb_recover_transport(struct esp_adapter *adapter)
 {
 	struct esp_usb_context *ctx;
+	u32 generation = atomic_read(&adapter->fw_recovery_gen);
 	int ret;
 
 	ctx = esp_usb_adapter_context(adapter);
@@ -1340,8 +1341,11 @@ static int esp_usb_recover_transport(struct esp_adapter *adapter)
 	if (ret)
 		return ret;
 
-	/* READY replay publishes a fresh boot TLV asynchronously. Return zero so
-	 * the common recovery state machine waits for that event. */
+	/* A live recovery explicitly requests the current firmware's READY.
+	 * Register that allowance before issuing the request: RX may run
+	 * before the control transfer completes. A reset never grants it. */
+	if (!esp_expect_boot_replay(adapter, generation))
+		return -EAGAIN;
 	return esp_usb_vendor_request(ctx, ESP_USB_VENDOR_REQ_READY_REPLAY, 0);
 }
 

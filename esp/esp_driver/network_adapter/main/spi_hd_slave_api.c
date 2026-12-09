@@ -36,6 +36,7 @@
 #include "soc/soc_caps.h"
 #include "interface.h"
 #include "hosted_transport_backend.h"
+#include "hosted_boot_event.h"
 #include "hosted_spi_common.h"
 #include "stats.h"
 #include "endian.h"
@@ -1414,86 +1415,23 @@ int hosted_spi_hd_remove(void)
 
 static esp_err_t spi_hd_send_bootup_event(uint32_t cap, uint32_t ext_cap)
 {
-    struct esp_payload_header *header;
-    struct esp_internal_bootup_event *event;
-    struct fw_data *fw_p;
+    struct esp_payload_header *header __attribute__((unused));
     uint8_t *frame;
-    uint8_t *pos;
-    uint16_t len = 0;
-    size_t total_len;
-    uint32_t cap_le;
-    uint32_t rx_buf_sz;
+    uint16_t total_len;
     esp_err_t ret;
 
     frame = heap_caps_calloc(1, SPI_HD_FRAME_BUF_SIZE, MALLOC_CAP_DMA);
     if (!frame)
         return ESP_ERR_NO_MEM;
 
-    header = (struct esp_payload_header *)frame;
-    header->if_type = ESP_INTERNAL_IF;
-    header->if_num = 0;
-    header->packet_type = PACKET_TYPE_EVENT;
-    header->offset = htole16(sizeof(*header));
-
-    event = (struct esp_internal_bootup_event *)(frame + sizeof(*header));
-    event->header.event_code = ESP_INTERNAL_BOOTUP_EVENT;
-    event->header.status = 0;
-    pos = event->data;
-
-    *pos++ = ESP_BOOTUP_FIRMWARE_CHIP_ID; len++;
-    *pos++ = LENGTH_1_BYTE; len++;
-    *pos++ = CONFIG_IDF_FIRMWARE_CHIP_ID; len++;
-
-    *pos++ = ESP_BOOTUP_SPI_CLK_MHZ; len++;
-    *pos++ = LENGTH_1_BYTE; len++;
-    *pos++ = CONFIG_ESP_SPI_HD_MAX_CLK_MHZ; len++;
-
-    *pos++ = ESP_BOOTUP_CAPABILITY; len++;
-    *pos++ = 4; len++;
-    cap_le = htole32(cap);
-    memcpy(pos, &cap_le, sizeof(cap_le));
-    pos += sizeof(cap_le);
-    len += sizeof(cap_le);
-
-    /* Keep SPI-HD boot capabilities compatible with SPI/SDIO/USB.
-     * Extended capabilities announce available RCP/radio services.
-     * The per-session RCP nonce is sent only after activation.
-     */
-    if (ext_cap) {
-        uint32_t ext_cap_le = htole32(ext_cap);
-
-        *pos++ = ESP_BOOTUP_EXT_CAPABILITY; len++;
-        *pos++ = sizeof(ext_cap_le); len++;
-        memcpy(pos, &ext_cap_le, sizeof(ext_cap_le));
-        pos += sizeof(ext_cap_le);
-        len += sizeof(ext_cap_le);
+    ret = esp_hosted_build_boot_event(frame, SPI_HD_FRAME_BUF_SIZE,
+                                      cap, ext_cap, SPI_HD, CONFIG_ESP_SPI_HD_MAX_CLK_MHZ,
+                                      SPI_HD_FRAME_BUF_SIZE, &total_len);
+    if (ret != ESP_OK) {
+        heap_caps_free(frame);
+        return ret;
     }
-
-    *pos++ = ESP_BOOTUP_RX_BUF_SIZE; len++;
-    *pos++ = 4; len++;
-    rx_buf_sz = htole32(hosted_spi_hd_rx_buf_size());
-    memcpy(pos, &rx_buf_sz, sizeof(rx_buf_sz));
-    pos += sizeof(rx_buf_sz);
-    len += sizeof(rx_buf_sz);
-
-    *pos++ = ESP_BOOTUP_FW_DATA; len++;
-    *pos++ = sizeof(struct fw_data); len++;
-    fw_p = (struct fw_data *)pos;
-    fw_p->last_reset_reason = htole32(rtc_get_reset_reason(0));
-    strlcpy(fw_p->version.project_name, PROJECT_NAME,
-            sizeof(fw_p->version.project_name));
-    fw_p->version.major1 = PROJECT_VERSION_MAJOR_1;
-    fw_p->version.major2 = PROJECT_VERSION_MAJOR_2;
-    fw_p->version.minor = PROJECT_VERSION_MINOR;
-    fw_p->version.revision_patch_1 = PROJECT_REVISION_PATCH_1;
-    fw_p->version.revision_patch_2 = PROJECT_REVISION_PATCH_2;
-    len += sizeof(*fw_p);
-
-    event->len = len;
-    event->header.len = htole16(len + 1);
-    header->len = htole16(len + sizeof(struct esp_internal_bootup_event));
-
-    total_len = sizeof(*header) + le16toh(header->len);
+    header = (struct esp_payload_header *)frame;
 #if CONFIG_ESP_SPI_HD_CHECKSUM
     header->checksum = htole16(compute_checksum(frame, total_len));
 #endif

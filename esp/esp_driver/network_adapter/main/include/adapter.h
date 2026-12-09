@@ -157,6 +157,8 @@ enum ESP_EXT_CAPABILITIES {
 	ESP_EXT_CAP_TRANSPORT_SPI = (1u << 18),
 	ESP_EXT_CAP_TRANSPORT_USB = (1u << 19),
 	ESP_EXT_CAP_RAW_TP_FINITE = (1u << 22),
+	/* BOOT carries an independent firmware-incarnation nonce. */
+	ESP_EXT_CAP_BOOT_NONCE = (1u << 24),
 };
 
 #define ESP_EXT_CAP_TRANSPORT_MASK (ESP_EXT_CAP_TRANSPORT_SDIO | \
@@ -187,6 +189,8 @@ enum ESP_BOOTUP_TAG_TYPE {
 	ESP_BOOTUP_RCP_SESSION_NONCE,
 	/* 6-byte configured base MAC followed by one universal MAC count. */
 	ESP_BOOTUP_BASE_MAC_INFO,
+	/* Opaque nonzero 8-byte value, unchanged until firmware restarts. */
+	ESP_BOOTUP_BOOT_NONCE = 12,
 };
 
 enum COMMAND_CODE {

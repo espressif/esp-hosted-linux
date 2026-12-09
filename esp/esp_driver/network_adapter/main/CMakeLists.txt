@@ -5,7 +5,8 @@ if(CONFIG_ESP_USB_HOST_INTERFACE AND
     message(FATAL_ERROR "Hosted USB and USB console cannot own the PHY simultaneously")
 endif()
 
-set(COMPONENT_SRCS "app_main.c" "slave_bt.c" "cmd.c" "stats.c" "hosted_transport_registry.c")
+set(COMPONENT_SRCS "app_main.c" "slave_bt.c" "cmd.c" "stats.c" "hosted_transport_registry.c" "hosted_boot_event.c")
+# esp_hw_support is an implicit ESP-IDF common component; retain main dependencies.
 
 if(CONFIG_ESP_HOSTED_RCP)
     list(APPEND COMPONENT_SRCS "esp_rcp.c")
