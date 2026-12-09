@@ -56,7 +56,7 @@ pre-commit:
   stage: preflight
   image: "$ESP_CI_IMAGE"
   tags:
-    - build
+    - pre-commit
   variables:
     GIT_DEPTH: "0"
   before_script:
