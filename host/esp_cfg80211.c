@@ -1286,6 +1286,298 @@ static int esp_cfg80211_set_ap_chanwidth(struct wiphy *wiphy,
 	return -EOPNOTSUPP;
 }
 
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 16, 0))
+/* Tell cfg80211 about one firmware CSA event. Caller holds the wiphy lock. */
+/* cfg80211_ch_switch_notify() for a station netdev: seen working on 6.18, where
+ * it also updates the associated BSS entry. Older kernels only get the new
+ * priv->channel, which get_channel reports. */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
+#define ESP_STA_CHANNEL_NOTIFY	true
+#else
+#define ESP_STA_CHANNEL_NOTIFY	false
+#endif
+
+static void esp_csa_deliver(struct esp_wifi_device *priv, const struct esp_csa_event *ev)
+{
+	struct net_device *ndev = priv->ndev;
+	const struct cfg80211_chan_def *chandef = &ev->chandef;
+	u8 chan = chandef->chan->hw_value;
+	bool notify = false;
+
+	spin_lock_bh(&priv->bss_lock);
+	switch (ev->state) {
+	case ESP_CSA_EVENT_STARTED:
+		/* A host-initiated switch announced itself already. */
+		if (!priv->csa_started_notified) {
+			priv->csa_started_notified = true;
+			priv->csa_chandef = *chandef;
+			notify = true;
+		}
+		break;
+	case ESP_CSA_EVENT_CANCELLED:
+		/* The countdown was withdrawn and the AP stayed on chan. Tell
+		 * cfg80211 only if it saw "started". */
+		notify = priv->csa_started_notified;
+		priv->channel = chan;
+		priv->csa_started_notified = false;
+		memset(&priv->csa_chandef, 0, sizeof(priv->csa_chandef));
+		break;
+	default:
+		priv->csa_started_notified = false;
+		memset(&priv->csa_chandef, 0, sizeof(priv->csa_chandef));
+		/* A station that is no longer associated has no channel to move. */
+		if (priv->if_type == ESP_STA_IF &&
+		    !wireless_dev_current_bss_exists(&priv->wdev))
+			break;
+		if (priv->channel != chan) {
+			priv->channel = chan;
+			notify = priv->if_type != ESP_STA_IF || ESP_STA_CHANNEL_NOTIFY;
+		}
+		break;
+	}
+	spin_unlock_bh(&priv->bss_lock);
+
+	if (!notify)
+		return;
+
+	switch (ev->state) {
+	case ESP_CSA_EVENT_STARTED:
+		esp_dbg("CSA started: %s to channel %u (freq=%u, count=%u)\n",
+			ndev->name, chan, chandef->chan->center_freq, ev->count);
+		esp_ch_switch_started_notify(ndev, chandef, ev->count, false);
+		break;
+	case ESP_CSA_EVENT_CANCELLED:
+		esp_dbg("CSA cancelled: %s stays on channel %u (freq=%u)\n",
+			ndev->name, chan, chandef->chan->center_freq);
+		esp_ch_switch_notify(ndev, chandef);
+		break;
+	default:
+		esp_dbg("CSA completed: %s to channel %u (freq=%u)\n",
+			ndev->name, chan, chandef->chan->center_freq);
+		esp_ch_switch_notify(ndev, chandef);
+		break;
+	}
+}
+
+#ifdef ESP_CSA_WIPHY_WORK
+void esp_csa_work_handler(struct wiphy *wiphy, struct wiphy_work *work)
+{
+	struct esp_wifi_device *priv = container_of(work, struct esp_wifi_device, csa_work);
+	struct esp_csa_event *ev;
+
+	while ((ev = esp_csa_event_pop(priv))) {
+		if (priv->ndev)
+			esp_csa_deliver(priv, ev);
+		kfree(ev);
+	}
+}
+#else
+void esp_csa_work_handler(struct work_struct *work)
+{
+	struct esp_wifi_device *priv = container_of(to_delayed_work(work), struct esp_wifi_device, csa_work);
+	struct esp_csa_event *ev;
+	bool again;
+
+	if (!priv || !priv->adapter || !priv->wdev.wiphy)
+		return;
+
+	/* stop_ap / del_iface / change_iface hold the wiphy lock across
+	 * cancel_delayed_work_sync(). Waiting here deadlocks that cancel. */
+	if (!esp_wiphy_wdev_trylock(&priv->wdev)) {
+		spin_lock_bh(&priv->bss_lock);
+		again = !list_empty(&priv->csa_events);
+		spin_unlock_bh(&priv->bss_lock);
+		if (again)
+			schedule_delayed_work(&priv->csa_work, msecs_to_jiffies(10));
+		return;
+	}
+
+	while ((ev = esp_csa_event_pop(priv))) {
+		if (priv->ndev)
+			esp_csa_deliver(priv, ev);
+		kfree(ev);
+	}
+	esp_wiphy_wdev_unlock(&priv->wdev);
+}
+#endif
+
+static int esp_cfg80211_channel_switch(struct wiphy *wiphy,
+				       struct net_device *dev,
+				       struct cfg80211_csa_settings *params)
+{
+	struct esp_wifi_device *priv;
+	struct esp_ap_config ap_config;
+	int ret = 0;
+	u8 count;
+
+	priv = netdev_priv(dev);
+	if (priv->if_type != ESP_AP_IF)
+		return -EINVAL;
+
+	if (!cfg80211_chandef_valid(&params->chandef))
+		return -EINVAL;
+
+	/* The firmware moves the SoftAP by channel number only, and start_ap
+	 * accepts 20 MHz only; do not let a wider chandef pass silently. */
+	if (params->chandef.width != NL80211_CHAN_WIDTH_20 &&
+	    params->chandef.width != NL80211_CHAN_WIDTH_20_NOHT) {
+		esp_err("Channel switch rejected: only 20 MHz is supported (width=%d)\n",
+			params->chandef.width);
+		return -EOPNOTSUPP;
+	}
+
+	/* No SoftAP running (start_ap not done or already stopped). */
+	if (!READ_ONCE(priv->channel)) {
+		esp_err("Channel switch rejected: SoftAP is not running on %s\n", dev->name);
+		return -ENOENT;
+	}
+
+	/* One switch at a time: a second request would overwrite csa_chandef
+	 * of the one still counting down. */
+	spin_lock_bh(&priv->bss_lock);
+	if (priv->csa_started_notified) {
+		spin_unlock_bh(&priv->bss_lock);
+		esp_err("Channel switch rejected: a switch is already in progress on %s\n",
+			dev->name);
+		return -EBUSY;
+	}
+	spin_unlock_bh(&priv->bss_lock);
+
+	/* A switch away from the channel the station is on is refused by the
+	 * firmware (BUSY, returned as -EBUSY). */
+
+	/* A switch to the channel the SoftAP is on starts no countdown, so no
+	 * firmware event would ever finish it. */
+	if (params->chandef.chan->hw_value == READ_ONCE(priv->channel)) {
+		esp_err("Channel switch rejected: %s is already on channel %u\n",
+			dev->name, params->chandef.chan->hw_value);
+		return -EINVAL;
+	}
+
+	/* The firmware cannot silence the BSS during the countdown. */
+	if (params->block_tx) {
+		esp_err("Channel switch with block_tx is not supported\n");
+		return -EOPNOTSUPP;
+	}
+
+	count = params->count ? params->count : 5;
+
+	esp_dbg("Initiating channel switch on %s to channel %u (freq=%u) with count %u\n",
+		 dev->name, params->chandef.chan->hw_value,
+		 params->chandef.chan->center_freq, count);
+
+	memset(&ap_config, 0, sizeof(ap_config));
+	ap_config.channel = params->chandef.chan->hw_value;
+	ap_config.csa_count = count;
+	ret = cmd_set_ap_config(priv, &ap_config);
+	if (ret) {
+		esp_err("cmd_set_ap_config failed during channel switch: ret=%d\n", ret);
+		return ret;
+	}
+
+	/* Announce the start once; the firmware's own "started" is dropped while
+	 * csa_started_notified is set. The flag was clear above and only
+	 * esp_csa_deliver() sets it, which also runs under the wiphy lock held
+	 * here, so no other notification can have gone out. */
+	spin_lock_bh(&priv->bss_lock);
+	priv->csa_chandef = params->chandef;
+	priv->csa_started_notified = true;
+	spin_unlock_bh(&priv->bss_lock);
+
+	esp_ch_switch_started_notify(dev, &params->chandef, count, false);
+
+	return 0;
+}
+#endif
+
+/* The channel the firmware says a running role operates on, or 0 if it cannot
+ * say (older firmware, no link, shutdown). Read only: the channel events own
+ * priv->channel, and updating it here would make a later event look redundant. */
+static u8 esp_fw_home_channel(struct esp_wifi_device *priv)
+{
+	u8 channel = 0;
+
+	if (cmd_get_home_channel(priv, &channel))
+		return 0;
+	return channel;
+}
+
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0))
+static int esp_cfg80211_get_channel(struct wiphy *wiphy,
+				    struct wireless_dev *wdev,
+				    unsigned int link_id,
+				    struct cfg80211_chan_def *chandef)
+#else
+static int esp_cfg80211_get_channel(struct wiphy *wiphy,
+				    struct wireless_dev *wdev,
+				    struct cfg80211_chan_def *chandef)
+#endif
+{
+	struct esp_wifi_device *priv;
+	struct ieee80211_channel *chan = NULL;
+	enum nl80211_band band;
+	int freq;
+	u8 channel = 0;
+	/* The negotiated width is not reported by the firmware: HT20 for HT
+	 * BSSes (and the 20 MHz-only SoftAP), NO_HT when the BSS has no HT. */
+	enum nl80211_channel_type width = NL80211_CHAN_HT20;
+
+	if (!wdev->netdev)
+		return -ENODEV;
+
+	/* Monitor netdevs carry a different private structure. */
+	if (esp_cfg80211_is_monitor_dev(wdev->netdev))
+		return -ENODATA;
+
+	priv = netdev_priv(wdev->netdev);
+
+	if (priv->if_type == ESP_AP_IF) {
+		if (test_bit(ESP_NETWORK_UP, &priv->priv_flags) && priv->channel) {
+			channel = esp_fw_home_channel(priv);
+			if (!channel)
+				channel = priv->channel;
+		}
+	} else if (priv->if_type == ESP_STA_IF) {
+		if (wireless_dev_current_bss_exists(wdev)) {
+			channel = esp_fw_home_channel(priv);
+			if (!channel)
+				channel = priv->channel;
+			spin_lock_bh(&priv->bss_lock);
+			if (priv->bss) {
+				const struct cfg80211_bss_ies *ies;
+
+				if (!channel && priv->bss->channel)
+					channel = priv->bss->channel->hw_value;
+				/* No HT Operation element: not an HT BSS. */
+				rcu_read_lock();
+				ies = rcu_dereference(priv->bss->ies);
+				if (ies && !cfg80211_find_ie(WLAN_EID_HT_OPERATION,
+							     ies->data, ies->len))
+					width = NL80211_CHAN_NO_HT;
+				rcu_read_unlock();
+			}
+			spin_unlock_bh(&priv->bss_lock);
+		}
+	} else {
+		channel = priv->channel;
+	}
+
+	if (!channel)
+		return -ENODATA;
+
+	band = (channel <= 14) ? NL80211_BAND_2GHZ : NL80211_BAND_5GHZ;
+	freq = ieee80211_channel_to_frequency(channel, band);
+	if (freq <= 0)
+		return -EINVAL;
+
+	chan = ieee80211_get_channel(wiphy, freq);
+	if (!chan)
+		return -EINVAL;
+
+	cfg80211_chandef_create(chandef, chan, width);
+	return 0;
+}
+
 static int esp_cfg80211_set_default_key(struct wiphy *wiphy,
 					struct net_device *dev, INT_LINK_ID
 					u8 key_index, bool unicast, bool multicast)
@@ -2560,6 +2852,7 @@ static int esp_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *dev,
 	esp_dbg("START_AP on %s: ssid=%.*s chan=%u\n", dev->name,
 		 (int)info->ssid_len, info->ssid, ap_config.channel);
 
+	esp_cancel_csa(priv);
 
 	/* Stage the complete IE set first so the beacon template is valid at AP start. */
 	ret = esp_clear_ap_ies(priv);
@@ -2643,6 +2936,7 @@ static int esp_cfg80211_stop_ap(struct wiphy *wiphy, struct net_device *dev
 	 * now on is dropped (process_channel_switch_event), then discard what
 	 * is already queued: a pending CSA or MLME wait must not fire on it. */
 	priv->channel = 0;
+	esp_cancel_csa(priv);
 	esp_mlme_timeout_clear_waits(priv);
 
 	/* Clear application IEs in firmware and free host-side cached buffers. */
@@ -2923,7 +3217,11 @@ static const struct cfg80211_ops esp_cfg80211_ops = {
 	.add_station = esp_cfg80211_add_station,
 	.change_station = esp_cfg80211_change_station,
 	.get_station = esp_cfg80211_get_station,
-	.set_ap_chanwidth = esp_cfg80211_set_ap_chanwidth
+	.set_ap_chanwidth = esp_cfg80211_set_ap_chanwidth,
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 16, 0))
+	.channel_switch = esp_cfg80211_channel_switch,
+#endif
+	.get_channel = esp_cfg80211_get_channel,
 };
 
 static const struct ieee80211_txrx_stypes

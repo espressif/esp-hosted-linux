@@ -3085,6 +3085,7 @@ static int esp_stop(struct net_device *ndev)
 
 	esp_mark_scan_done_and_disconnect(priv, false);
 	esp_mlme_timeout_clear_waits(priv);
+	esp_cancel_csa(priv);
 	esp_port_close(priv);
 	priv->stop_data = 1;
 	if (test_bit(ESP_INTERFACE_INITIALIZED, &priv->priv_flags)) {
@@ -3326,6 +3327,7 @@ static int esp_remove_network_ifaces(struct esp_adapter *adapter)
 			ndev = priv->ndev;
 			adapter->priv[iface_idx] = NULL;
 			esp_mlme_cancel(priv);
+			esp_csa_work_cancel_unlocked(priv, adapter->wiphy);
 			if (ndev) {
 				esp_rx_gro_destroy(priv);
 				dev_net_set(ndev, NULL);
@@ -3336,6 +3338,7 @@ static int esp_remove_network_ifaces(struct esp_adapter *adapter)
 
 		ndev = priv->ndev;
 		esp_mlme_cancel(priv);
+		esp_csa_work_cancel_unlocked(priv, adapter->wiphy);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
 		if (ndev)
 			ndev->needs_free_netdev = true;
@@ -3365,6 +3368,8 @@ static int stop_network_iface(struct esp_wifi_device *priv)
 		return 0;
 
 	esp_mlme_timeout_clear_waits(priv);
+	esp_cancel_csa(priv);
+
 	if (!test_bit(ESP_NETWORK_UP, &priv->priv_flags)) {
 		esp_scan_abort_or_disarm(priv);
 		if (test_bit(ESP_INTERFACE_INITIALIZED, &priv->priv_flags) &&

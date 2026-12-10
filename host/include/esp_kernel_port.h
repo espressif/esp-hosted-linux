@@ -316,6 +316,15 @@ static inline void esp_wdev_unlock(struct wireless_dev *wdev)
 {
 	wiphy_unlock(wdev->wiphy);
 }
+
+/* A macro so that sparse sees the lock taken when the trylock succeeds
+ * (a function would leave the later unlock looking unbalanced). */
+#ifdef __cond_lock
+#define esp_wdev_trylock(wdev) \
+	__cond_lock(&(wdev)->wiphy->mtx, mutex_trylock(&(wdev)->wiphy->mtx))
+#else	/* newer kernels dropped the sparse helper */
+#define esp_wdev_trylock(wdev)	mutex_trylock(&(wdev)->wiphy->mtx)
+#endif
 #else
 static inline void esp_wdev_lock(struct wireless_dev *wdev)
 {
@@ -325,6 +334,135 @@ static inline void esp_wdev_lock(struct wireless_dev *wdev)
 static inline void esp_wdev_unlock(struct wireless_dev *wdev)
 {
 	mutex_unlock(&wdev->mtx);
+}
+
+#ifdef __cond_lock
+#define esp_wdev_trylock(wdev) \
+	__cond_lock(&(wdev)->mtx, mutex_trylock(&(wdev)->mtx))
+#else
+#define esp_wdev_trylock(wdev)	mutex_trylock(&(wdev)->mtx)
+#endif
+#endif
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
+static inline bool esp_wiphy_trylock(struct wiphy *wiphy)
+{
+	return mutex_trylock(&wiphy->mtx);
+}
+
+/* For sparse, after a successful trylock: wiphy_unlock() is annotated as a
+ * release, mutex_trylock() is not annotated. */
+#define esp_wiphy_trylock_acquired(wiphy)	__acquire(&(wiphy)->mtx)
+
+static inline void esp_wiphy_lock(struct wiphy *wiphy)
+{
+	wiphy_lock(wiphy);
+}
+
+static inline void esp_wiphy_unlock(struct wiphy *wiphy)
+{
+	wiphy_unlock(wiphy);
+}
+#else
+#define esp_wiphy_trylock_acquired(wiphy)	do { } while (0)
+
+static inline bool esp_wiphy_trylock(struct wiphy *wiphy)
+{
+	return rtnl_trylock();
+}
+
+static inline void esp_wiphy_lock(struct wiphy *wiphy)
+{
+	rtnl_lock();
+}
+
+static inline void esp_wiphy_unlock(struct wiphy *wiphy)
+{
+	rtnl_unlock();
+}
+#endif
+
+#ifdef ESP_CSA_WIPHY_WORK
+/* The CSA work runs under the wiphy lock, so nothing here can race it. */
+static inline void esp_csa_work_init(struct esp_wifi_device *priv)
+{
+	wiphy_work_init(&priv->csa_work, esp_csa_work_handler);
+}
+
+/* Any context. */
+static inline void esp_csa_work_queue(struct esp_wifi_device *priv)
+{
+	wiphy_work_queue(priv->wdev.wiphy, &priv->csa_work);
+}
+
+/* Anywhere: a stray run finds an empty event queue. */
+static inline void esp_csa_work_stop(struct esp_wifi_device *priv)
+{
+}
+
+/* Before the netdev is freed. Caller holds the wiphy lock. */
+static inline void esp_csa_work_cancel_locked(struct esp_wifi_device *priv)
+{
+	wiphy_work_cancel(priv->wdev.wiphy, &priv->csa_work);
+}
+
+/* Before the netdev is freed, wiphy lock not held. */
+static inline void esp_csa_work_cancel_unlocked(struct esp_wifi_device *priv,
+						struct wiphy *wiphy)
+{
+	wiphy_lock(wiphy);
+	wiphy_work_cancel(wiphy, &priv->csa_work);
+	wiphy_unlock(wiphy);
+}
+#else
+/*
+ * Below 6.7 the cfg80211_ch_switch_*notify() calls assert wdev->mtx as well.
+ * Lock order as in cfg80211 (wiphy, then wdev), trylock only: stop_ap and
+ * del_iface hold the wiphy lock across cancel_delayed_work_sync().
+ */
+static inline bool esp_wiphy_wdev_trylock(struct wireless_dev *wdev)
+{
+	if (!esp_wiphy_trylock(wdev->wiphy))
+		return false;
+	if (!mutex_trylock(&wdev->mtx)) {
+		esp_wiphy_unlock(wdev->wiphy);
+		return false;
+	}
+	return true;
+}
+
+static inline void esp_wiphy_wdev_unlock(struct wireless_dev *wdev)
+{
+	mutex_unlock(&wdev->mtx);
+	esp_wiphy_unlock(wdev->wiphy);
+}
+
+static inline void esp_csa_work_init(struct esp_wifi_device *priv)
+{
+	INIT_DELAYED_WORK(&priv->csa_work, esp_csa_work_handler);
+}
+
+static inline void esp_csa_work_queue(struct esp_wifi_device *priv)
+{
+	mod_delayed_work(system_wq, &priv->csa_work, 0);
+}
+
+/* The worker only trylocks, so this sync cancel cannot deadlock with a
+ * caller that holds the wiphy lock. */
+static inline void esp_csa_work_stop(struct esp_wifi_device *priv)
+{
+	cancel_delayed_work_sync(&priv->csa_work);
+}
+
+static inline void esp_csa_work_cancel_locked(struct esp_wifi_device *priv)
+{
+	cancel_delayed_work_sync(&priv->csa_work);
+}
+
+static inline void esp_csa_work_cancel_unlocked(struct esp_wifi_device *priv,
+						struct wiphy *wiphy)
+{
+	cancel_delayed_work_sync(&priv->csa_work);
 }
 #endif
 
@@ -360,6 +498,48 @@ void CFG80211_RX_ASSOC_RESP(struct net_device *dev,
 #endif
 }
 
+
+/* The CSA notify calls changed with MLO (link_id; the completion in stable
+ * 5.19.2, the start in 6.1). punct_bitmap existed from 6.3 to 6.8. */
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 16, 0))
+static inline void esp_ch_switch_notify(struct net_device *dev,
+					const struct cfg80211_chan_def *chandef_in)
+{
+	/* cfg80211 takes a non-const chandef although it only reads it. */
+	struct cfg80211_chan_def *chandef = (struct cfg80211_chan_def *)chandef_in;
+
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 9, 0))
+	cfg80211_ch_switch_notify(dev, chandef, 0);
+#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0))
+	cfg80211_ch_switch_notify(dev, chandef, 0, 0);
+#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 2))
+	cfg80211_ch_switch_notify(dev, chandef, 0);
+#else
+	cfg80211_ch_switch_notify(dev, chandef);
+#endif
+}
+
+static inline void esp_ch_switch_started_notify(struct net_device *dev,
+						const struct cfg80211_chan_def *chandef,
+						u8 count, bool quiet)
+{
+	/* Older cfg80211 takes a non-const chandef but does not modify it. */
+	struct cfg80211_chan_def *cd = (struct cfg80211_chan_def *)chandef;
+
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 9, 0))
+	cfg80211_ch_switch_started_notify(dev, cd, 0, count, quiet);
+#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0))
+	cfg80211_ch_switch_started_notify(dev, cd, 0, count, quiet, 0);
+#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0))
+	cfg80211_ch_switch_started_notify(dev, cd, 0, count, quiet);
+#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0))
+	cfg80211_ch_switch_started_notify(dev, cd, count, quiet);
+#else
+	(void)quiet;
+	cfg80211_ch_switch_started_notify(dev, cd, count);
+#endif
+}
+#endif
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0))
 static inline bool wireless_dev_current_bss_exists(struct wireless_dev *wdev)

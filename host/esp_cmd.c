@@ -605,6 +605,8 @@ void esp_mlme_init(struct esp_wifi_device *priv)
 	INIT_WORK(&priv->mlme_work, esp_mlme_work);
 	INIT_DELAYED_WORK(&priv->mlme_timeout_work, esp_mlme_timeout_work);
 	INIT_DELAYED_WORK(&priv->scan_timeout_work, esp_scan_timeout_work);
+	esp_csa_work_init(priv);
+	INIT_LIST_HEAD(&priv->csa_events);
 }
 
 static bool esp_mlme_has_staged(struct esp_wifi_device *priv)
@@ -783,6 +785,44 @@ void esp_mlme_timeout_clear_waits(struct esp_wifi_device *priv)
 	spin_unlock_bh(&priv->bss_lock);
 	cancel_delayed_work_sync(&priv->mlme_timeout_work);
 }
+
+/* Take the oldest queued CSA event, or NULL. The caller frees it. */
+struct esp_csa_event *esp_csa_event_pop(struct esp_wifi_device *priv)
+{
+	struct esp_csa_event *ev;
+
+	spin_lock_bh(&priv->bss_lock);
+	ev = list_first_entry_or_null(&priv->csa_events, struct esp_csa_event, list);
+	if (ev) {
+		list_del(&ev->list);
+		priv->csa_events_len--;
+	}
+	spin_unlock_bh(&priv->bss_lock);
+	return ev;
+}
+
+void esp_csa_events_flush(struct esp_wifi_device *priv)
+{
+	struct esp_csa_event *ev;
+
+	while ((ev = esp_csa_event_pop(priv)))
+		kfree(ev);
+}
+
+void esp_cancel_csa(struct esp_wifi_device *priv)
+{
+	if (!priv)
+		return;
+
+	esp_csa_work_stop(priv);
+
+	spin_lock_bh(&priv->bss_lock);
+	memset(&priv->csa_chandef, 0, sizeof(priv->csa_chandef));
+	priv->csa_started_notified = false;
+	spin_unlock_bh(&priv->bss_lock);
+	esp_csa_events_flush(priv);
+}
+
 void esp_mlme_cancel(struct esp_wifi_device *priv)
 {
 	struct sk_buff *assoc_skb;
@@ -793,7 +833,8 @@ void esp_mlme_cancel(struct esp_wifi_device *priv)
 	if (!priv)
 		return;
 
-	cancel_delayed_work_sync(&priv->mlme_timeout_work);
+	esp_cancel_csa(priv);
+	esp_mlme_timeout_clear_waits(priv);
 	cancel_delayed_work_sync(&priv->scan_timeout_work);
 	cancel_work_sync(&priv->mlme_work);
 
@@ -1225,6 +1266,27 @@ static int decode_errno_resp(struct command_node *cmd_node)
 	}
 }
 
+static int decode_home_channel(struct esp_wifi_device *priv,
+			       struct command_node *cmd_node)
+{
+	struct cmd_set_get_val *resp;
+	int ret;
+
+	ret = decode_common_resp(cmd_node);
+	if (ret)
+		return ret;
+
+	if (!priv || !cmd_node->resp_skb ||
+	    cmd_node->resp_skb->len < sizeof(*resp)) {
+		esp_err("Invalid home channel response\n");
+		return -EINVAL;
+	}
+
+	resp = (struct cmd_set_get_val *)cmd_node->resp_skb->data;
+	WRITE_ONCE(priv->fw_home_channel, (u8)esp_wire_le32_to_cpu(resp->value));
+	return 0;
+}
+
 static void recycle_cmd_node(struct esp_adapter *adapter,
 		struct command_node *cmd_node)
 {
@@ -1564,6 +1626,10 @@ static int wait_and_decode_cmd_resp(struct esp_wifi_device *priv,
 	case CMD_SET_TXPOWER:
 		if (ret == 0)
 			ret = decode_tx_power(priv, cmd_node);
+		break;
+	case CMD_GET_HOME_CHANNEL:
+		if (ret == 0)
+			ret = decode_home_channel(priv, cmd_node);
 		break;
         case CMD_STA_RSSI:
 		if (ret == 0)
@@ -2412,6 +2478,101 @@ static void process_assoc_event(struct esp_wifi_device *priv,
 		queue_work(priv->adapter->events_wq, &priv->mlme_work);
 }
 
+static void process_channel_switch_event(struct esp_wifi_device *priv, struct sk_buff *skb)
+{
+	struct esp_event_channel_switch *event;
+	struct esp_wifi_device *ap_priv = NULL;	/* the netdev the event is about */
+	struct cfg80211_chan_def chandef;
+	struct ieee80211_channel *chan = NULL;
+	int freq;
+	u8 new_channel;
+	u8 count;
+	u8 state;
+	struct esp_csa_event *csa_ev;
+
+	if (!priv || !priv->adapter || !priv->adapter->wiphy || !skb)
+		return;
+
+	if (skb->len < sizeof(struct esp_event_channel_switch)) {
+		esp_err("Channel switch event truncated skb_len=%u\n", skb->len);
+		return;
+	}
+
+	event = (struct esp_event_channel_switch *)skb->data;
+	new_channel = event->new_channel;
+	count = event->count;
+	state = event->is_started;
+	if (state > ESP_CSA_EVENT_CANCELLED) {
+		esp_err("Unknown channel switch state %u\n", state);
+		return;
+	}
+
+	if (priv->if_type == ESP_STA_IF) {
+		/* The upstream AP moved the station's home channel. Only the
+		 * completed move is reported for a station. */
+		if (state != ESP_CSA_EVENT_COMPLETE || !priv->ndev) {
+			esp_dbg("Drop station channel event: state %u\n", state);
+			return;
+		}
+		ap_priv = priv;
+	} else {
+		/* Channel switch affects the AP interface */
+		ap_priv = esp_get_priv_by_type(priv->adapter, ESP_AP_IF);
+		if (!ap_priv || !ap_priv->ndev ||
+		    !test_bit(ESP_INTERFACE_INITIALIZED, &ap_priv->priv_flags)) {
+			esp_dbg("Drop channel switch event: AP interface not active\n");
+			return;
+		}
+
+		/* priv->channel is zero while the host has no AP running (before
+		 * start_ap, after stop_ap). A late event must not reach cfg80211. */
+		if (!READ_ONCE(ap_priv->channel)) {
+			esp_dbg("Drop channel switch event: AP not running\n");
+			return;
+		}
+	}
+
+	freq = chan_to_freq(new_channel);
+	if (freq < 0) {
+		esp_err("Invalid channel %u in channel switch event\n", new_channel);
+		return;
+	}
+
+	chan = ieee80211_get_channel(priv->adapter->wiphy, freq);
+	if (!chan) {
+		esp_err("Cannot find channel for freq %d (channel %u)\n", freq, new_channel);
+		return;
+	}
+
+	memset(&chandef, 0, sizeof(chandef));
+	cfg80211_chandef_create(&chandef, chan, NL80211_CHAN_HT20);
+
+	esp_dbg("EVENT_CHANNEL_SWITCH: %s channel %u -> %u (freq=%d, state=%u, count=%u)\n",
+		 ap_priv->ndev->name, event->old_channel, new_channel, freq, state, count);
+
+	csa_ev = kzalloc(sizeof(*csa_ev), GFP_ATOMIC);
+	if (!csa_ev) {
+		esp_err("Channel switch event dropped: out of memory\n");
+		return;
+	}
+	csa_ev->state = state;
+	csa_ev->count = count;
+	csa_ev->chandef = chandef;
+
+	spin_lock_bh(&ap_priv->bss_lock);
+	if (ap_priv->csa_events_len >= ESP_CSA_EVENTS_MAX) {
+		spin_unlock_bh(&ap_priv->bss_lock);
+		esp_err("Channel switch event dropped: queue full\n");
+		kfree(csa_ev);
+		return;
+	}
+	list_add_tail(&csa_ev->list, &ap_priv->csa_events);
+	ap_priv->csa_events_len++;
+	spin_unlock_bh(&ap_priv->bss_lock);
+
+	esp_csa_work_queue(ap_priv);
+}
+
 int process_cmd_event(struct esp_wifi_device *priv, struct sk_buff *skb)
 {
 	struct event_header *header;
@@ -2447,6 +2608,10 @@ int process_cmd_event(struct esp_wifi_device *priv, struct sk_buff *skb)
 
 	case EVENT_AP_MGMT_RX:
 		process_ap_mgmt_rx(priv, skb);
+		break;
+
+	case EVENT_CHANNEL_SWITCH:
+		process_channel_switch_event(priv, skb);
 		break;
 
 	case HOSTED_EVENT_MGMT_TX_STATUS: {
@@ -4479,6 +4644,36 @@ int cmd_get_tx_power(struct esp_wifi_device *priv)
 	RET_ON_FAIL(wait_and_decode_cmd_resp(priv, cmd_node));
 
 	return 0;
+}
+
+/* Ask the firmware which channel the radio operates on while the station is
+ * connected or the SoftAP runs. This is the home channel: it does not follow a
+ * scan to the channel being scanned. Fails with -EOPNOTSUPP on a firmware
+ * without the command and with -EIO if the firmware has no channel to report. */
+int cmd_get_home_channel(struct esp_wifi_device *priv, u8 *channel)
+{
+	struct command_node *cmd_node;
+	int ret;
+
+	if (!priv || !priv->adapter || !channel)
+		return -EINVAL;
+
+	if (test_bit(ESP_CLEANUP_IN_PROGRESS, &priv->adapter->state_flags))
+		return -ESHUTDOWN;
+
+	cmd_node = prepare_command_request_for_if(priv->adapter, priv->if_type,
+			CMD_GET_HOME_CHANNEL, sizeof(struct command_header));
+	if (IS_ERR_OR_NULL(cmd_node))
+		return cmd_prepare_err(cmd_node);
+
+	queue_cmd_node(priv->adapter, cmd_node, ESP_CMD_DFLT_PRIO);
+
+	ret = wait_and_decode_cmd_resp(priv, cmd_node);
+	if (ret)
+		return ret;
+
+	*channel = READ_ONCE(priv->fw_home_channel);
+	return *channel ? 0 : -EIO;
 }
 
 int cmd_get_reg_domain(struct esp_wifi_device *priv)

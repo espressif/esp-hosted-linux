@@ -465,6 +465,7 @@ struct esp_wifi_device {
 	bool                    disconnect_awaiting_mlme;
 	bool                    assoc_mlme_notified;
 	u8                      channel;
+	u8                      fw_home_channel;	/* last CMD_GET_HOME_CHANNEL reply */
 #ifdef ESP_CSA_WIPHY_WORK
 	struct wiphy_work       csa_work;
 #else
