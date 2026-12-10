@@ -39,6 +39,17 @@
 
 #define TAG "FW_CMD"
 
+/*
+ * Split scan (SoftAP or station active): time spent back on the home channel
+ * between hops, and the per-channel passive dwell (5 GHz and DFS channels).
+ * The SoftAP only transmits beacons while on its channel, so a longer home
+ * window and a shorter passive dwell keep more of them on air during a scan.
+ * 150 ms is the IDF maximum for home_chan_dwell_time; 120 ms passive is still
+ * longer than one 102 ms beacon interval.
+ */
+#define SPLIT_SCAN_HOME_DWELL_MS    150
+#define SPLIT_SCAN_PASSIVE_DWELL_MS 120
+
 /* Serializes scan ownership across Wi-Fi stop/start without waiting in the
  * packet path. Event-loop FIFO ordering fences completions from the prior
  * Wi-Fi incarnation before a replacement scan may be submitted. */
@@ -2522,9 +2533,11 @@ int process_start_scan(uint8_t if_type, uint8_t *payload, uint16_t payload_len)
     }
 
     if ((s_softap_active && softap_started) || station_connected) {
-        ESP_LOGD(TAG, "Active connection present (sta_conn=%u, softap=%u): using split scan with home_chan_dwell_time=50ms",
-                 station_connected, softap_started);
-        params.home_chan_dwell_time = 50;
+        ESP_LOGD(TAG, "Active connection present (sta_conn=%u, softap=%u): using split scan with home_chan_dwell_time=%ums passive=%ums",
+                 station_connected, softap_started,
+                 SPLIT_SCAN_HOME_DWELL_MS, SPLIT_SCAN_PASSIVE_DWELL_MS);
+        params.home_chan_dwell_time = SPLIT_SCAN_HOME_DWELL_MS;
+        params.scan_time.passive = SPLIT_SCAN_PASSIVE_DWELL_MS;
         config_present = true;
     } else {
         ESP_LOGD(TAG, "No active peer connected (sta_conn=%u, softap=%u): using direct scan",
@@ -3421,7 +3434,7 @@ int process_auth_request(uint8_t if_type, uint8_t *payload, uint16_t payload_len
         }
 
         if (s_softap_active && softap_started) {
-            params.home_chan_dwell_time = 50;
+            params.home_chan_dwell_time = SPLIT_SCAN_HOME_DWELL_MS;
         }
 
         /* The lookup scan is always a station operation. Skip if an
