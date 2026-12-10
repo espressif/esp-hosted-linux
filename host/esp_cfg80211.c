@@ -1481,6 +1481,29 @@ static int esp_cfg80211_associate(struct wiphy *wiphy, struct net_device *dev,
 	return cmd_assoc_request(priv, req);
 }
 
+/* The firmware has no local-only disconnect: drop its link with a normal
+ * deauth so host, cfg80211 and firmware agree. If it has no link to drop,
+ * clear the host state only. */
+static int esp_local_state_disconnect(struct esp_wifi_device *priv,
+		u16 reason, const u8 *bssid)
+{
+	if (!cmd_disconnect_request(priv, reason, bssid, DISCONNECT_TYPE_DEAUTH))
+		return 0;
+
+	spin_lock_bh(&priv->bss_lock);
+	priv->local_disconnect_req = false;
+	priv->disconnect_awaiting_mlme = false;
+	priv->disconnect_cmd_seq = 0;
+	priv->conn_generation = 0;
+	memset(priv->disconnect_bssid, 0, MAC_ADDR_LEN);
+	spin_unlock_bh(&priv->bss_lock);
+	esp_wifi_put_bss(priv);
+	esp_wifi_clear_assoc_pending(priv);
+	esp_wifi_clear_auth_pending(priv);
+	esp_port_close(priv);
+	return 0;
+}
+
 static int esp_cfg80211_deauth(struct wiphy *wiphy, struct net_device *dev,
 		struct cfg80211_deauth_request *req)
 {
@@ -1506,10 +1529,8 @@ static int esp_cfg80211_deauth(struct wiphy *wiphy, struct net_device *dev,
 		return -EOPNOTSUPP;
 	}
 
-	if (req->local_state_change) {
-		esp_err("Local state change deauth not supported\n");
-		return -EOPNOTSUPP;
-	}
+	if (req->local_state_change)
+		return esp_local_state_disconnect(priv, req->reason_code, req->bssid);
 
 	return cmd_disconnect_request(priv, req->reason_code, req->bssid, DISCONNECT_TYPE_DEAUTH);
 }
@@ -1547,6 +1568,10 @@ static int esp_cfg80211_disassoc(struct wiphy *wiphy, struct net_device *dev,
 		bssid = req->bss->bssid;
 #endif
 
+	/* cfg80211_mlme_disassoc() warns if the driver returns 0 while the
+	 * station is still connected. The firmware link ends with an event
+	 * later, so a local-state disassoc cannot honestly return success. The
+	 * deauth path does not have this check and is handled above. */
 	if (req->local_state_change) {
 		esp_err("Local state change disassoc not supported\n");
 		return -EOPNOTSUPP;
