@@ -25,6 +25,7 @@
 #include "esp_private/wifi.h"
 #include "esp_wpa.h"
 #include "app_main.h"
+
 #include "esp_wifi.h"
 #include "esp_wifi_driver.h"
 #include "esp_event.h"
@@ -60,6 +61,9 @@ static uint8_t broadcast_mac[ETH_ALEN] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
 #define DUMMY_PASSPHRASE            "12345678"
 
 #define RESET_TIMEOUT             (5*1000)
+#define MIN_SCAN_DWELL_TIME_MS             10U
+#define MAX_SCAN_DWELL_TIME_MS             1500U
+#define CONCURRENCY_MAX_SCAN_DWELL_TIME_MS 150U
 extern volatile uint8_t station_connected;
 extern volatile uint8_t station_authorized;
 static uint8_t s_assoc_control_port = 0;
@@ -67,6 +71,40 @@ static uint8_t s_assoc_is_reassoc = 0;
 extern volatile uint8_t association_ongoing;
 extern volatile uint8_t softap_started;
 static const uint8_t zero_mac[MAC_ADDR_LEN] = {0};
+esp_err_t esp_wifi_softap_csa_start(uint8_t new_channel, uint8_t csa_count);
+/* Cancels a pending SoftAP CSA countdown. ESP_OK when one was pending and is
+ * now cancelled, ESP_ERR_WIFI_STATE when none is pending (also when only an
+ * upstream-AP CSA is being followed). */
+esp_err_t esp_wifi_softap_csa_stop(void);
+/* Turns on the SoftAP CSA START/COMPLETE events on the station-connect paths.
+ * Call after esp_wifi_init(). */
+esp_err_t esp_wifi_internal_set_hosted(bool hosted);
+/* True once the SoftAP station finished the handshake (data port open). */
+bool esp_wifi_ap_sta_is_authorized_internal(const uint8_t *mac);
+
+/* Private event IDs posted by the Wi-Fi library. They are not in ESP-IDF's
+ * wifi_event_t, so they carry a HOSTED_ prefix that can never clash with it. */
+#define HOSTED_WIFI_EVENT_AP_CSA_START (WIFI_EVENT_MAX + 0x100)
+#define HOSTED_WIFI_EVENT_AP_CSA_COMPLETE (WIFI_EVENT_MAX + 0x101)
+/* Posted when a pending SoftAP CSA was withdrawn (a station connect to
+ * another channel, or esp_wifi_softap_csa_stop()). Event order is either
+ * START -> HOME_CHANNEL_CHANGE -> COMPLETE or START -> CANCEL. */
+#define HOSTED_WIFI_EVENT_AP_CSA_CANCEL (WIFI_EVENT_MAX + 0x102)
+
+typedef struct {
+    uint8_t old_chan;
+    uint8_t new_chan;
+    uint8_t csa_count;
+} hosted_event_ap_csa_start_t;
+
+typedef struct {
+    uint8_t new_chan;
+} hosted_event_ap_csa_complete_t;
+
+typedef struct {
+    uint8_t new_chan;    /* channel the SoftAP stayed on */
+    uint8_t target_chan; /* channel that was being announced */
+} hosted_event_ap_csa_cancel_t;
 
 #define HOSTED_MGMT_TX_ASYNC_STATUS_V1 0xA5
 #define HOSTED_EVENT_MGMT_TX_STATUS    7
@@ -112,6 +150,8 @@ static uint8_t s_auth_bssid[MAC_ADDR_LEN];
 static uint16_t s_conn_generation;
 static uint16_t s_disconnect_generation;
 static uint8_t s_disconnect_subtype;
+/* Last station home channel the host knows (0 = not connected). */
+static uint8_t s_sta_reported_chan;
 
 /* SAE lets the AP send its Confirm as soon as it has processed our Commit,
  * so the AP Confirm can arrive before the host has sent its own Confirm
@@ -151,6 +191,10 @@ static void sae_pending_confirm_drop(void)
 }
 
 volatile uint8_t sta_init_flag;
+static bool s_sta_interface_inited;
+static bool s_ap_interface_inited;
+/* Tracks whether the host has started the SoftAP (AP_CONFIG committed and active). */
+static bool s_softap_active;
 
 /* EAP and IEEE 802.1X constants */
 #define IEEE802_1X_VERSION                  2
@@ -176,6 +220,7 @@ static volatile bool s_wifi_stop_in_progress;
 static volatile bool s_sta_stop_ack_pending;
 static volatile bool s_scan_in_progress;
 static volatile bool s_scan_drain_pending;
+static volatile uint8_t s_scan_if_type = ESP_STA_IF;
 static portMUX_TYPE s_scan_lock = portMUX_INITIALIZER_UNLOCKED;
 static esp_event_handler_instance_t s_scan_fence_instance;
 static SemaphoreHandle_t s_wifi_stop_ack;
@@ -247,14 +292,17 @@ static void hosted_scan_fence_handler(void *arg, esp_event_base_t base,
     ESP_LOGD(TAG, "Wi-Fi stop event-loop fence processed");
 }
 
-/* An aborted scan can post SCAN_DONE after stop returns. Either consume
- * that completion or pass the event-loop stop fence before a new scan. */
-static void hosted_scan_abort(void)
+#define HOSTED_SCAN_ANY_ROLE 0xFF
+
+/* An aborted scan can post SCAN_DONE after stop returns: consume it or pass the
+ * event-loop stop fence before a new scan. With a role, abort only its own scan. */
+static void hosted_scan_abort_role(uint8_t role)
 {
     bool had_scan;
 
     portENTER_CRITICAL(&s_scan_lock);
-    had_scan = s_scan_in_progress;
+    had_scan = s_scan_in_progress &&
+               (role == HOSTED_SCAN_ANY_ROLE || s_scan_if_type == role);
     if (had_scan) {
         s_scan_in_progress = false;
         s_scan_drain_pending = true;
@@ -271,6 +319,11 @@ static void hosted_scan_abort(void)
         if (ret != ESP_OK)
             ESP_LOGW(TAG, "scan abort probe-request IE cleanup returned %d", ret);
     }
+}
+
+static void hosted_scan_abort(void)
+{
+    hosted_scan_abort_role(HOSTED_SCAN_ANY_ROLE);
 }
 
 bool esp_hosted_wifi_channel_transition_active(void)
@@ -835,6 +888,7 @@ static esp_err_t hosted_wifi_stop(void)
          * state during AP reconfiguration or monitor restoration. */
         association_ongoing = 0;
         station_connected = 0;
+        s_sta_reported_chan = 0;
         station_authorized = 0;
         softap_started = 0;
         sta_init_flag = 0;
@@ -1265,7 +1319,7 @@ static void handle_scan_event(void)
     struct event_header *header;
     esp_err_t ret = ESP_OK;
 
-    ret = prepare_event(ESP_STA_IF, &buf_handle, sizeof(struct event_header));
+    ret = prepare_event(s_scan_if_type, &buf_handle, sizeof(struct event_header));
     if (ret) {
         ESP_LOGE(TAG, "%s: Failed to prepare event buffer\n", __func__);
         return;
@@ -1554,6 +1608,106 @@ static IRAM_ATTR void esp_wifi_tx_done_cb(uint8_t ifidx, uint8_t *data,
     hosted_wifi_tx_done(len ? *len : 0);
 }
 
+#define CSA_EVENT_ALLOC_TRIES    5
+#define CSA_EVENT_ALLOC_RETRY_MS 10
+
+/* critical: the host has no other way to learn the SoftAP switch state, so a lost
+ * event restarts the firmware. A station's channel is also readable with
+ * CMD_GET_HOME_CHANNEL, so its event is dropped instead. */
+static int send_channel_switch_event(uint8_t if_type, uint8_t old_chan, uint8_t new_chan,
+                                     uint8_t count, uint8_t is_started, bool critical)
+{
+    struct esp_event_channel_switch *event;
+    interface_buffer_handle_t buf_handle = {0};
+    esp_err_t ret = ESP_OK;
+
+    /* Allocation can fail briefly when the DMA heap is busy: retry, and for a
+     * critical event restart like the disconnect path if it never succeeds. */
+    for (int try = 0; try < CSA_EVENT_ALLOC_TRIES; try++) {
+        ret = prepare_event(if_type, &buf_handle, sizeof(struct esp_event_channel_switch));
+        if (!ret)
+            break;
+        vTaskDelay(pdMS_TO_TICKS(CSA_EVENT_ALLOC_RETRY_MS));
+    }
+    if (ret) {
+        if (!critical) {
+            ESP_LOGW(TAG, "%s: no event buffer, channel event dropped", __func__);
+            return ESP_FAIL;
+        }
+        ESP_LOGE(TAG, "%s: Failed to prepare event buffer, forcing restart", __func__);
+        esp_restart();
+        return ESP_FAIL;
+    }
+
+    event = (struct esp_event_channel_switch *) buf_handle.payload;
+    event->header.event_code = EVENT_CHANNEL_SWITCH;
+    event->header.status = 0;
+    event->header.len = htole16(sizeof(struct esp_event_channel_switch) - sizeof(struct event_header));
+    event->old_channel = old_chan;
+    event->new_channel = new_chan;
+    event->count = count;
+    event->is_started = is_started;
+
+    ret = send_command_event(&buf_handle);
+    if (ret != pdTRUE) {
+        free(buf_handle.payload);
+        if (!critical) {
+            ESP_LOGW(TAG, "%s: channel event not sent, dropped", __func__);
+            return ESP_FAIL;
+        }
+        ESP_LOGE(TAG, "%s: Failed to send channel switch event, forcing restart", __func__);
+        esp_restart();
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+/* Last SoftAP channel reported to the host (0 = AP not running). */
+static uint8_t s_ap_reported_chan;
+
+/* Tell the host when the shared radio moves the SoftAP by itself (station connect
+ * or upstream channel change). Idempotent. */
+static void softap_channel_changed(uint8_t old_chan, uint8_t new_chan)
+{
+    if (!s_softap_active || !softap_started || !new_chan || new_chan == s_ap_reported_chan)
+        return;
+
+    if (!old_chan)
+        old_chan = s_ap_reported_chan;
+    s_ap_reported_chan = new_chan;
+    send_channel_switch_event(ESP_AP_IF, old_chan, new_chan, 0, ESP_CSA_EVENT_COMPLETE, true);
+}
+
+/* Tell the host when the home channel moves under a connected station, which
+ * happens when the upstream AP switches channel. Idempotent. */
+static void sta_channel_changed(uint8_t old_chan, uint8_t new_chan)
+{
+    if (!station_connected || !new_chan || new_chan == s_sta_reported_chan)
+        return;
+
+    if (!old_chan)
+        old_chan = s_sta_reported_chan;
+    s_sta_reported_chan = new_chan;
+    send_channel_switch_event(ESP_STA_IF, old_chan, new_chan, 0, ESP_CSA_EVENT_COMPLETE, false);
+}
+
+/* Map an esp_wifi_softap_csa_start() error to the command status: a bad channel
+ * is ESP_ERR_INVALID_ARG, a busy station or running switch is ESP_ERR_WIFI_STATE. */
+static uint8_t softap_csa_status(esp_err_t err)
+{
+    switch (err) {
+    case ESP_ERR_INVALID_ARG:
+        return CMD_RESPONSE_INVALID;
+    case ESP_ERR_WIFI_STATE:
+    case ESP_ERR_WIFI_STOP_STATE:
+        return CMD_RESPONSE_BUSY;
+    default:
+        return CMD_RESPONSE_FAIL;
+    }
+}
+
+static uint8_t softap_home_channel(void);
+
 static void wifi_event_handler(void* arg, esp_event_base_t event_base,
                                int32_t event_id, void* event_data)
 {
@@ -1568,6 +1722,7 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
     switch (event_id) {
 
     case WIFI_EVENT_STA_START:
+        ESP_LOGD(TAG, "WIFI_EVENT_STA_START (started=%u, stop_prog=%u)", s_wifi_started, s_wifi_stop_in_progress);
         /* START may be dispatched before esp_wifi_start() returns. */
         if (s_wifi_stop_in_progress) {
             ESP_LOGD(TAG, "ignoring STA_START during stop");
@@ -1589,6 +1744,8 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
         s_assoc_control_port = 0;
         s_assoc_is_reassoc = 0;
         station_connected = 1;
+        /* Baseline for sta_channel_changed(): the channel the host already knows. */
+        s_sta_reported_chan = softap_home_channel();
 
         result = esp_wifi_set_tx_done_cb(esp_wifi_tx_done_cb);
         if (result) {
@@ -1598,6 +1755,16 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
         result = esp_wifi_internal_reg_rxcb(WIFI_IF_STA, (wifi_rxcb_t)wlan_sta_rx_callback);
         if (result) {
             ESP_LOGE(TAG, "Failed to set rx cb\n");
+        }
+
+        /* The SoftAP moves to the station's channel without announcing it.
+         * Report the move even if no HOME_CHANNEL_CHANGE event was raised. */
+        if (softap_started) {
+            uint8_t sta_chan = 0;
+            wifi_second_chan_t sta_snd = WIFI_SECOND_CHAN_NONE;
+
+            if (esp_wifi_get_channel(&sta_chan, &sta_snd) == ESP_OK)
+                softap_channel_changed(0, sta_chan);
         }
 
         break;
@@ -1629,6 +1796,7 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
         handle_sta_disconnected_event((wifi_event_sta_disconnected_t*) event_data, wakeup_flag);
         station_connected = 0;
         hosted_wifi_tx_inflight_reset();
+        s_sta_reported_chan = 0;
         station_authorized = 0;
         /*esp_wifi_internal_reg_rxcb(WIFI_IF_STA, NULL);*/
         break;
@@ -1685,6 +1853,7 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
         break;
 
     case WIFI_EVENT_AP_START:
+        ESP_LOGD(TAG, "WIFI_EVENT_AP_START (started=%u, stop_prog=%u)", s_wifi_started, s_wifi_stop_in_progress);
         if (s_wifi_stop_in_progress) {
             ESP_LOGD(TAG, "ignoring AP_START during stop");
             break;
@@ -1698,15 +1867,39 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
         if (result) {
             ESP_LOGE(TAG, "Failed to set tx done cb\n");
         }
+        s_softap_active = true;
+        {
+            /* Baseline for implicit-move detection: the channel the SoftAP is on now. */
+            wifi_config_t ap_cfg = {0};
+            uint8_t ap_chan = softap_home_channel();
+            if (ap_chan != 0) {
+                s_ap_reported_chan = ap_chan;
+            } else if (esp_wifi_get_config(WIFI_IF_AP, &ap_cfg) == ESP_OK && ap_cfg.ap.channel != 0) {
+                s_ap_reported_chan = ap_cfg.ap.channel;
+            } else {
+                wifi_second_chan_t ap_snd = WIFI_SECOND_CHAN_NONE;
+                s_ap_reported_chan = (esp_wifi_get_channel(&ap_chan, &ap_snd) == ESP_OK) ? ap_chan : 0;
+            }
+        }
         break;
 
     case WIFI_EVENT_AP_STOP:
-        if (s_wifi_started && !s_wifi_stop_in_progress) {
-            ESP_LOGW(TAG, "ignoring delayed AP_STOP after restart");
-            break;
+        {
+            wifi_mode_t cur_mode = WIFI_MODE_NULL;
+            esp_wifi_get_mode(&cur_mode);
+            ESP_LOGD(TAG, "WIFI_EVENT_AP_STOP (started=%u, cur_mode=%u, softap_started=%u)",
+                     s_wifi_started, (unsigned)cur_mode, softap_started);
+            softap_started = 0;
+            s_softap_active = false;
+            s_ap_reported_chan = 0;
+            if (cur_mode != WIFI_MODE_AP && cur_mode != WIFI_MODE_APSTA) {
+                ESP_LOGD(TAG, "softap stopped successfully");
+            } else if (!s_wifi_started || s_wifi_stop_in_progress) {
+                ESP_LOGD(TAG, "softap stopped during wifi stop");
+            } else {
+                ESP_LOGD(TAG, "softap stopped while AP mode active");
+            }
         }
-        ESP_LOGI(TAG, "softap stopped");
-        softap_started = 0;
         hosted_wifi_tx_inflight_reset();
         break;
 
@@ -1716,21 +1909,70 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
             if (s_wifi_stop_ack)
                 xSemaphoreGive(s_wifi_stop_ack);
         }
-        if (s_wifi_started && !s_wifi_stop_in_progress) {
-            /* An older STOP must not invalidate the next session's auth. */
-            ESP_LOGW(TAG, "ignoring delayed STA_STOP after restart");
-            break;
+        {
+            wifi_mode_t cur_mode = WIFI_MODE_NULL;
+            esp_wifi_get_mode(&cur_mode);
+            ESP_LOGD(TAG, "WIFI_EVENT_STA_STOP (started=%u, cur_mode=%u, sta_init_flag=%u)",
+                     s_wifi_started, (unsigned)cur_mode, sta_init_flag);
+            if (cur_mode != WIFI_MODE_STA && cur_mode != WIFI_MODE_APSTA) {
+                sta_init_flag = 0;
+                ESP_LOGD(TAG, "Station stop successfully");
+            } else if (!s_wifi_started || s_wifi_stop_in_progress) {
+                sta_init_flag = 0;
+                ESP_LOGD(TAG, "Station stop during wifi stop");
+            } else {
+                ESP_LOGW(TAG, "ignoring STA_STOP while STA mode active");
+                break;
+            }
         }
-        ESP_LOGI(TAG, "Station stop");
-        sta_init_flag = 0;
-        /* Do not clear drain_pending here: an old SCAN_DONE may still
-         * be queued after the stop event. Only SCAN_DONE retires it. */
         association_ongoing = 0;
         s_assoc_generation = 0;
         memset(s_assoc_bssid, 0, MAC_ADDR_LEN);
         s_assoc_control_port = 0;
         s_assoc_is_reassoc = 0;
         station_authorized = 0;
+        break;
+
+    case WIFI_EVENT_HOME_CHANNEL_CHANGE:
+        {
+            wifi_event_home_channel_change_t *ch_event = (wifi_event_home_channel_change_t *)event_data;
+            uint8_t old_chan = ch_event ? ch_event->old_chan : 0;
+            uint8_t new_chan = ch_event ? ch_event->new_chan : 0;
+            ESP_LOGD(TAG, "WIFI_EVENT_HOME_CHANNEL_CHANGE: old=%u -> new=%u", old_chan, new_chan);
+            softap_channel_changed(old_chan, new_chan);
+            sta_channel_changed(old_chan, new_chan);
+        }
+        break;
+
+    case HOSTED_WIFI_EVENT_AP_CSA_START:
+        {
+            hosted_event_ap_csa_start_t *evt = (hosted_event_ap_csa_start_t *)event_data;
+            uint8_t old_chan = evt ? evt->old_chan : 0;
+            uint8_t new_chan = evt ? evt->new_chan : 0;
+            uint8_t count = evt ? evt->csa_count : 0;
+            ESP_LOGD(TAG, "WIFI_EVENT_AP_CSA_START: old=%u -> new=%u, count=%u", old_chan, new_chan, count);
+            send_channel_switch_event(ESP_AP_IF, old_chan, new_chan, count, ESP_CSA_EVENT_STARTED, true);
+        }
+        break;
+
+    case HOSTED_WIFI_EVENT_AP_CSA_COMPLETE:
+        {
+            hosted_event_ap_csa_complete_t *evt = (hosted_event_ap_csa_complete_t *)event_data;
+            uint8_t new_chan = evt ? evt->new_chan : 0;
+            ESP_LOGD(TAG, "WIFI_EVENT_AP_CSA_COMPLETE: new=%u", new_chan);
+            softap_channel_changed(0, new_chan);
+        }
+        break;
+
+    case HOSTED_WIFI_EVENT_AP_CSA_CANCEL:
+        {
+            hosted_event_ap_csa_cancel_t *evt = (hosted_event_ap_csa_cancel_t *)event_data;
+            uint8_t stay_chan = evt ? evt->new_chan : 0;
+            uint8_t target_chan = evt ? evt->target_chan : 0;
+            ESP_LOGD(TAG, "WIFI_EVENT_AP_CSA_CANCEL: stayed=%u, target was %u", stay_chan, target_chan);
+            if (stay_chan && target_chan)
+                send_channel_switch_event(ESP_AP_IF, target_chan, stay_chan, 0, ESP_CSA_EVENT_CANCELLED, true);
+        }
         break;
 
     default:
@@ -1894,7 +2136,7 @@ static int sta_rx_probe(uint8_t type, uint8_t *frame, size_t len, uint8_t *sende
     ESP_LOG_BUFFER_HEXDUMP("MAC", sender, MAC_ADDR_LEN, ESP_LOG_INFO);
     */
 
-    ret = prepare_event(ESP_STA_IF, &buf_handle, sizeof(struct scan_event) + len);
+    ret = prepare_event(s_scan_if_type, &buf_handle, sizeof(struct scan_event) + len);
     if (ret) {
         ESP_LOGE(TAG, "%s: Failed to prepare event buffer\n", __func__);
         return ESP_FAIL;
@@ -2167,6 +2409,12 @@ esp_err_t initialise_wifi(void)
         return result;
     }
 
+    /* The library posts the SoftAP CSA START/COMPLETE/CANCEL events for
+     * every station connect that moves the SoftAP, also with no client. */
+    result = esp_wifi_internal_set_hosted(true);
+    if (result != ESP_OK)
+        ESP_LOGW(TAG, "Library CSA events not enabled ret=%d", result);
+
     /* Disable Wi-Fi modem-sleep (default is WIFI_PS_MIN_MODEM). With modem
      * sleep enabled the AP buffers downlink frames and delivers them at the
      * DTIM beacon interval (~102ms), which shows up as a ~100ms sawtooth on
@@ -2252,9 +2500,13 @@ int process_start_scan(uint8_t if_type, uint8_t *payload, uint16_t payload_len)
 
     /* Keep one explicit scan owner. A second scan can abort the first
      * and deliver its completion asynchronously. */
-    if (s_scan_in_progress || s_scan_drain_pending)
+    if (s_scan_in_progress || s_scan_drain_pending) {
+        ESP_LOGW(TAG, "SCAN_REJECT busy in_progress=%u drain=%u owner=%u requester=%u",
+                 !!s_scan_in_progress, !!s_scan_drain_pending,
+                 (unsigned)s_scan_if_type, (unsigned)if_type);
         return send_command_resp(if_type, CMD_SCAN_REQUEST,
                                  CMD_RESPONSE_BUSY, NULL, 0);
+    }
 
     /*
      * A wildcard scan hops channels and would silently retune the single
@@ -2267,6 +2519,36 @@ int process_start_scan(uint8_t if_type, uint8_t *payload, uint16_t payload_len)
                  esp_hosted_monitor_channel(), scan_req->channel);
         return send_command_resp(if_type, CMD_SCAN_REQUEST,
                                  CMD_RESPONSE_BUSY, NULL, 0);
+    }
+
+    if ((s_softap_active && softap_started) || station_connected) {
+        ESP_LOGD(TAG, "Active connection present (sta_conn=%u, softap=%u): using split scan with home_chan_dwell_time=50ms",
+                 station_connected, softap_started);
+        params.home_chan_dwell_time = 50;
+        config_present = true;
+    } else {
+        ESP_LOGD(TAG, "No active peer connected (sta_conn=%u, softap=%u): using direct scan",
+                 station_connected, softap_started);
+    }
+
+    if (scan_req->duration) {
+        uint32_t dwell_ms = ((uint32_t)scan_req->duration * 1024) / 1000;
+        uint32_t max_allowed = ((s_softap_active && softap_started) || station_connected) ?
+                               CONCURRENCY_MAX_SCAN_DWELL_TIME_MS : MAX_SCAN_DWELL_TIME_MS;
+
+        if (dwell_ms < MIN_SCAN_DWELL_TIME_MS) {
+            dwell_ms = MIN_SCAN_DWELL_TIME_MS;
+        } else if (dwell_ms > max_allowed) {
+            dwell_ms = max_allowed;
+        }
+
+        params.scan_time.active.max = dwell_ms;
+        params.scan_time.passive = dwell_ms;
+        config_present = true;
+
+        ESP_LOGD(TAG, "Scan dwell time set from host: %u TUs -> %u ms (bounds [%u, %u])",
+                 scan_req->duration, (unsigned)dwell_ms,
+                 MIN_SCAN_DWELL_TIME_MS, (unsigned)max_allowed);
     }
 
     if (strnlen(scan_req->ssid, sizeof(scan_req->ssid))) {
@@ -2284,6 +2566,15 @@ int process_start_scan(uint8_t if_type, uint8_t *payload, uint16_t payload_len)
     if (scan_req->channel) {
         params.channel = scan_req->channel;
         config_present = true;
+    } else if (scan_req->chan_bitmap_2g || scan_req->chan_bitmap_5g) {
+        /* Scan only the listed channels. The library requires channel == 0
+         * for a bitmap scan and drops channels the country does not allow. */
+        params.channel_bitmap.ghz_2_channels = le16toh(scan_req->chan_bitmap_2g);
+        params.channel_bitmap.ghz_5_channels = le32toh(scan_req->chan_bitmap_5g);
+        config_present = true;
+        ESP_LOGD(TAG, "Scan channel bitmap 2g=0x%04x 5g=0x%08x",
+                 (unsigned)params.channel_bitmap.ghz_2_channels,
+                 (unsigned)params.channel_bitmap.ghz_5_channels);
     }
 
     if (memcmp(scan_req->bssid, zero_mac, MAC_ADDR_LEN) != 0 &&
@@ -2307,11 +2598,26 @@ int process_start_scan(uint8_t if_type, uint8_t *payload, uint16_t payload_len)
     if (s_wifi_started && !s_wifi_stop_in_progress &&
         esp_wifi_get_mode(&current_mode) == ESP_OK &&
         current_mode != WIFI_MODE_NULL) {
+        if (current_mode == WIFI_MODE_AP) {
+            ESP_LOGD(TAG, "Promoting mode AP -> APSTA for scan");
+            esp_err_t promote_ret = esp_wifi_set_mode(WIFI_MODE_APSTA);
+
+            if (promote_ret == ESP_OK)
+                current_mode = WIFI_MODE_APSTA;
+            else
+                ESP_LOGE(TAG, "Promoting mode AP -> APSTA for scan failed ret=%d", promote_ret);
+        }
         /* Publish scan ownership before starting async Wi-Fi work so an
          * early SCAN_DONE cannot race a late flag write. */
         portENTER_CRITICAL(&s_scan_lock);
         if (s_scan_in_progress || s_scan_drain_pending) {
+            bool in_progress = s_scan_in_progress;
+            bool drain = s_scan_drain_pending;
+            uint8_t owner = s_scan_if_type;
+
             portEXIT_CRITICAL(&s_scan_lock);
+            ESP_LOGW(TAG, "SCAN_REJECT busy in_progress=%u drain=%u owner=%u requester=%u",
+                     !!in_progress, !!drain, (unsigned)owner, (unsigned)if_type);
             if (params.ssid)
                 free(params.ssid);
             if (params.bssid)
@@ -2320,6 +2626,7 @@ int process_start_scan(uint8_t if_type, uint8_t *payload, uint16_t payload_len)
                                      CMD_RESPONSE_BUSY, NULL, 0);
         }
         s_scan_in_progress = true;
+        s_scan_if_type = if_type;
         portEXIT_CRITICAL(&s_scan_lock);
 
         /* This app-IE slot applies to normal STA probe requests only. WPS
@@ -2347,6 +2654,8 @@ int process_start_scan(uint8_t if_type, uint8_t *payload, uint16_t payload_len)
                (1 << WLAN_FC_STYPE_ASSOC_RESP) | (1 << WLAN_FC_STYPE_REASSOC_RESP);
         esp_wifi_register_mgmt_frame_internal(type, 0);
 
+        ESP_LOGD(TAG, "calling esp_wifi_scan_start: current_mode=%u, softap_started=%u, config_present=%u",
+                 (unsigned)current_mode, softap_started, config_present);
         if (config_present) {
             ret = esp_wifi_scan_start(&params, false);
         } else {
@@ -2357,7 +2666,8 @@ int process_start_scan(uint8_t if_type, uint8_t *payload, uint16_t payload_len)
             portENTER_CRITICAL(&s_scan_lock);
             s_scan_in_progress = false;
             portEXIT_CRITICAL(&s_scan_lock);
-            ESP_LOGI(TAG, "Scan failed ret=[0x%x]\n", ret);
+            ESP_LOGD(TAG, "Scan failed ret=[0x%x] (current_mode=%u)\n",
+                     ret, (unsigned)current_mode);
             cmd_status = CMD_RESPONSE_FAIL;
 
             /* Reset frame registration */
@@ -2444,6 +2754,34 @@ int process_get_tx_power(uint8_t if_type, uint8_t *payload, uint16_t payload_len
                              CMD_RESPONSE_SUCCESS,
                              (uint8_t *)&wire_value,
                              sizeof(wire_value));
+}
+
+/* The channel the SoftAP operates on, or 0 if it cannot be read. */
+static uint8_t softap_home_channel(void)
+{
+    uint8_t primary = 0;
+    wifi_second_chan_t second = WIFI_SECOND_CHAN_NONE;
+
+    if (esp_wifi_get_home_channel(&primary, &second) != ESP_OK)
+        return 0;
+    return primary;
+}
+
+/* The radio's home channel, for the station and the SoftAP alike. Unlike
+ * esp_wifi_get_channel() it does not follow a scan to the channel being scanned. */
+int process_get_home_channel(uint8_t if_type, uint8_t *payload, uint16_t payload_len)
+{
+    uint8_t channel = 0;
+    uint32_t wire_value;
+
+    if (station_connected || softap_started)
+        channel = softap_home_channel();
+    if (!channel)
+        return send_command_resp(if_type, CMD_GET_HOME_CHANNEL, CMD_RESPONSE_FAIL, NULL, 0);
+
+    wire_value = htole32((uint32_t)channel);
+    return send_command_resp(if_type, CMD_GET_HOME_CHANNEL, CMD_RESPONSE_SUCCESS,
+                             (uint8_t *)&wire_value, sizeof(wire_value));
 }
 
 int process_set_tx_power(uint8_t if_type, uint8_t *payload, uint16_t payload_len)
@@ -2639,10 +2977,18 @@ int process_reg_set(uint8_t if_type, uint8_t *payload, uint16_t payload_len)
     if (!payload || payload_len < sizeof(*cmd))
         return send_command_resp(if_type, CMD_SET_REG_DOMAIN, CMD_RESPONSE_INVALID, NULL, 0);
     cmd = (struct cmd_reg_domain *)payload;
-    ret = esp_wifi_set_country_code(cmd->country_code, false);
+    /* Linux reports the world domain as "00". The library has no "00" entry
+     * and rejects it; its own world setting is "01". */
+    char country[sizeof(cmd->country_code)];
+
+    memcpy(country, cmd->country_code, sizeof(country));
+    if (country[0] == '0' && country[1] == '0')
+        country[1] = '1';
+    ret = esp_wifi_set_country_code(country, false);
     status = ret == ESP_OK ? CMD_RESPONSE_SUCCESS : CMD_RESPONSE_FAIL;
     if (ret != ESP_OK)
-        ESP_LOGE(TAG, "SET_REG %.2s failed ret=%d", cmd->country_code, ret);
+        ESP_LOGE(TAG, "SET_REG %.2s (sent %.2s) failed ret=0x%x", cmd->country_code,
+                 country, (unsigned)ret);
     return send_command_resp(if_type, CMD_SET_REG_DOMAIN, status,
                              (uint8_t *)cmd->country_code,
                              sizeof(cmd->country_code));
@@ -3001,10 +3347,19 @@ int process_auth_request(uint8_t if_type, uint8_t *payload, uint16_t payload_len
         }
     }
 
+    /* The library refuses a connect while associated but esp_wifi_connect()
+     * still returns ESP_OK: answer BUSY. A fast-transition auth is a roam and passes. */
+    if (station_connected && cmd_auth->auth_type != WLAN_AUTH_FT) {
+        ESP_LOGW(TAG, "AUTH_REJECT busy connected=1 seq=%u msg=%u",
+                 active_cmd_seq, msg_type);
+        return send_command_resp(if_type, CMD_STA_AUTH, CMD_RESPONSE_BUSY, NULL, 0);
+    }
+
     /* Any AUTH other than an SAE Confirm starts a new exchange. */
     if (msg_type != 2) {
         sae_pending_confirm_drop();
     }
+
     s_auth_generation = active_cmd_seq;
     memcpy(s_auth_bssid, cmd_auth->bssid, MAC_ADDR_LEN);
     memcpy(s_assoc_bssid, cmd_auth->bssid, MAC_ADDR_LEN);
@@ -3064,6 +3419,17 @@ int process_auth_request(uint8_t if_type, uint8_t *payload, uint16_t payload_len
         if (cmd_auth->channel) {
             params.channel = cmd_auth->channel;
         }
+
+        if (s_softap_active && softap_started) {
+            params.home_chan_dwell_time = 50;
+        }
+
+        /* The lookup scan is always a station operation. Skip if an
+         * explicit scan started meanwhile: it owns the tag. */
+        portENTER_CRITICAL(&s_scan_lock);
+        if (!s_scan_in_progress && !s_scan_drain_pending)
+            s_scan_if_type = ESP_STA_IF;
+        portEXIT_CRITICAL(&s_scan_lock);
 
         s_auth_scan_in_progress = true;
         ret = esp_wifi_scan_start(&params, true);
@@ -3399,6 +3765,11 @@ int process_sta_connect(uint8_t if_type, uint8_t *payload, uint16_t payload_len)
         return send_command_resp(if_type, CMD_STA_CONNECT, CMD_RESPONSE_INVALID, NULL, 0);
     }
     cmd_connect = (struct cmd_sta_connect *) payload;
+    if (station_connected) {
+        ESP_LOGW(TAG, "CONNECT_REJECT busy connected=1 seq=%u", active_cmd_seq);
+        return send_command_resp(if_type, CMD_STA_CONNECT,
+                                 CMD_RESPONSE_BUSY, NULL, 0);
+    }
     if (esp_hosted_monitor_is_enabled() &&
         (!esp_hosted_monitor_channel_allowed(cmd_connect->channel, true))) {
         ESP_LOGW(TAG, "CONNECT_REJECT monitor channel=%u requested=%u",
@@ -3480,6 +3851,8 @@ int process_deinit_interface(uint8_t if_type, uint8_t *payload, uint16_t payload
     bool monitor_sta_idle = false;
     uint16_t cmd_status = CMD_RESPONSE_SUCCESS;
 
+    (void)esp_wifi_get_mode(&wifi_mode);
+
     /*
      * When a monitor VIF owns the shared radio, taking down an idle STA
      * netdev must not stop and re-start that radio. In particular a
@@ -3494,7 +3867,6 @@ int process_deinit_interface(uint8_t if_type, uint8_t *payload, uint16_t payload
         s_wifi_started && !s_wifi_stop_in_progress &&
         !association_ongoing && !s_scan_in_progress &&
         !s_scan_drain_pending && !s_auth_scan_in_progress &&
-        esp_wifi_get_mode(&wifi_mode) == ESP_OK &&
         wifi_mode == WIFI_MODE_STA &&
         esp_wifi_sta_get_ap_info(&associated_ap) != ESP_OK)
         monitor_sta_idle = true;
@@ -3503,32 +3875,68 @@ int process_deinit_interface(uint8_t if_type, uint8_t *payload, uint16_t payload
      * longer be observable. Save it before releasing channel ownership. */
     esp_hosted_monitor_snapshot_channel();
     if (if_type == ESP_STA_IF) {
-        if (sta_init_flag && esp_wifi_get_mode(&wifi_mode) == 0) {
-            wifi_deauthenticate_sta(WIFI_REASON_AUTH_LEAVE);
+        s_sta_interface_inited = false;
+        /* esp_wifi_disconnect() also cancels the SoftAP role's scan, so call it
+         * only when there is a link or an attempt to tear down. */
+        wifi_ap_record_t sta_link = {0};
+        bool sta_has_link = station_connected || association_ongoing ||
+            (wifi_mode != WIFI_MODE_NULL && wifi_mode != WIFI_MODE_AP &&
+             esp_wifi_sta_get_ap_info(&sta_link) == ESP_OK);
+        if (sta_has_link) {
+            if (sta_init_flag && wifi_mode != WIFI_MODE_NULL) {
+                wifi_deauthenticate_sta(WIFI_REASON_AUTH_LEAVE);
+            }
+            esp_wifi_disconnect();
+        } else {
+            ESP_LOGD(TAG, "STA deinit: no link, skip disconnect (scan=%u owner=%u)",
+                     (unsigned)s_scan_in_progress, (unsigned)s_scan_if_type);
         }
-        esp_wifi_disconnect();
+        s_assoc_generation = 0;
+        memset(s_assoc_bssid, 0, MAC_ADDR_LEN);
+        s_assoc_control_port = 0;
+        s_assoc_is_reassoc = 0;
+        s_auth_generation = 0;
+        s_conn_generation = 0;
+        s_disconnect_generation = 0;
+        association_ongoing = 0;
+        station_connected = 0;
+        s_sta_reported_chan = 0;
+        station_authorized = 0;
+    } else if (if_type == ESP_AP_IF) {
+        s_ap_interface_inited = false;
     }
-    /* The old association must be retired before hosted_wifi_start()
-     * invokes monitor_restore(), otherwise the transition guard rejects
-     * monitor restoration and can escalate a clean close to esp_restart().
-     * Delayed old callbacks are additionally gated by the new live session. */
-    s_assoc_generation = 0;
-    memset(s_assoc_bssid, 0, MAC_ADDR_LEN);
-    s_assoc_control_port = 0;
-    s_assoc_is_reassoc = 0;
-    s_auth_generation = 0;
-    s_conn_generation = 0;
-    s_disconnect_generation = 0;
-    association_ongoing = 0;
-    station_connected = 0;
-    station_authorized = 0;
 
-    if (!esp_hosted_monitor_is_enabled()) {
-        ret = hosted_wifi_stop();
-        if (ret != ESP_OK && ret != ESP_ERR_WIFI_NOT_INIT &&
-            ret != ESP_ERR_WIFI_NOT_STARTED) {
-            ESP_LOGE(TAG, "hosted_wifi_stop failed ret=%d, forcing restart", ret);
-            esp_restart();
+    /* The mode switch below does not stop a radio scan: stop the scan this role
+     * owns. The other role's scan keeps running. */
+    hosted_scan_abort_role(if_type);
+
+    /* With monitor active, a role teardown normally rebuilds the shared
+     * radio. If the other role is still live, only change the mode so its
+     * link (e.g. a running SoftAP) is not dropped. */
+    if (!esp_hosted_monitor_is_enabled() ||
+        s_sta_interface_inited || s_ap_interface_inited) {
+        if (s_sta_interface_inited && !s_ap_interface_inited) {
+            ESP_LOGD(TAG, "AP deinit -> STA still inited, setting mode STA (was %u)", (unsigned)wifi_mode);
+            ret = esp_wifi_set_mode(WIFI_MODE_STA);
+            if (ret != ESP_OK)
+                ESP_LOGE(TAG, "deinit: set STA mode failed ret=%d", ret);
+        } else if (!s_sta_interface_inited && s_ap_interface_inited) {
+            /* cfg80211 still has an AP netdev: a running SoftAP keeps APSTA,
+             * a stopped one (STA mode) stays in STA mode. */
+            if (wifi_mode == WIFI_MODE_AP) {
+                ESP_LOGD(TAG, "STA deinit -> AP still inited, setting mode APSTA (was %u)", (unsigned)wifi_mode);
+                ret = esp_wifi_set_mode(WIFI_MODE_APSTA);
+                if (ret != ESP_OK)
+                    ESP_LOGE(TAG, "deinit: set APSTA mode failed ret=%d", ret);
+            }
+        } else if (!s_sta_interface_inited && !s_ap_interface_inited) {
+            ESP_LOGD(TAG, "Both interfaces deinited -> stopping Wi-Fi (was %u)", (unsigned)wifi_mode);
+            ret = hosted_wifi_stop();
+            if (ret != ESP_OK && ret != ESP_ERR_WIFI_NOT_INIT &&
+                ret != ESP_ERR_WIFI_NOT_STARTED) {
+                ESP_LOGE(TAG, "hosted_wifi_stop failed ret=%d, forcing restart", ret);
+                esp_restart();
+            }
         }
     } else if (monitor_sta_idle) {
         /* No associated STA/AP exists to tear down. The monitor interface
@@ -3548,6 +3956,9 @@ int process_deinit_interface(uint8_t if_type, uint8_t *payload, uint16_t payload
          * shared radio into the same STA-mode baseline used by monitor-only
          * bring-up, then hosted_wifi_start() restores promiscuous capture.
          */
+        /* Keep the station's current MAC for the restore below. */
+        uint8_t sta_mac[MAC_ADDR_LEN];
+        bool have_sta_mac = (esp_wifi_get_mac(WIFI_IF_STA, sta_mac) == ESP_OK);
         ret = hosted_wifi_stop();
         if (ret != ESP_OK && ret != ESP_ERR_WIFI_NOT_INIT &&
             ret != ESP_ERR_WIFI_NOT_STARTED) {
@@ -3560,9 +3971,10 @@ int process_deinit_interface(uint8_t if_type, uint8_t *payload, uint16_t payload
         ESP_GOTO_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA),
                           monitor_rebuild_failed, TAG,
                           "monitor-preserving STA mode failed");
-        ESP_GOTO_ON_ERROR(esp_wifi_set_mac(WIFI_IF_STA, dev_mac),
-                          monitor_rebuild_failed, TAG,
-                          "monitor-preserving STA MAC restore failed");
+        if (have_sta_mac)
+            ESP_GOTO_ON_ERROR(esp_wifi_set_mac(WIFI_IF_STA, sta_mac),
+                              monitor_rebuild_failed, TAG,
+                              "monitor-preserving STA MAC restore failed");
         ESP_GOTO_ON_ERROR(hosted_wifi_start(), monitor_rebuild_failed, TAG,
                           "monitor-preserving wifi restart failed");
         ESP_LOGI(TAG, "Normal WLAN torn down; Wi-Fi kept in monitor-only baseline");
@@ -3584,38 +3996,61 @@ int process_init_interface(uint8_t if_type, uint8_t *payload, uint16_t payload_l
     wifi_mode_t current_mode = WIFI_MODE_NULL;
     uint16_t cmd_status = CMD_RESPONSE_FAIL;
 
+    if (if_type == ESP_STA_IF) {
+        s_sta_interface_inited = true;
+    } else if (if_type == ESP_AP_IF) {
+        s_ap_interface_inited = true;
+    }
+
     /* An AP_START event can arrive after the mode has been changed back
      * to STA. Use the synchronously configured Wi-Fi mode instead of the
      * event-derived softap_started flag for this transition. */
     ret = esp_wifi_get_mode(&current_mode);
     if (ret != ESP_OK)
         goto done;
-    if (!s_wifi_started ||
-        (if_type == ESP_AP_IF &&
-         current_mode != WIFI_MODE_AP && current_mode != WIFI_MODE_APSTA)) {
 
-        /* Use same MAC for AP and STA */
+    /* The host-wake filter matches dev_mac; seed it unless the host set it. */
+    if (memcmp(dev_mac, zero_mac, MAC_ADDR_LEN) == 0)
         esp_read_mac(dev_mac, ESP_MAC_WIFI_STA);
 
-        if (if_type == ESP_AP_IF) {
-            esp_wifi_disconnect();
-            ESP_GOTO_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_APSTA), done, TAG, "Setting mode to APSTA failed");
-            ESP_LOGI(TAG, "Setting APSTA mode");
-            wifi_config_t wifi_config = {0};
-            ESP_GOTO_ON_ERROR(esp_wifi_set_config(WIFI_IF_STA, &wifi_config), done, TAG, "Set config for sta failed");
-        } else if (if_type == ESP_STA_IF) {
-            ESP_LOGI(TAG, "Setting STA mode");
-            ESP_GOTO_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), done, TAG, "Setting mode to STA failed");
-        } else {
-            ESP_LOGE(TAG, "Invalid interface type");
-            goto done;
-        }
+    ESP_LOGD(TAG, "process_init_interface: if=%u, s_wifi_started=%u, sta_inited=%u, ap_inited=%u, current_mode=%u",
+             if_type, s_wifi_started, s_sta_interface_inited, s_ap_interface_inited, (unsigned)current_mode);
 
+    /* Only start_ap starts the SoftAP. The init paths use STA mode and convert
+     * only a mode that already holds a running SoftAP. */
+    if (!s_wifi_started) {
+        ESP_LOGD(TAG, "Starting Wi-Fi in STA mode (sta_inited=%u ap_inited=%u), the SoftAP is started by start_ap",
+                 s_sta_interface_inited, s_ap_interface_inited);
+        ESP_GOTO_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), done, TAG, "Setting initial mode failed");
         ESP_GOTO_ON_ERROR(hosted_wifi_start(), done, TAG, "Failed to start Wi-Fi");
-
+    } else {
+        if (s_sta_interface_inited && s_ap_interface_inited) {
+            if (current_mode == WIFI_MODE_AP) {
+                ESP_LOGD(TAG, "Both interfaces inited, AP -> APSTA");
+                ESP_GOTO_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_APSTA), done, TAG, "Setting mode to APSTA failed");
+            }
+        } else if (s_sta_interface_inited && !s_ap_interface_inited) {
+            if (current_mode != WIFI_MODE_STA) {
+                ESP_LOGD(TAG, "STA inited (AP idle), ensuring mode STA (was %u)", (unsigned)current_mode);
+                ESP_GOTO_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), done, TAG, "Setting mode to STA failed");
+            }
+        } else if (!s_sta_interface_inited && s_ap_interface_inited) {
+            /* Convert an AP-only mode (running SoftAP) to APSTA. */
+            if (current_mode == WIFI_MODE_AP) {
+                ESP_LOGD(TAG, "AP inited (STA idle), AP -> APSTA");
+                ESP_GOTO_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_APSTA), done, TAG, "Setting mode to APSTA failed");
+            }
+        }
     }
     cmd_status = CMD_RESPONSE_SUCCESS;
 done:
+    if (cmd_status != CMD_RESPONSE_SUCCESS) {
+        /* A failed init must not leave the interface marked live. */
+        if (if_type == ESP_STA_IF)
+            s_sta_interface_inited = false;
+        else if (if_type == ESP_AP_IF)
+            s_ap_interface_inited = false;
+    }
     ret = send_command_resp(if_type, CMD_INIT_INTERFACE, cmd_status, NULL, 0);
     if (ret != ESP_OK) {
         deinitialize_wifi();
@@ -3630,9 +4065,25 @@ int process_get_mac(uint8_t if_type, uint8_t *payload, uint16_t payload_len)
     (void)payload_len;
     esp_err_t ret = ESP_OK;
     uint8_t cmd_status = CMD_RESPONSE_SUCCESS;
+    uint8_t mac[MAC_ADDR_LEN] = {0};
+
+    /* The MAC the interface really uses: dev_mac holds the station MAC (factory
+     * default, or what the host set), the SoftAP MAC is read from the library
+     * and falls back to the factory one while the AP is not in the mode. */
+    if (if_type == ESP_AP_IF) {
+        if (esp_wifi_get_mac(WIFI_IF_AP, mac) != ESP_OK)
+            ret = esp_read_mac(mac, ESP_MAC_WIFI_SOFTAP);
+    } else {
+        memcpy(mac, dev_mac, MAC_ADDR_LEN);
+        if (memcmp(mac, zero_mac, MAC_ADDR_LEN) == 0)
+            ret = esp_read_mac(mac, ESP_MAC_WIFI_STA);
+    }
+    if (ret != ESP_OK) {
+        memcpy(mac, dev_mac, MAC_ADDR_LEN);
+    }
 
     /*ESP_LOG_BUFFER_HEXDUMP(TAG, mac, MAC_ADDR_LEN, ESP_LOG_INFO);*/
-    ret = send_command_resp(if_type, CMD_GET_MAC, cmd_status, dev_mac, MAC_ADDR_LEN);
+    ret = send_command_resp(if_type, CMD_GET_MAC, cmd_status, mac, MAC_ADDR_LEN);
     return ret;
 }
 
@@ -3654,7 +4105,8 @@ int process_set_mac(uint8_t if_type, uint8_t *payload, uint16_t payload_len)
     if (ret) {
         ESP_LOGE(TAG, "Failed to set mac address\n");
         cmd_status = CMD_RESPONSE_FAIL;
-    } else {
+    } else if (if_type == ESP_STA_IF) {
+        /* dev_mac is the station MAC (host wake filter, monitor-preserving rebuild). */
         memcpy(dev_mac, mac->mac_addr, MAC_ADDR_LEN);
     }
     ret = send_command_resp(if_type, CMD_SET_MAC, cmd_status, (uint8_t *)mac->mac_addr,
@@ -3909,6 +4361,9 @@ int process_set_mode(uint8_t if_type, uint8_t *payload, uint16_t payload_len)
         goto send_err;
     }
 
+    ESP_LOGD(TAG, "set_mode: req_mode=%u old_mode=%u s_wifi_started=%u",
+             req_mode, (unsigned)old_mode, s_wifi_started);
+
     if (old_mode == req_mode && s_wifi_started &&
         (!need_ap_cb || s_mgmt_cb_owned)) {
         ESP_LOGI(TAG, "old mode and new modes are same, already running");
@@ -3926,24 +4381,26 @@ int process_set_mode(uint8_t if_type, uint8_t *payload, uint16_t payload_len)
     was_wifi_started = s_wifi_started;
 
     if (old_mode != req_mode) {
-        ret = hosted_wifi_stop();
-        if (ret) {
-            ESP_LOGE(TAG, "Failed to stop wifi ret=%d\n", ret);
-            goto send_err;
-        }
-
-        if (req_mode == WIFI_MODE_AP || req_mode == WIFI_MODE_APSTA) {
-            ESP_LOGI(TAG, "Setting APSTA mode");
-            ESP_GOTO_ON_ERROR(esp_wifi_set_mac(WIFI_IF_STA, dummy_mac), rollback, TAG, "Setting MAC on STA failed");
-            ESP_GOTO_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_APSTA), rollback, TAG, "Setting mode to APSTA failed");
-            ESP_GOTO_ON_ERROR(esp_wifi_set_mac(WIFI_IF_AP, dev_mac), rollback, TAG, "Setting MAC on AP failed");
-            wifi_config_t wifi_config = {0};
-            ESP_GOTO_ON_ERROR(esp_wifi_set_config(WIFI_IF_STA, &wifi_config), rollback, TAG, "Set config for sta failed");
-        } else if (req_mode == WIFI_MODE_STA) {
-            ESP_LOGI(TAG, "Setting STA mode");
-            ESP_GOTO_ON_ERROR(esp_wifi_set_mac(WIFI_IF_AP, dummy_mac2), rollback, TAG, "Setting MAC on AP failed");
-            ESP_GOTO_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), rollback, TAG, "Setting mode to STA failed");
-            ESP_GOTO_ON_ERROR(esp_wifi_set_mac(WIFI_IF_STA, dev_mac), rollback, TAG, "Setting MAC on STA failed");
+        if (!s_wifi_started) {
+            if (req_mode == WIFI_MODE_AP || req_mode == WIFI_MODE_APSTA) {
+                ESP_LOGD(TAG, "Setting APSTA mode");
+                ESP_GOTO_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_APSTA), rollback, TAG, "Setting mode to APSTA failed");
+            } else if (req_mode == WIFI_MODE_STA) {
+                ESP_LOGD(TAG, "Setting STA mode");
+                ESP_GOTO_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), rollback, TAG, "Setting mode to STA failed");
+            }
+        } else {
+            /* Wi-Fi already running: switch mode seamlessly without tearing down */
+            if (req_mode == WIFI_MODE_AP || req_mode == WIFI_MODE_APSTA) {
+                ESP_LOGD(TAG, "Switching running Wi-Fi to APSTA mode");
+                ESP_GOTO_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_APSTA), rollback, TAG, "Setting mode to APSTA failed");
+            } else if (req_mode == WIFI_MODE_STA) {
+                ESP_LOGD(TAG, "Switching running Wi-Fi to STA mode");
+                ESP_GOTO_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), rollback, TAG, "Setting mode to STA failed");
+                /* Only after the switch succeeded: on failure the rollback
+                 * restores the old mode and the SoftAP keeps running. */
+                s_softap_active = false;
+            }
         }
     }
 
@@ -3965,9 +4422,15 @@ send_ok:
 rollback:
     {
         esp_err_t rb_err = ESP_OK;
+        bool old_has_sta = (old_mode == WIFI_MODE_STA || old_mode == WIFI_MODE_APSTA);
+        bool old_has_ap = (old_mode == WIFI_MODE_AP || old_mode == WIFI_MODE_APSTA);
+
         rb_err |= esp_wifi_set_mode(old_mode);
-        rb_err |= esp_wifi_set_mac(WIFI_IF_STA, old_sta_mac);
-        rb_err |= esp_wifi_set_mac(WIFI_IF_AP, old_ap_mac);
+        /* esp_wifi_set_mac() fails for an interface the current mode does not include. */
+        if (old_has_sta)
+            rb_err |= esp_wifi_set_mac(WIFI_IF_STA, old_sta_mac);
+        if (old_has_ap)
+            rb_err |= esp_wifi_set_mac(WIFI_IF_AP, old_ap_mac);
         if (had_sta_config)
             rb_err |= esp_wifi_set_config(WIFI_IF_STA, &old_sta_config);
         if (had_ap_config)
@@ -4223,6 +4686,9 @@ int process_set_ap_config(uint8_t if_type, uint8_t *payload, uint16_t payload_le
 {
     esp_err_t ret = ESP_OK;
     uint8_t cmd_status = CMD_RESPONSE_SUCCESS;
+    /* What the rollback path reports. BUSY when the station holds the channel,
+     * so the host gets -EBUSY from the firmware's own decision. */
+    uint8_t fail_status = CMD_RESPONSE_FAIL;
     struct cmd_ap_config *ap_config;
     wifi_mode_t old_mode = WIFI_MODE_NULL;
     wifi_config_t old_ap_config = {0};
@@ -4252,25 +4718,31 @@ int process_set_ap_config(uint8_t if_type, uint8_t *payload, uint16_t payload_le
     wifi_config_t wifi_config = {0};
     uint16_t beacon_interval = le16toh(ap_config->ap_config.beacon_interval);
     uint16_t inactivity_timeout = le16toh(ap_config->ap_config.inactivity_timeout);
+    uint8_t csa_count = ap_config->ap_config.csa_count ? ap_config->ap_config.csa_count : 5;
+    uint8_t dtim_period = ap_config->ap_config.dtim_period ? ap_config->ap_config.dtim_period : 1;
 
     memcpy(wifi_config.ap.ssid, ap_config->ap_config.ssid, ap_config->ap_config.ssid_len);
     /* set dummy config for data path */
     if (ap_config->ap_config.privacy) {
         memcpy(wifi_config.ap.password, "12345678", 8);
-        wifi_config.ap.authmode = WIFI_AUTH_WPA2_WPA3_PSK;
+        wifi_config.ap.authmode = WIFI_AUTH_WPA2_PSK;
     }
     wifi_config.ap.ssid_len = ap_config->ap_config.ssid_len;
     wifi_config.ap.channel = ap_config->ap_config.channel;
     wifi_config.ap.ssid_hidden = ap_config->ap_config.ssid_hidden;
     wifi_config.ap.beacon_interval = beacon_interval;
+    wifi_config.ap.dtim_period = dtim_period;
+    wifi_config.ap.csa_count = csa_count;
 
-    ESP_LOGI(TAG, "ap config ssid=%.*s ssid_len=%d channel=%d authmode=%d hidden=%d bi=%d cipher=%d\n",
+    ESP_LOGD(TAG, "ap config ssid=%.*s ssid_len=%d channel=%d authmode=%d hidden=%d bi=%d dtim=%d cipher=%d\n",
              wifi_config.ap.ssid_len, wifi_config.ap.ssid, wifi_config.ap.ssid_len,
              wifi_config.ap.channel, wifi_config.ap.authmode,
              wifi_config.ap.ssid_hidden, wifi_config.ap.beacon_interval,
+             wifi_config.ap.dtim_period,
              wifi_config.ap.pairwise_cipher);
 
-    wifi_config.ap.max_connection = 8;
+    /* Chip maximum (4 on ESP32-C2, 15 elsewhere) */
+    wifi_config.ap.max_connection = ESP_WIFI_MAX_CONN_NUM;
 
     ret = esp_wifi_get_mode(&old_mode);
     if (ret) {
@@ -4284,25 +4756,86 @@ int process_set_ap_config(uint8_t if_type, uint8_t *payload, uint16_t payload_le
     bool was_mgmt_cb_owned = s_mgmt_cb_owned;
     (void)esp_wifi_get_config(WIFI_IF_AP, &old_ap_config);
     was_wifi_started = s_wifi_started;
+    bool was_softap_active = s_softap_active;
 
-    ret = hosted_wifi_stop();
-    if (ret) {
-        ESP_LOGE(TAG, "Failed to stop wifi before AP config ret=%d", ret);
-        cmd_status = CMD_RESPONSE_FAIL;
+    if (s_wifi_started && ap_config->ap_config.ssid_len == 0) {
+        /* Channel-switch request. Without a running SoftAP, set_channel
+         * would retune the STA instead, so refuse. */
+        if (!softap_started) {
+            ESP_LOGE(TAG, "CSA requested but SoftAP is not running");
+            cmd_status = CMD_RESPONSE_FAIL;
+            goto send_resp;
+        }
+        uint8_t cur_channel = softap_home_channel();
+        if (cur_channel != 0 && ap_config->ap_config.channel != 0 &&
+            cur_channel != ap_config->ap_config.channel) {
+            ESP_LOGD(TAG, "SoftAP CSA initiate: %u -> %u (csa_count=%u)",
+                     cur_channel, ap_config->ap_config.channel, csa_count);
+
+            ret = esp_wifi_softap_csa_start(ap_config->ap_config.channel, csa_count);
+            if (ret) {
+                ESP_LOGE(TAG, "esp_wifi_softap_csa_start failed ret=0x%x", (unsigned)ret);
+                cmd_status = softap_csa_status(ret);
+                goto send_resp;
+            }
+            cmd_status = CMD_RESPONSE_SUCCESS;
+        } else {
+            /* No switch was started, so no CSA event will follow: the host
+             * must not wait for one. */
+            ESP_LOGD(TAG, "CSA request not started (current %u, requested %u)",
+                     cur_channel, ap_config->ap_config.channel);
+            cmd_status = CMD_RESPONSE_INVALID;
+        }
         goto send_resp;
     }
 
-    if (old_mode != WIFI_MODE_APSTA) {
-        ret = esp_wifi_set_mode(WIFI_MODE_APSTA);
+    if (!s_wifi_started) {
+        if (old_mode != WIFI_MODE_APSTA) {
+            ret = esp_wifi_set_mode(WIFI_MODE_APSTA);
+            if (ret) {
+                ESP_LOGE(TAG, "Failed to set APSTA mode ret=%d", ret);
+                goto rollback;
+            }
+        }
+        ret = esp_wifi_set_config(WIFI_IF_AP, &wifi_config);
         if (ret) {
-            ESP_LOGE(TAG, "Failed to set APSTA mode ret=%d", ret);
+            ESP_LOGE(TAG, "Failed to set AP config ret=%d", ret);
             goto rollback;
         }
-    }
-    ret = esp_wifi_set_config(WIFI_IF_AP, &wifi_config);
-    if (ret) {
-        ESP_LOGE(TAG, "Failed to set AP config ret=%d", ret);
-        goto rollback;
+        ESP_GOTO_ON_ERROR(hosted_wifi_start(), rollback, TAG, "Cannot start wifi");
+    } else {
+        if (old_mode != WIFI_MODE_APSTA && old_mode != WIFI_MODE_AP) {
+            ret = esp_wifi_set_mode(WIFI_MODE_APSTA);
+            if (ret) {
+                ESP_LOGE(TAG, "Failed to set APSTA mode ret=%d", ret);
+                goto rollback;
+            }
+        }
+        ret = esp_wifi_set_config(WIFI_IF_AP, &wifi_config);
+        if (ret) {
+            ESP_LOGE(TAG, "Failed to set AP config ret=%d", ret);
+            goto rollback;
+        }
+
+        uint8_t cur_channel = softap_home_channel();
+        if (cur_channel != 0 && wifi_config.ap.channel != 0 && cur_channel != wifi_config.ap.channel) {
+            if (softap_started) {
+                ESP_LOGD(TAG, "SoftAP channel switch: %u -> %u (csa_count=%u)",
+                         cur_channel, wifi_config.ap.channel, csa_count);
+                ret = esp_wifi_softap_csa_start(wifi_config.ap.channel, csa_count);
+                if (ret) {
+                    ESP_LOGE(TAG, "esp_wifi_softap_csa_start failed ret=%d", ret);
+                    fail_status = softap_csa_status(ret);
+                    goto rollback;
+                }
+            } else {
+                ret = esp_wifi_set_channel(wifi_config.ap.channel, WIFI_SECOND_CHAN_NONE);
+                if (ret) {
+                    ESP_LOGE(TAG, "esp_wifi_set_channel failed ret=%d", ret);
+                    goto rollback;
+                }
+            }
+        }
     }
 
     if (inactivity_timeout) {
@@ -4322,19 +4855,24 @@ int process_set_ap_config(uint8_t if_type, uint8_t *payload, uint16_t payload_le
         ESP_LOGE(TAG, "Failed to register AP RX callback ret=%d", ret);
         goto rollback;
     }
-    ret = hosted_wifi_start();
-    if (ret) {
-        ESP_LOGE(TAG, "Failed to start AP Wi-Fi ret=%d", ret);
-        goto rollback;
+    if (!s_wifi_started) {
+        ret = hosted_wifi_start();
+        if (ret) {
+            ESP_LOGE(TAG, "Failed to start AP Wi-Fi ret=%d", ret);
+            goto rollback;
+        }
     }
 
     /* Transition committed: abort pending MGMT TX */
     hosted_mgmt_fail_pending();
+    s_softap_active = true;
 
     goto send_resp;
 
 rollback:
-    cmd_status = CMD_RESPONSE_FAIL;
+    /* A failed change must not mark a running SoftAP inactive. */
+    s_softap_active = was_softap_active;
+    cmd_status = fail_status;
     {
         esp_err_t rb_err = ESP_OK;
         rb_err |= esp_wifi_set_mode(old_mode);
@@ -4582,6 +5120,16 @@ int add_station_node_ap(void *data)
                  (unsigned long)le32toh(sta->sta_param.sta_modify_mask));
         if (flags_mask & BIT(STA_FLAG_AUTHORIZED)) {
             if (flags_set & BIT(STA_FLAG_AUTHORIZED)) {
+                uint16_t node_aid = 0;
+
+                /* The host can authorize a station that has already left; the
+                 * library call below asserts without a station entry. */
+                if (esp_wifi_ap_get_sta_aid(sta->sta_param.mac, &node_aid) != ESP_OK) {
+                    ESP_LOGW(TAG, "AUTHORIZE_REJECT station not associated "
+                             "mac=" MACSTR, MAC2STR(sta->sta_param.mac));
+                    return ESP_ERR_NOT_FOUND;
+                }
+
                 ESP_LOGI(TAG, "%s: authorizing station\n", __func__);
                 /* The internal API returns bool: true is success, not an
                  * esp_err_t error code. The old test incorrectly rejected
@@ -4591,8 +5139,15 @@ int add_station_node_ap(void *data)
                     return ESP_FAIL;
                 }
             } else {
+                /* hostapd clears the flag for a station that has not
+                 * finished the handshake. That station is already
+                 * unauthorized, so the request is satisfied. */
+                if (!esp_wifi_ap_sta_is_authorized_internal(sta->sta_param.mac)) {
+                    ESP_LOGD(TAG, "%s: station already unauthorized", __func__);
+                    return ESP_OK;
+                }
                 /* No atomic deauthorize primitive is available. Never
-                 * falsely acknowledge a blocked data port as closed. */
+                 * falsely acknowledge an open data port as closed. */
                 ESP_LOGW(TAG, "%s: AP station deauthorization unsupported", __func__);
                 return ESP_ERR_NOT_SUPPORTED;
             }
@@ -4724,6 +5279,7 @@ static const struct esp_cmd_entry s_cmd_table[] = {
     { CMD_SET_IP_ADDR,         sizeof(struct cmd_set_ip_addr),         process_set_ip,             "SET_IP" },
     { CMD_SET_MCAST_MAC_ADDR,  sizeof(struct cmd_set_mcast_mac_addr),  process_set_mcast_mac_list, "SET_MCAST" },
     { CMD_GET_TXPOWER,         0,                                      process_get_tx_power,       "GET_TXPOWER" },
+    { CMD_GET_HOME_CHANNEL,    0,                                      process_get_home_channel,   "GET_HOME_CHAN" },
     { CMD_SET_TXPOWER,         sizeof(struct cmd_set_get_val),         process_set_tx_power,       "SET_TXPOWER" },
     { CMD_SET_POWER_SAVE,      sizeof(struct cmd_set_get_val),         process_set_power_save,     "SET_POWER_SAVE" },
     { CMD_GET_REG_DOMAIN,      0,                                      process_reg_get,            "GET_REG" },

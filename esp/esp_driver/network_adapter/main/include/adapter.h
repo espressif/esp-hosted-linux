@@ -296,6 +296,10 @@ enum COMMAND_CODE {
 	/* Station modem-sleep. cmd_set_get_val.value is ESP_PS_OFF or ESP_PS_MIN.
 	 * Not light sleep, and not WIFI_PS_MAX_MODEM. */
 	CMD_SET_POWER_SAVE = 39,
+	/* Append-only: the channel the radio operates on (the home channel, not
+	 * where a scan has hopped to). Valid while the station is connected or
+	 * the SoftAP runs. Reply payload: one little-endian u32. */
+	CMD_GET_HOME_CHANNEL = 40,
 	CMD_MAX,
 };
 
@@ -310,6 +314,7 @@ enum EVENT_CODE {
 	EVENT_AUTH_RX,
 	EVENT_ASSOC_RX,
 	EVENT_AP_MGMT_RX,
+	EVENT_CHANNEL_SWITCH = 8,
 };
 
 enum COMMAND_RESPONSE_TYPE {
@@ -385,8 +390,13 @@ struct scan_request {
 	uint16_t   duration;
 	char       ssid[MAX_SSID_LEN+1];
 	uint8_t    channel;
-	/* Reuses the two reserved bytes so the fixed wire prefix stays unchanged. */
+	/* Length of ie[]. Takes the two former reserved bytes. */
 	uint16_t   ie_len;
+	/* Channel list for a multi-channel scan (channel == 0), same layout as
+	 * wifi_scan_channel_bitmap_t. Both zero: scan all channels. */
+	uint16_t   chan_bitmap_2g;
+	uint32_t   chan_bitmap_5g;
+	/* Probe-request IEs of the host, ie_len bytes. Must stay last. */
 	uint8_t    ie[];
 } __packed;
 
@@ -417,6 +427,8 @@ struct esp_ap_config {
     uint16_t beacon_interval;
     uint16_t inactivity_timeout;
     uint8_t privacy;
+    uint8_t csa_count;
+    uint8_t dtim_period;
 } __packed;
 
 struct cmd_ap_config {
@@ -591,6 +603,24 @@ struct event_header {
 	uint8_t    event_code;
 	uint8_t    status;
 	uint16_t   len;
+} __packed;
+
+/* esp_event_channel_switch.is_started values */
+#define ESP_CSA_EVENT_COMPLETE		0	/* switch done, radio is on new_channel */
+#define ESP_CSA_EVENT_STARTED		1	/* countdown started, radio still on old_channel */
+#define ESP_CSA_EVENT_CANCELLED		2	/* countdown withdrawn, radio stayed on new_channel */
+
+/* The event is sent for the SoftAP (if_type AP) and, with is_started
+ * ESP_CSA_EVENT_COMPLETE and count 0, for a station whose home channel
+ * moved because the upstream AP switched (if_type STA). */
+struct esp_event_channel_switch {
+	struct     event_header header;
+	/* CANCELLED: old_channel is the channel that was being announced */
+	uint8_t    old_channel;
+	/* CANCELLED: new_channel is the channel the SoftAP stayed on */
+	uint8_t    new_channel;
+	uint8_t    count;
+	uint8_t    is_started; /* ESP_CSA_EVENT_* */
 } __packed;
 
 struct scan_event {
