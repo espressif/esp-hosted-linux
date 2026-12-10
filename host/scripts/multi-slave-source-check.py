@@ -1636,10 +1636,10 @@ def main() -> int:
         src["bt"])
     bt_body = bt_teardown.group(1) if bt_teardown else ""
     require("HCI",
-            "WRITE_ONCE(adapter->hcidev, NULL)" in bt_body and
+            "xchg(&adapter->hcidev, NULL)" in bt_body and
             "flush_workqueue(adapter->if_rx_workqueue)" in bt_body and
             "hci_unregister_dev(hdev)" in bt_body and
-            bt_body.index("WRITE_ONCE(adapter->hcidev, NULL)") <
+            bt_body.index("xchg(&adapter->hcidev, NULL)") <
             bt_body.index("flush_workqueue(adapter->if_rx_workqueue)") <
             bt_body.index("hci_unregister_dev(hdev)") and
             "READ_ONCE(adapter->hcidev)" in src["main"],
