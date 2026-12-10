@@ -422,6 +422,7 @@ struct esp_ap_config {
     uint16_t beacon_interval;
     uint16_t inactivity_timeout;
     uint8_t privacy;
+    uint8_t dtim_period;
 } __packed;
 
 struct cmd_ap_config {

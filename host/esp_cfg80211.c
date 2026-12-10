@@ -17,6 +17,10 @@
 #include <net/ieee80211_radiotap.h>
 #include <linux/if_arp.h>
 
+/* Beacon interval range the Wi-Fi library accepts (wifi_ap_config_t), in TU. */
+#define ESP_AP_BEACON_INT_MIN	100
+#define ESP_AP_BEACON_INT_MAX	60000
+
 #ifndef U16_MAX
 #define U16_MAX			((u16)~0U)
 #endif
@@ -703,6 +707,19 @@ static struct wireless_dev *esp_cfg80211_add_monitor_iface(struct wiphy *wiphy,
 	snprintf(adapter->monitor_name, sizeof(adapter->monitor_name), "%s",
 		 ndev->name);
 	return &mon->wdev;
+}
+
+static void esp_free_cached_ap_ies(struct esp_wifi_device *priv)
+{
+	int i;
+
+	for (i = 0; i < 5; i++) {
+		if (priv->ap_ie_buf[i]) {
+			kfree(priv->ap_ie_buf[i]);
+			priv->ap_ie_buf[i] = NULL;
+		}
+		priv->ap_ie_len[i] = 0;
+	}
 }
 
 static int esp_cfg80211_del_iface(struct wiphy *wiphy,
@@ -2393,6 +2410,8 @@ static int esp_cfg80211_change_beacon(struct wiphy *wiphy, struct net_device *nd
 	priv = netdev_priv(ndev);
 	if (!priv || priv->if_type != ESP_AP_IF)
 		return -EINVAL;
+	if (!priv->channel)
+		return -EPERM;
 
 	{
 		int ret = esp_change_ap_ies(priv, info);
@@ -2423,13 +2442,8 @@ static int esp_clear_ap_ies(struct esp_wifi_device *priv)
 	static const u8 empty_ie;
 	int first = 0;
 	int ret;
-	int i;
 
-	for (i = 0; i < 5; i++) {
-		kfree(priv->ap_ie_buf[i]);
-		priv->ap_ie_buf[i] = NULL;
-		priv->ap_ie_len[i] = 0;
-	}
+	esp_free_cached_ap_ies(priv);
 #define ESP_CLEAR_AP_IE(_type) do { \
 	ret = cmd_set_ie(priv, (_type), &empty_ie, 0); \
 	if (ret && !first) \
@@ -2466,50 +2480,27 @@ static int esp_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *dev,
 	priv = netdev_priv(dev);
 	if (!priv || priv->if_type != ESP_AP_IF)
 		return -EINVAL;
+	if (priv->adapter &&
+	    test_bit(ESP_CLEANUP_IN_PROGRESS, &priv->adapter->state_flags))
+		return -ESHUTDOWN;
 
-	/* stop_ap() leaves firmware in STA mode. A subsequent start_ap() on the
-	 * same cfg80211 interface does not run change_iface(), so restore APSTA
-	 * before touching AP application IEs. */
-	ret = cmd_set_mode(priv, esp_get_mode_from_iface_type(priv->if_type));
-	if (ret) {
-		esp_err("AP start: mode restore failed: %d\n", ret);
-		return ret;
-	}
-
-	/* Stale application IEs from an earlier AP incarnation are part of the
-	 * transaction, so clear them before staging the new complete AP state. */
-	ret = esp_clear_ap_ies(priv);
-	if (ret) {
-		esp_err("AP start: previous IE cleanup failed: %d\n", ret);
-		goto rollback;
-	}
-
-	/* IE staging is part of AP creation, not a best-effort side effect. */
-	ret = esp_set_ies(priv, &info->beacon);
-	if (ret) {
-		esp_err("AP start: IE staging failed: %d\n", ret);
-		goto rollback;
-	}
-
-	ap_config.beacon_interval = info->beacon_interval;
-
+	/*
+	 * Validate parameters upfront before modifying hardware/firmware state.
+	 */
 	if (!info->beacon.head ||
 	    info->beacon.head_len < offsetof(struct ieee80211_mgmt,
 					       u.beacon.variable)) {
-		ret = -EINVAL;
-		goto rollback;
+		return -EINVAL;
 	}
 	mgmt = (struct ieee80211_mgmt *)info->beacon.head;
 	ies = mgmt->u.beacon.variable;
 	if (ies > info->beacon.head + info->beacon.head_len) {
-		ret = -EINVAL;
-		goto rollback;
+		return -EINVAL;
 	}
 
 	if (!info->ssid || !info->ssid_len ||
 	    info->ssid_len > sizeof(ap_config.ssid)) {
-		ret = -EINVAL;
-		goto rollback;
+		return -EINVAL;
 	}
 	memcpy(ap_config.ssid, info->ssid, info->ssid_len);
 	ap_config.ssid_len = info->ssid_len;
@@ -2537,10 +2528,60 @@ static int esp_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *dev,
 			}
 		}
 	}
-	if (!ap_config.channel)
-		ap_config.channel = 6;
+	if (!ap_config.channel) {
+		if (info->chandef.chan)
+			esp_err("START_AP: unsupported frequency %u MHz\n",
+				info->chandef.chan->center_freq);
+		else
+			esp_err("START_AP: no channel in chandef\n");
+		return -EINVAL;
+	}
+
+	/* wifi_ap_config_t.beacon_interval is documented as 100 ~ 60000 TU. A
+	 * smaller or larger value is not supported by the library. */
+	if (info->beacon_interval < ESP_AP_BEACON_INT_MIN ||
+	    info->beacon_interval > ESP_AP_BEACON_INT_MAX) {
+		esp_err("START_AP: unsupported beacon interval %u TU (supported %u-%u)\n",
+			info->beacon_interval, ESP_AP_BEACON_INT_MIN,
+			ESP_AP_BEACON_INT_MAX);
+		return -EINVAL;
+	}
+	/* The library needs a multiple of 100 TU, else the beacon and hardware intervals differ. */
+	if (info->beacon_interval % ESP_AP_BEACON_INT_MIN) {
+		esp_err("START_AP: beacon interval %u TU is not a multiple of %u\n",
+			info->beacon_interval, ESP_AP_BEACON_INT_MIN);
+		return -EINVAL;
+	}
 
 	ap_config.privacy = info->privacy;
+	ap_config.beacon_interval = info->beacon_interval;
+	ap_config.dtim_period = info->dtim_period ? info->dtim_period : 1;
+
+	esp_dbg("START_AP on %s: ssid=%.*s chan=%u\n", dev->name,
+		 (int)info->ssid_len, info->ssid, ap_config.channel);
+
+
+	/* Stage the complete IE set first so the beacon template is valid at AP start. */
+	ret = esp_clear_ap_ies(priv);
+	if (ret) {
+		esp_err("AP start: previous IE cleanup failed: %d\n", ret);
+		goto rollback;
+	}
+
+	ret = esp_set_ies(priv, &info->beacon);
+	if (ret) {
+		esp_err("AP start: IE staging failed: %d\n", ret);
+		goto rollback;
+	}
+
+	ret = cmd_set_mode(priv, esp_get_mode_from_iface_type(priv->if_type));
+	if (ret) {
+		esp_err("AP start: mode restore failed: %d\n", ret);
+		goto rollback;
+	}
+
+	/* Record the channel before starting the AP; a channel event may arrive meanwhile. */
+	priv->channel = ap_config.channel;
 	ret = cmd_set_ap_config(priv, &ap_config);
 	if (ret)
 		goto rollback;
@@ -2550,6 +2591,7 @@ static int esp_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *dev,
 
 rollback:
 	esp_err("AP start rollback: %d\n", ret);
+	priv->channel = 0;
 	cleanup_ret = esp_clear_ap_ies(priv);
 	stop_ret = cmd_stop_ap(priv);
 	if (cleanup_ret || stop_ret) {
@@ -2571,7 +2613,6 @@ static int esp_cfg80211_stop_ap(struct wiphy *wiphy, struct net_device *dev
 {
 	struct esp_wifi_device *priv;
 	int ret;
-	int ie_ret;
 
 	if (!wiphy || !dev)
 		return -EINVAL;
@@ -2581,21 +2622,41 @@ static int esp_cfg80211_stop_ap(struct wiphy *wiphy, struct net_device *dev
 	if (!priv || priv->if_type != ESP_AP_IF)
 		return -EINVAL;
 
-	/* ESP_MAX_INTERFACE is currently one. Transitioning APSTA -> STA is the
-	 * firmware-backed AP teardown for this single exposed interface. */
-	ret = cmd_stop_ap(priv);
-	if (ret)
-		return ret;
+	esp_dbg("STOP_AP on %s\n", dev->name);
 
-	ie_ret = esp_clear_ap_ies(priv);
-	if (ie_ret) {
-		esp_err("AP stop: IE cleanup failed: %d, scheduling recovery\n", ie_ret);
-		if (priv->adapter) {
-			esp_restart_firmware(priv->adapter);
-		}
+	/* Stop AP first so hardware halts beaconing immediately and does not
+	 * transmit incomplete or corrupted frames over the air during teardown. */
+	ret = cmd_stop_ap(priv);
+	if (ret == -EBUSY || ret == -EIO) {
+		/* The firmware refused and rolled back. Try once more. A timeout
+		 * is not retried: it already scheduled a firmware restart. */
+		esp_warn("AP stop: cmd_stop_ap failed: %d, retrying\n", ret);
+		ret = cmd_stop_ap(priv);
 	}
+	if (ret) {
+		/* stop_ap failed: the AP still runs, so keep the host state unchanged. */
+		esp_err("AP stop: cmd_stop_ap failed: %d, AP left running\n", ret);
+		return ret;
+	}
+
+	/* The AP is down. Mark it first so a firmware CSA event arriving from
+	 * now on is dropped (process_channel_switch_event), then discard what
+	 * is already queued: a pending CSA or MLME wait must not fire on it. */
+	priv->channel = 0;
+	esp_mlme_timeout_clear_waits(priv);
+
+	/* Clear application IEs in firmware and free host-side cached buffers. */
+	ret = esp_clear_ap_ies(priv);
+	if (ret) {
+		esp_err("AP stop: IE cleanup failed: %d, scheduling recovery\n", ret);
+		if (priv->adapter)
+			esp_restart_firmware(priv->adapter);
+		ret = 0;
+	}
+	esp_free_cached_ap_ies(priv);
+
 	esp_port_close(priv);
-	return 0;
+	return ret;
 }
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 8, 0))
@@ -3113,6 +3174,36 @@ bool esp_cfg80211_wiphy_matches(struct esp_adapter *adapter)
 	return is_zero_ether_addr(wiphy->perm_addr);
 }
 
+#ifdef CONFIG_AP_MODE
+/* Maximum SoftAP clients per chip, matching ESP_WIFI_MAX_CONN_NUM in the
+ * firmware (ESP-IDF esp_wifi_types_native.h). */
+static u16 esp_chip_max_ap_clients(u8 chipset)
+{
+	return chipset == ESP_FIRMWARE_CHIP_ESP32C2 ? 4 : 15;
+}
+
+static const struct ieee80211_iface_limit esp_ap_sta_limits[] = {
+	{
+		.max = 1,
+		.types = BIT(NL80211_IFTYPE_STATION),
+	},
+	{
+		.max = 1,
+		.types = BIT(NL80211_IFTYPE_AP),
+	},
+};
+
+static const struct ieee80211_iface_combination esp_iface_combinations[] = {
+	{
+		.limits = esp_ap_sta_limits,
+		.n_limits = ARRAY_SIZE(esp_ap_sta_limits),
+		.max_interfaces = 2,
+		.num_different_channels = 1,
+		.beacon_int_infra_match = true,
+	},
+};
+#endif
+
 int esp_add_wiphy(struct esp_adapter *adapter)
 {
 	struct wiphy *wiphy;
@@ -3162,6 +3253,16 @@ int esp_add_wiphy(struct esp_adapter *adapter)
 	}
 #ifdef CONFIG_AP_MODE
 	wiphy->interface_modes |= BIT(NL80211_IFTYPE_AP);
+	wiphy->max_ap_assoc_sta = esp_chip_max_ap_clients(adapter->chipset);
+	wiphy->iface_combinations = esp_iface_combinations;
+	wiphy->n_iface_combinations = ARRAY_SIZE(esp_iface_combinations);
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 16, 0))
+	wiphy->flags |= WIPHY_FLAG_HAS_CHANNEL_SWITCH;
+	/* hostapd always sends counter offsets and nl80211 rejects them with
+	 * -EINVAL when this is 0. The firmware builds its own CSA beacon, so
+	 * the offsets and beacon_csa are accepted and not used. */
+	wiphy->max_num_csa_counters = 2;
+#endif
 #endif
 	wiphy->bands[NL80211_BAND_2GHZ] = &esp_dev->band_2ghz;
 	if (adapter->chipset == ESP_FIRMWARE_CHIP_ESP32C5)

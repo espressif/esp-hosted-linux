@@ -1202,7 +1202,7 @@ static int decode_common_resp(struct command_node *cmd_node)
 	return ret;
 }
 
-static int decode_monitor_resp(struct command_node *cmd_node)
+static int decode_errno_resp(struct command_node *cmd_node)
 {
 	struct command_header *cmd;
 
@@ -1515,9 +1515,7 @@ static int wait_and_decode_cmd_resp(struct esp_wifi_device *priv,
 	case CMD_STA_CONNECT:
 	case CMD_ADD_KEY:
 	case CMD_DEL_KEY:
-	case CMD_SET_MODE:
 	case CMD_SET_IE:
-	case CMD_AP_CONFIG:
 	case CMD_AP_STATION:
 	case CMD_SET_DEFAULT_KEY:
 	case CMD_SET_IP_ADDR:
@@ -1538,8 +1536,13 @@ static int wait_and_decode_cmd_resp(struct esp_wifi_device *priv,
 			ret = decode_common_resp(cmd_node);
 		break;
 	case CMD_MONITOR_CONFIG:
+	case CMD_AP_CONFIG:
+	case CMD_SET_MODE:
+		/* The firmware reports why a request was refused (for a channel
+		 * switch: bad channel, or busy; for a mode change that stop_ap
+		 * retries: busy or I/O error). */
 		if (ret == 0)
-			ret = decode_monitor_resp(cmd_node);
+			ret = decode_errno_resp(cmd_node);
 		break;
 
 	case CMD_SET_RADIO_SERVICE:
@@ -2631,6 +2634,7 @@ int cmd_disconnect_request(struct esp_wifi_device *priv, u16 reason_code,
 		priv->disconnect_awaiting_mlme = false;
 		priv->disconnect_cmd_seq = 0;
 		priv->conn_generation = 0;
+		priv->channel = 0;
 		memset(priv->disconnect_bssid, 0, MAC_ADDR_LEN);
 		spin_unlock_bh(&priv->bss_lock);
 
@@ -2814,6 +2818,8 @@ int cmd_assoc_request(struct esp_wifi_device *priv,
 	priv->assoc_cmd_seq = cmd_node->cmd_seq;
 	priv->assoc_control_port = req->crypto.control_port;
 	priv->assoc_cmd_pending = true;
+	if (bss && bss->channel)
+		priv->channel = bss->channel->hw_value;
 	need_bss_ref = (priv->bss == NULL);
 	spin_unlock_bh(&priv->bss_lock);
 	kfree(old_ie);
@@ -2836,6 +2842,14 @@ int cmd_assoc_request(struct esp_wifi_device *priv,
 	if (ret) {
 		esp_mlme_end(priv, ESP_MLME_ASSOC, false);
 		esp_wifi_clear_assoc_pending(priv);
+		/* priv->channel was set for this attempt above. Without an
+		 * existing connection nothing owns it any more, so do not leave
+		 * a channel behind (a failed reassoc keeps the live link's). */
+		spin_lock_bh(&priv->bss_lock);
+		if (!priv->conn_generation &&
+		    !wireless_dev_current_bss_exists(&priv->wdev))
+			priv->channel = 0;
+		spin_unlock_bh(&priv->bss_lock);
 		if (need_bss_ref)
 			esp_wifi_put_bss(priv);
 		return ret;
@@ -3998,7 +4012,7 @@ int cmd_set_mode(struct esp_wifi_device *priv, uint8_t mode)
 	if (test_bit(ESP_CLEANUP_IN_PROGRESS, &priv->adapter->state_flags))
 		return 0;
 
-	cmd_node = prepare_command_request(priv->adapter, CMD_SET_MODE,
+	cmd_node = prepare_command_request_for_if(priv->adapter, priv->if_type, CMD_SET_MODE,
 			sizeof(struct cmd_config_mode));
 
 	if (IS_ERR_OR_NULL(cmd_node))
@@ -4085,7 +4099,7 @@ int cmd_set_ap_config(struct esp_wifi_device *priv, struct esp_ap_config *ap_con
 		return 0;
 
 	cmd_len = sizeof(struct cmd_ap_config);
-	cmd_node = prepare_command_request(priv->adapter, CMD_AP_CONFIG, cmd_len);
+	cmd_node = prepare_command_request_for_if(priv->adapter, priv->if_type, CMD_AP_CONFIG, cmd_len);
 
 	if (IS_ERR_OR_NULL(cmd_node))
 		return cmd_prepare_err(cmd_node);
