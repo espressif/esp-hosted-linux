@@ -3084,6 +3084,7 @@ static int esp_stop(struct net_device *ndev)
 		return 0;
 
 	esp_mark_scan_done_and_disconnect(priv, false);
+	esp_mlme_timeout_clear_waits(priv);
 	esp_port_close(priv);
 	priv->stop_data = 1;
 	if (test_bit(ESP_INTERFACE_INITIALIZED, &priv->priv_flags)) {
@@ -3363,6 +3364,7 @@ static int stop_network_iface(struct esp_wifi_device *priv)
 	if (!priv)
 		return 0;
 
+	esp_mlme_timeout_clear_waits(priv);
 	if (!test_bit(ESP_NETWORK_UP, &priv->priv_flags)) {
 		if (test_bit(ESP_INTERFACE_INITIALIZED, &priv->priv_flags) &&
 		    priv->adapter &&

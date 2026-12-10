@@ -1423,6 +1423,7 @@ static void esp_retire_stale_disconnect_generation(struct esp_wifi_device *priv)
 	spin_unlock_bh(&priv->bss_lock);
 
 	kfree_skb(staged_assoc);
+	esp_mlme_timeout_disarm_if_idle(priv);
 }
 
 static int esp_cfg80211_authenticate(struct wiphy *wiphy, struct net_device *dev,
@@ -3210,7 +3211,10 @@ int esp_mark_scan_done_and_disconnect(struct esp_wifi_device *priv, uint8_t loca
 	if (priv->wdev.iftype != NL80211_IFTYPE_STATION)
 		return 0;
 
-	ESP_MARK_SCAN_DONE(priv, true);
+	spin_lock_bh(&priv->bss_lock);
+	priv->conn_generation = 0;
+	spin_unlock_bh(&priv->bss_lock);
+
 	esp_wifi_put_bss(priv);
 	return esp_mark_disconnect(priv, 0, locally_disconnect);
 }

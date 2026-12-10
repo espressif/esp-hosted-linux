@@ -166,7 +166,25 @@ static void esp_wifi_take_assoc_bss(struct esp_wifi_device *priv,
 
 static bool skb_has_flex_frame(const struct sk_buff *skb, size_t prefix, u32 frame_len);
 
-static void esp_wifi_clear_auth_pending(struct esp_wifi_device *priv)
+/* Cancel the timeout only when every MLME wait has ended (cfg80211 paths
+ * that finish one wait while another may still be pending). Non-sync: this runs from
+ * the timeout handler, and cancel_delayed_work_sync() there would deadlock. */
+void esp_mlme_timeout_disarm_if_idle(struct esp_wifi_device *priv)
+{
+	bool idle;
+
+	if (!priv)
+		return;
+
+	spin_lock_bh(&priv->bss_lock);
+	idle = !priv->assoc_awaiting_mlme && !priv->auth_awaiting_mlme &&
+	       !priv->disconnect_awaiting_mlme;
+	spin_unlock_bh(&priv->bss_lock);
+	if (idle)
+		cancel_delayed_work(&priv->mlme_timeout_work);
+}
+
+void esp_wifi_clear_auth_pending(struct esp_wifi_device *priv)
 {
 	if (!priv)
 		return;
@@ -177,9 +195,10 @@ static void esp_wifi_clear_auth_pending(struct esp_wifi_device *priv)
 	priv->auth_awaiting_mlme = false;
 	memset(priv->auth_bssid, 0, MAC_ADDR_LEN);
 	spin_unlock_bh(&priv->bss_lock);
+	esp_mlme_timeout_disarm_if_idle(priv);
 }
 
-static void esp_wifi_clear_assoc_pending(struct esp_wifi_device *priv)
+void esp_wifi_clear_assoc_pending(struct esp_wifi_device *priv)
 {
 	u8 *ie;
 	struct sk_buff *staged;
@@ -203,6 +222,7 @@ static void esp_wifi_clear_assoc_pending(struct esp_wifi_device *priv)
 	spin_unlock_bh(&priv->bss_lock);
 	kfree(ie);
 	kfree_skb(staged);
+	esp_mlme_timeout_disarm_if_idle(priv);
 }
 
 enum esp_mlme_op {
@@ -664,13 +684,22 @@ static void esp_mlme_end(struct esp_wifi_device *priv, enum esp_mlme_op op,
 		break;
 	case ESP_MLME_DISCONNECT:
 		priv->disconnect_cmd_pending = false;
-		priv->disconnect_awaiting_mlme = success;
+		/* Flush may already have delivered the disconnect and cleared
+		 * the sequence. Do not arm a fresh wait for an event that
+		 * was consumed. */
+		if (success && priv->disconnect_cmd_seq)
+			priv->disconnect_awaiting_mlme = true;
+		else
+			priv->disconnect_awaiting_mlme = false;
 		break;
 	}
 	priv->mlme_wdev_held = false;
 	need_work = esp_mlme_has_staged(priv);
+	/* mod, not schedule: a timer left by the previous MLME op must not
+	 * keep its old deadline. */
 	if (priv->assoc_awaiting_mlme || priv->auth_awaiting_mlme || priv->disconnect_awaiting_mlme)
-		schedule_delayed_work(&priv->mlme_timeout_work, msecs_to_jiffies(5000));
+		mod_delayed_work(system_wq, &priv->mlme_timeout_work,
+				 msecs_to_jiffies(5000));
 	else
 		cancel_delayed_work(&priv->mlme_timeout_work);
 	spin_unlock_bh(&priv->bss_lock);
@@ -703,6 +732,7 @@ static void esp_mlme_stage_event(struct esp_wifi_device *priv,
 			priv->auth_cmd_seq = 0;
 		}
 		spin_unlock_bh(&priv->bss_lock);
+		esp_mlme_timeout_disarm_if_idle(priv);
 		if (priv->adapter) {
 			esp_restart_firmware(priv->adapter);
 		}
@@ -738,6 +768,21 @@ static void esp_mlme_stage_event(struct esp_wifi_device *priv,
 	kfree_skb(copy);
 }
 
+/* Clear every MLME wait flag and cancel the timeout, waiting for a running
+ * handler. Process context only; the "if idle" variant above is the one for
+ * the handler itself. */
+void esp_mlme_timeout_clear_waits(struct esp_wifi_device *priv)
+{
+	if (!priv)
+		return;
+
+	spin_lock_bh(&priv->bss_lock);
+	priv->assoc_awaiting_mlme = false;
+	priv->auth_awaiting_mlme = false;
+	priv->disconnect_awaiting_mlme = false;
+	spin_unlock_bh(&priv->bss_lock);
+	cancel_delayed_work_sync(&priv->mlme_timeout_work);
+}
 void esp_mlme_cancel(struct esp_wifi_device *priv)
 {
 	struct sk_buff *assoc_skb;
@@ -1453,6 +1498,7 @@ static int wait_and_decode_cmd_resp(struct esp_wifi_device *priv,
 			ret = decode_common_resp(cmd_node);
 
 		if (ret) {
+			cancel_delayed_work(&priv->scan_timeout_work);
 			priv->waiting_for_scan_done = false;
 			priv->scan_in_progress = false;
 			priv->request = NULL;
@@ -2761,6 +2807,7 @@ int cmd_assoc_request(struct esp_wifi_device *priv,
 		recycle_cmd_node(adapter, cmd_node);
 		return -EBUSY;
 	}
+	priv->assoc_awaiting_mlme = false;
 	old_ie = priv->assoc_req_ie;
 	priv->assoc_req_ie = new_ie;
 	priv->assoc_req_ie_len = req->ie_len;
@@ -2994,6 +3041,7 @@ int cmd_auth_request(struct esp_wifi_device *priv,
 		recycle_cmd_node(adapter, cmd_node);
 		return -EBUSY;
 	}
+	priv->auth_awaiting_mlme = false;
 	memcpy(priv->auth_bssid, bss->bssid, MAC_ADDR_LEN);
 	priv->auth_cmd_seq = cmd_node->cmd_seq;
 	spin_unlock_bh(&priv->bss_lock);
