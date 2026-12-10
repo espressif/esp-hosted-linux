@@ -3071,6 +3071,8 @@ static int esp_open(struct net_device *ndev)
 		set_bit(ESP_INTERFACE_INITIALIZED, &priv->priv_flags);
 	}
 
+	/* Taking the interface down does not clear a paused queue. */
+	netif_start_queue(ndev);
 	return 0;
 }
 
@@ -3989,6 +3991,39 @@ void esp_tx_resume(struct esp_wifi_device *priv)
 		return;
 	if (netif_queue_stopped((const struct net_device *)priv->ndev))
 		netif_wake_queue(priv->ndev);
+}
+
+/* The transports count pending packets of all interfaces of one adapter together, so the
+ * interface they paused may have nothing left in the queue when it drains. Called
+ * from the transport hot path, and priv[] is unpublished before a netdev is freed. */
+void esp_tx_resume_all(struct esp_adapter *adapter)
+{
+	int i;
+
+	if (!adapter)
+		return;
+	rcu_read_lock();
+	for (i = 0; i < ESP_MAX_INTERFACE; i++)
+		esp_tx_resume(rcu_dereference(adapter->priv[i]));
+	rcu_read_unlock();
+}
+
+/* Pause every interface that is up, for the transports that count one shared queue. */
+void esp_tx_pause_all(struct esp_adapter *adapter)
+{
+	struct esp_wifi_device *priv;
+	int i;
+
+	if (!adapter)
+		return;
+	rcu_read_lock();
+	for (i = 0; i < ESP_MAX_INTERFACE; i++) {
+		priv = rcu_dereference(adapter->priv[i]);
+		if (priv && priv->ndev && netif_running(priv->ndev) &&
+		    netif_device_present(priv->ndev))
+			esp_tx_pause(priv);
+	}
+	rcu_read_unlock();
 }
 
 /*

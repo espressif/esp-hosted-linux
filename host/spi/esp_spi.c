@@ -236,6 +236,7 @@ static void esp_spi_purge_queues(struct esp_spi_context *context)
 	esp_purge_priority_queues(context->adapter, context->tx_q, context->rx_q,
 				  &context->tx_pending, NULL);
 	atomic_set(&context->tx_pending, 0);
+	esp_tx_resume_all(context->adapter);
 #if TEST_RAW_TP
 	if (esp_spi_raw_tp_mode(context) & ESP_TEST_RAW_TP_HOST_TO_ESP)
 		esp_raw_tp_queue_resume(context->adapter);
@@ -509,6 +510,8 @@ static void esp_spi_flush_if_traffic(struct esp_adapter *adapter, u8 if_type)
 	for (q = 0; q < MAX_PRIORITY_QUEUES; q++)
 		esp_queue_extract_if(&context->tx_q[q], &free_q, if_type,
 				     &context->tx_pending, NULL);
+	if (atomic_read(&context->tx_pending) < TX_RESUME_THRESHOLD)
+		esp_tx_resume_all(adapter);
 
 	esp_spi_cancel_work(context);
 
@@ -1208,6 +1211,11 @@ static int write_packet(struct esp_adapter *adapter, struct sk_buff *skb)
 	if ((payload_header->if_type == ESP_STA_IF || payload_header->if_type == ESP_AP_IF) &&
 	    cb->priv && atomic_read(&context->tx_pending) >= TX_MAX_PENDING_COUNT) {
 		esp_tx_pause(cb->priv);
+		/* The SPI worker may have drained the queue before the pause:
+		 * nothing would wake it then. */
+		smp_mb();
+		if (atomic_read(&context->tx_pending) < TX_RESUME_THRESHOLD)
+			esp_tx_resume(cb->priv);
 		dev_kfree_skb(skb);
 		esp_verbose("TX Pause busy");
 		if (spi_accepting_work(context) && context->spi_worker)
@@ -1741,7 +1749,6 @@ static void esp_spi_transact(struct esp_spi_context *context)
 {
 	struct spi_transfer trans;
 	struct sk_buff *rx_skb = NULL, *src_skb = NULL;
-	struct esp_skb_cb *cb = NULL;
 	struct esp_payload_header *payload_header = NULL;
 	struct sk_buff_head packed;
 	u8 *rx_buf = NULL;
@@ -1833,11 +1840,10 @@ static void esp_spi_transact(struct esp_spi_context *context)
 			}
 		}
 		if (src_skb) {
-			cb = (struct esp_skb_cb *)src_skb->cb;
 			payload_header = (struct esp_payload_header *)src_skb->data;
-			if ((payload_header->if_type == ESP_STA_IF || payload_header->if_type == ESP_AP_IF) &&
-			    cb->priv && atomic_read(&context->tx_pending) < TX_RESUME_THRESHOLD)
-				esp_tx_resume(cb->priv);
+			/* The pending count is shared between the interfaces of this adapter. */
+			if (atomic_read(&context->tx_pending) < TX_RESUME_THRESHOLD)
+				esp_tx_resume_all(context->adapter);
 #if TEST_RAW_TP
 			if ((esp_spi_raw_tp_mode(context) & ESP_TEST_RAW_TP_HOST_TO_ESP) &&
 			    atomic_read(&context->tx_pending) < TX_RESUME_THRESHOLD)
