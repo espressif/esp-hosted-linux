@@ -88,6 +88,7 @@ void esp_wifi_put_bss(struct esp_wifi_device *priv)
 {
 	struct cfg80211_bss *bss;
 	struct wiphy *wiphy;
+	bool held;
 
 	if (!priv)
 		return;
@@ -96,7 +97,17 @@ void esp_wifi_put_bss(struct esp_wifi_device *priv)
 	bss = priv->bss;
 	priv->bss = NULL;
 	wiphy = (priv->adapter) ? priv->adapter->wiphy : NULL;
+	/* No response will be reported for an accepted .assoc any more: end
+	 * cfg80211's hold with the failure call, which also drops the ref. */
+	held = bss && priv->assoc_bss_held;
+	if (held)
+		priv->assoc_bss_held = false;
 	spin_unlock_bh(&priv->bss_lock);
+
+	if (held && priv->ndev) {
+		CFG80211_ASSOC_ABANDON(priv->ndev, bss);
+		return;
+	}
 
 	if (bss && wiphy)
 		cfg80211_put_bss(wiphy, bss);
@@ -314,6 +325,7 @@ static void esp_deliver_assoc_from_skb(struct esp_wifi_device *priv,
 	memset(priv->assoc_bssid, 0, MAC_ADDR_LEN);
 	bss = priv->bss;
 	priv->bss = NULL;
+	priv->assoc_bss_held = false;
 	assoc_ie = priv->assoc_req_ie;
 	priv->assoc_req_ie = NULL;
 	assoc_ie_len = priv->assoc_req_ie_len;
@@ -398,6 +410,8 @@ void esp_deliver_disconnect_from_skb(struct esp_wifi_device *priv,
 	priv->assoc_awaiting_mlme = false;
 	priv->assoc_cmd_seq = 0;
 	priv->conn_generation = 0;
+	if (priv->if_type == ESP_STA_IF)
+		priv->channel = 0;
 	memset(priv->disconnect_bssid, 0, MAC_ADDR_LEN);
 	staged_assoc = priv->staged_assoc_skb;
 	priv->staged_assoc_skb = NULL;
@@ -509,7 +523,12 @@ static void esp_mlme_work(struct work_struct *work)
 	}
 	spin_unlock_bh(&priv->bss_lock);
 
-	esp_wdev_lock(&priv->wdev);
+	/* Never block on the lock: del_iface holds it while cancelling this work. */
+	if (!esp_wdev_trylock(&priv->wdev)) {
+		usleep_range(1000, 2000);
+		queue_work(priv->adapter->events_wq, &priv->mlme_work);
+		return;
+	}
 	esp_mlme_flush_staged(priv);
 	esp_wdev_unlock(&priv->wdev);
 }
@@ -1963,7 +1982,7 @@ static struct command_node *prepare_command_request(struct esp_adapter *adapter,
 	if (esp_cmd_adapter_owned(cmd_code))
 		return prepare_command_request_for_if(adapter, ESP_STA_IF, cmd_code, len);
 
-	priv = esp_get_control_priv(adapter);
+	priv = esp_get_control_priv_worker(adapter);
 	if (!priv) {
 		esp_err("No command interface context\n");
 		return ERR_PTR(-ENODEV);
@@ -2517,7 +2536,7 @@ static void process_channel_switch_event(struct esp_wifi_device *priv, struct sk
 		ap_priv = priv;
 	} else {
 		/* Channel switch affects the AP interface */
-		ap_priv = esp_get_priv_by_type(priv->adapter, ESP_AP_IF);
+		ap_priv = esp_get_priv_by_type_worker(priv->adapter, ESP_AP_IF);
 		if (!ap_priv || !ap_priv->ndev ||
 		    !test_bit(ESP_INTERFACE_INITIALIZED, &ap_priv->priv_flags)) {
 			esp_dbg("Drop channel switch event: AP interface not active\n");
@@ -2737,7 +2756,7 @@ int cmd_disconnect_request(struct esp_wifi_device *priv, u16 reason_code,
 	if (test_bit(ESP_CLEANUP_IN_PROGRESS, &priv->adapter->state_flags))
 		return 0;
 
-	cmd_node = prepare_command_request(priv->adapter, CMD_DISCONNECT,
+	cmd_node = prepare_command_request_for_if(priv->adapter, priv->if_type, CMD_DISCONNECT,
 					   sizeof(struct cmd_disconnect));
 	if (IS_ERR_OR_NULL(cmd_node))
 		return cmd_prepare_err(cmd_node);
@@ -2847,7 +2866,7 @@ int cmd_connect_request(struct esp_wifi_device *priv,
 
 	cmd_len = sizeof(struct cmd_sta_connect) + params->ie_len;
 
-	cmd_node = prepare_command_request(adapter, CMD_STA_CONNECT, cmd_len);
+	cmd_node = prepare_command_request_for_if(adapter, priv->if_type, CMD_STA_CONNECT, cmd_len);
 	if (IS_ERR_OR_NULL(cmd_node))
 		return cmd_prepare_err(cmd_node);
 	cmd = (struct cmd_sta_connect *) (cmd_node->cmd_skb->data + sizeof(struct esp_payload_header));
@@ -2945,7 +2964,7 @@ int cmd_assoc_request(struct esp_wifi_device *priv,
 	if (esp_size_add_overflow(sizeof(struct cmd_sta_assoc), req->ie_len, &cmd_len))
 		return -EOVERFLOW;
 
-	cmd_node = prepare_command_request(adapter, CMD_STA_ASSOC, cmd_len);
+	cmd_node = prepare_command_request_for_if(adapter, priv->if_type, CMD_STA_ASSOC, cmd_len);
 
 	if (IS_ERR_OR_NULL(cmd_node))
 		return cmd_prepare_err(cmd_node);
@@ -2996,6 +3015,9 @@ int cmd_assoc_request(struct esp_wifi_device *priv,
 	if (need_bss_ref)
 		esp_wifi_ref_bss(priv, req->bss);
 
+	spin_lock_bh(&priv->bss_lock);
+	priv->assoc_bss_held = true;
+	spin_unlock_bh(&priv->bss_lock);
 	esp_mlme_begin(priv, ESP_MLME_ASSOC);
 
 	esp_info("Association request: "MACSTR" %d %d\n",
@@ -3005,6 +3027,10 @@ int cmd_assoc_request(struct esp_wifi_device *priv,
 
 	ret = wait_and_decode_cmd_resp(priv, cmd_node);
 	if (ret) {
+		/* Rejected: cfg80211 took no hold. */
+		spin_lock_bh(&priv->bss_lock);
+		priv->assoc_bss_held = false;
+		spin_unlock_bh(&priv->bss_lock);
 		esp_mlme_end(priv, ESP_MLME_ASSOC, false);
 		esp_wifi_clear_assoc_pending(priv);
 		/* priv->channel was set for this attempt above. Without an
@@ -3049,7 +3075,7 @@ int cmd_sta_set_authorized(struct esp_wifi_device *priv, const u8 *bssid,
 		return -ESHUTDOWN;
 	}
 
-	cmd_node = prepare_command_request(priv->adapter,
+	cmd_node = prepare_command_request_for_if(priv->adapter, priv->if_type,
 			CMD_STA_SET_AUTHORIZED, sizeof(*cmd));
 	if (IS_ERR_OR_NULL(cmd_node))
 		return cmd_prepare_err(cmd_node);
@@ -3157,7 +3183,7 @@ int cmd_auth_request(struct esp_wifi_device *priv,
 	if (esp_size_add_overflow(sizeof(struct cmd_sta_auth), auth_data_len, &cmd_len))
 		return -EOVERFLOW;
 
-	cmd_node = prepare_command_request(adapter, CMD_STA_AUTH, cmd_len);
+	cmd_node = prepare_command_request_for_if(adapter, priv->if_type, CMD_STA_AUTH, cmd_len);
 
 	if (IS_ERR_OR_NULL(cmd_node))
 		return cmd_prepare_err(cmd_node);
@@ -3278,7 +3304,7 @@ int cmd_mgmt_request(struct esp_wifi_device *priv,
 	priv->pending_mgmt_sent_at = jiffies;
 	spin_unlock_bh(&priv->bss_lock);
 
-	cmd_node = prepare_command_request(priv->adapter, CMD_MGMT_TX, total_len);
+	cmd_node = prepare_command_request_for_if(priv->adapter, priv->if_type, CMD_MGMT_TX, total_len);
 	if (IS_ERR_OR_NULL(cmd_node)) {
 		spin_lock_bh(&priv->bss_lock);
 		priv->pending_mgmt_active = false;
@@ -3361,7 +3387,7 @@ int cmd_set_default_key(struct esp_wifi_device *priv, u8 key_index)
 	cmd_len = sizeof(struct cmd_key_operation);
 
 	/* get new cmd node */
-	cmd_node = prepare_command_request(priv->adapter, CMD_SET_DEFAULT_KEY, cmd_len);
+	cmd_node = prepare_command_request_for_if(priv->adapter, priv->if_type, CMD_SET_DEFAULT_KEY, cmd_len);
 	if (IS_ERR_OR_NULL(cmd_node))
 		return cmd_prepare_err(cmd_node);
 
@@ -3411,7 +3437,7 @@ int cmd_del_key(struct esp_wifi_device *priv, u8 key_index, bool pairwise,
 	cmd_len = sizeof(struct cmd_key_operation);
 
 	/* get new cmd node */
-	cmd_node = prepare_command_request(priv->adapter, CMD_DEL_KEY, cmd_len);
+	cmd_node = prepare_command_request_for_if(priv->adapter, priv->if_type, CMD_DEL_KEY, cmd_len);
 	if (IS_ERR_OR_NULL(cmd_node))
 		return cmd_prepare_err(cmd_node);
 
@@ -3490,7 +3516,7 @@ int cmd_add_key(struct esp_wifi_device *priv, u8 key_index, bool pairwise,
 
 	cmd_len = sizeof(struct cmd_key_operation);
 
-	cmd_node = prepare_command_request(priv->adapter, CMD_ADD_KEY, cmd_len);
+	cmd_node = prepare_command_request_for_if(priv->adapter, priv->if_type, CMD_ADD_KEY, cmd_len);
 	if (IS_ERR_OR_NULL(cmd_node))
 		return cmd_prepare_err(cmd_node);
 
@@ -3567,7 +3593,10 @@ int cmd_update_fw_time(struct esp_wifi_device *priv)
 	return wait_and_decode_cmd_resp(priv, cmd_node);
 }
 
-int cmd_init_interface(struct esp_wifi_device *priv)
+/* Init/deinit a firmware role for this netdev. The role is explicit so a
+ * role conversion does not have to flip priv->if_type, which the TX and RX
+ * paths read concurrently. */
+int cmd_init_interface_role(struct esp_wifi_device *priv, u8 if_type)
 {
 	u16 cmd_len;
 	struct command_node *cmd_node = NULL;
@@ -3579,7 +3608,39 @@ int cmd_init_interface(struct esp_wifi_device *priv)
 
 	cmd_len = sizeof(struct command_header);
 
-	cmd_node = prepare_command_request(priv->adapter, CMD_INIT_INTERFACE, cmd_len);
+	cmd_node = prepare_command_request_for_if(priv->adapter, if_type, CMD_INIT_INTERFACE, cmd_len);
+
+	if (IS_ERR_OR_NULL(cmd_node))
+		return cmd_prepare_err(cmd_node);
+
+	queue_cmd_node(priv->adapter, cmd_node, ESP_CMD_DFLT_PRIO);
+
+	RET_ON_FAIL(wait_and_decode_cmd_resp(priv, cmd_node));
+
+	return 0;
+}
+
+int cmd_init_interface(struct esp_wifi_device *priv)
+{
+	if (!priv)
+		return -EINVAL;
+	return cmd_init_interface_role(priv, priv->if_type);
+}
+
+int cmd_deinit_interface_role(struct esp_wifi_device *priv, u8 if_type)
+{
+	u16 cmd_len;
+	struct command_node *cmd_node = NULL;
+
+	if (!priv || !priv->adapter)
+		return -EINVAL;
+	if (test_bit(ESP_CLEANUP_IN_PROGRESS, &priv->adapter->state_flags) &&
+	    !test_bit(ESP_ALLOW_DEINIT, &priv->adapter->state_flags))
+		return 0;
+
+	cmd_len = sizeof(struct command_header);
+
+	cmd_node = prepare_command_request_for_if(priv->adapter, if_type, CMD_DEINIT_INTERFACE, cmd_len);
 
 	if (IS_ERR_OR_NULL(cmd_node))
 		return cmd_prepare_err(cmd_node);
@@ -3593,27 +3654,9 @@ int cmd_init_interface(struct esp_wifi_device *priv)
 
 int cmd_deinit_interface(struct esp_wifi_device *priv)
 {
-	u16 cmd_len;
-	struct command_node *cmd_node = NULL;
-
-	if (!priv || !priv->adapter)
+	if (!priv)
 		return -EINVAL;
-	if (test_bit(ESP_CLEANUP_IN_PROGRESS, &priv->adapter->state_flags) &&
-	    !test_bit(ESP_ALLOW_DEINIT, &priv->adapter->state_flags))
-		return 0;
-
-	cmd_len = sizeof(struct command_header);
-
-	cmd_node = prepare_command_request(priv->adapter, CMD_DEINIT_INTERFACE, cmd_len);
-
-	if (IS_ERR_OR_NULL(cmd_node))
-		return cmd_prepare_err(cmd_node);
-
-	queue_cmd_node(priv->adapter, cmd_node, ESP_CMD_DFLT_PRIO);
-
-	RET_ON_FAIL(wait_and_decode_cmd_resp(priv, cmd_node));
-
-	return 0;
+	return cmd_deinit_interface_role(priv, priv->if_type);
 }
 
 int cmd_monitor_config(struct esp_adapter *adapter, bool enable, u8 channel)
@@ -4101,7 +4144,7 @@ int cmd_get_rssi(struct esp_wifi_device *priv)
 
 	cmd_len = sizeof(struct command_header) + sizeof(int32_t);
 
-	cmd_node = prepare_command_request(priv->adapter, CMD_STA_RSSI, cmd_len);
+	cmd_node = prepare_command_request_for_if(priv->adapter, priv->if_type, CMD_STA_RSSI, cmd_len);
 
 	if (IS_ERR_OR_NULL(cmd_node))
 		return cmd_prepare_err(cmd_node);
@@ -4125,7 +4168,7 @@ int cmd_get_mac(struct esp_wifi_device *priv)
 
 	cmd_len = sizeof(struct command_header);
 
-	cmd_node = prepare_command_request(priv->adapter, CMD_GET_MAC, cmd_len);
+	cmd_node = prepare_command_request_for_if(priv->adapter, priv->if_type, CMD_GET_MAC, cmd_len);
 
 	if (IS_ERR_OR_NULL(cmd_node))
 		return cmd_prepare_err(cmd_node);
@@ -4150,7 +4193,7 @@ int cmd_set_mac(struct esp_wifi_device *priv, uint8_t *mac_addr)
 
 	cmd_len = sizeof(struct cmd_config_mac_address);
 
-	cmd_node = prepare_command_request(priv->adapter, CMD_SET_MAC, cmd_len);
+	cmd_node = prepare_command_request_for_if(priv->adapter, priv->if_type, CMD_SET_MAC, cmd_len);
 	if (IS_ERR_OR_NULL(cmd_node))
 		return cmd_prepare_err(cmd_node);
 
@@ -4224,7 +4267,7 @@ int cmd_set_ie(struct esp_wifi_device *priv, enum ESP_IE_TYPE type, const uint8_
 
 	if (esp_size_add_overflow(sizeof(struct cmd_config_ie), ie_len, &cmd_len))
 		return -EOVERFLOW;
-	cmd_node = prepare_command_request(priv->adapter, CMD_SET_IE, cmd_len);
+	cmd_node = prepare_command_request_for_if(priv->adapter, priv->if_type, CMD_SET_IE, cmd_len);
 
 	if (IS_ERR_OR_NULL(cmd_node))
 		return cmd_prepare_err(cmd_node);
@@ -4288,12 +4331,13 @@ int esp_cfg_cleanup(struct esp_adapter *adapter)
 	uint8_t iface_idx = 0;
 
 	for (iface_idx = 0; iface_idx < ESP_MAX_INTERFACE; iface_idx++) {
-		priv = esp_priv_slot(adapter, iface_idx);
+		priv = esp_priv_slot_locked(adapter, iface_idx);
 		if (!priv)
 			continue;
 
-		if (priv->wdev.iftype == NL80211_IFTYPE_STATION)
-			esp_mark_scan_done_and_disconnect(priv, false);
+		esp_mark_scan_done_and_disconnect(priv, false);
+		esp_mlme_timeout_clear_waits(priv);
+		esp_cancel_csa(priv);
 
 		esp_port_close(priv);
 	}
@@ -4496,7 +4540,7 @@ int cmd_set_tx_power(struct esp_wifi_device *priv, int power)
 	if (test_bit(ESP_CLEANUP_IN_PROGRESS, &priv->adapter->state_flags))
 		return 0;
 
-	cmd_node = prepare_command_request(priv->adapter, CMD_SET_TXPOWER,
+	cmd_node = prepare_command_request_for_if(priv->adapter, priv->if_type, CMD_SET_TXPOWER,
 					   sizeof(struct cmd_set_get_val));
 	if (IS_ERR_OR_NULL(cmd_node))
 		return cmd_prepare_err(cmd_node);
@@ -4558,7 +4602,7 @@ int cmd_add_station(struct esp_wifi_device *priv, const uint8_t *mac,
 		return 0;
 
 	cmd_len = sizeof(struct cmd_ap_add_sta_config);
-	cmd_node = prepare_command_request(priv->adapter, CMD_AP_STATION, cmd_len);
+	cmd_node = prepare_command_request_for_if(priv->adapter, priv->if_type, CMD_AP_STATION, cmd_len);
 
 	if (IS_ERR_OR_NULL(cmd_node))
 		return cmd_prepare_err(cmd_node);
@@ -4633,7 +4677,7 @@ int cmd_get_tx_power(struct esp_wifi_device *priv)
 
 	cmd_len = sizeof(struct command_header) + sizeof(int32_t);
 
-	cmd_node = prepare_command_request(priv->adapter, CMD_GET_TXPOWER, cmd_len);
+	cmd_node = prepare_command_request_for_if(priv->adapter, priv->if_type, CMD_GET_TXPOWER, cmd_len);
 	if (IS_ERR(cmd_node) && PTR_ERR(cmd_node) == -EBUSY)
 		return 0;
 	if (IS_ERR_OR_NULL(cmd_node))

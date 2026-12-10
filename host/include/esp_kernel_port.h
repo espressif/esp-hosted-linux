@@ -466,6 +466,23 @@ static inline void esp_csa_work_cancel_unlocked(struct esp_wifi_device *priv,
 }
 #endif
 
+/* Give cfg80211 back the BSS it held for an association request that will get
+ * no response (consumes the caller's reference). Without this the hold stays
+ * and the BSS warns when the wiphy is freed. */
+static inline
+void CFG80211_ASSOC_ABANDON(struct net_device *dev, struct cfg80211_bss *bss)
+{
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0))
+	struct cfg80211_assoc_failure data = {0};
+
+	data.bss[0] = bss;
+	data.timeout = false;
+	cfg80211_assoc_failure(dev, &data);
+#else
+	cfg80211_assoc_timeout(dev, bss);
+#endif
+}
+
 static inline
 void CFG80211_RX_ASSOC_RESP(struct net_device *dev,
 			    struct cfg80211_bss *bss,
@@ -562,40 +579,47 @@ static inline bool wireless_dev_current_bss_exists(struct wireless_dev *wdev)
 #endif
 
 /* Interfaces are looked up by role, not by slot: after a legacy
- * `iw dev wlan0 set type __ap` the first netdev carries the AP role. */
-static inline struct esp_wifi_device *
-esp_get_priv_by_type(struct esp_adapter *adapter, u8 if_type)
-{
-	int i;
-
-	if (!adapter)
-		return NULL;
-	for (i = 0; i < ESP_MAX_INTERFACE; i++) {
-		struct esp_wifi_device *p = esp_priv_slot(adapter, i);
-
-		if (p && p->if_type == if_type)
-			return p;
-	}
-	return NULL;
+ * `iw dev wlan0 set type __ap` the first netdev carries the AP role.
+ * The plain versions are for callers holding RTNL or the wiphy lock (or
+ * card removal); the _worker versions are for the RX, event and control
+ * workers. See esp_priv_slot_locked() and esp_priv_slot_worker(). */
+#define ESP_DEFINE_PRIV_LOOKUPS(sfx, SLOT)				\
+static inline struct esp_wifi_device *					\
+esp_get_priv_by_type##sfx(struct esp_adapter *adapter, u8 if_type)	\
+{									\
+	int i;								\
+									\
+	if (!adapter)							\
+		return NULL;						\
+	for (i = 0; i < ESP_MAX_INTERFACE; i++) {			\
+		struct esp_wifi_device *p = SLOT(adapter, i);		\
+									\
+		if (p && p->if_type == if_type)				\
+			return p;					\
+	}								\
+	return NULL;							\
+}									\
+/* Context used for adapter-wide commands (OTA, regulatory, monitor	\
+ * radio lifetime ...). Roles are not tied to slots, so use any live	\
+ * netdev. */								\
+static inline struct esp_wifi_device *					\
+esp_get_control_priv##sfx(struct esp_adapter *adapter)			\
+{									\
+	int i;								\
+									\
+	if (!adapter)							\
+		return NULL;						\
+	for (i = 0; i < ESP_MAX_INTERFACE; i++) {			\
+		struct esp_wifi_device *p = SLOT(adapter, i);		\
+									\
+		if (p)							\
+			return p;					\
+	}								\
+	return NULL;							\
 }
 
-/* Context used for adapter-wide commands (OTA, regulatory, monitor radio
- * lifetime ...). Roles are not tied to slots, so use any live netdev. */
-static inline struct esp_wifi_device *
-esp_get_control_priv(struct esp_adapter *adapter)
-{
-	int i;
-
-	if (!adapter)
-		return NULL;
-	for (i = 0; i < ESP_MAX_INTERFACE; i++) {
-		struct esp_wifi_device *p = esp_priv_slot(adapter, i);
-
-		if (p)
-			return p;
-	}
-	return NULL;
-}
+ESP_DEFINE_PRIV_LOOKUPS(, esp_priv_slot_locked)
+ESP_DEFINE_PRIV_LOOKUPS(_worker, esp_priv_slot_worker)
 
 /* In kernel version 5.15 and later, eth_hw_addr_set() is provided by the kernel.
  * However, in LTS kernels, this function has been backported in later releases.

@@ -331,7 +331,7 @@ static bool esp_monitor_has_active_wlan_user(struct esp_adapter *adapter)
 	int i;
 
 	for (i = 0; i < ESP_MAX_INTERFACE; i++) {
-		priv = esp_priv_slot(adapter, i);
+		priv = esp_priv_slot_locked(adapter, i);
 		if (priv && priv->ndev &&
 		    (priv->if_type == ESP_STA_IF || priv->if_type == ESP_AP_IF) &&
 		    netif_running(priv->ndev))
@@ -728,8 +728,74 @@ static int esp_cfg80211_del_iface(struct wiphy *wiphy,
 	struct esp_device *esp_dev;
 	struct esp_adapter *adapter;
 	struct net_device *ndev;
+	struct esp_wifi_device *priv = NULL;
 
-	if (!wiphy || !wdev || wdev->iftype != NL80211_IFTYPE_MONITOR)
+	/* WLAN netdevs (either role) are deletable. The role is decided by
+	 * the netdev's own if_type, which is fixed at creation, not by the
+	 * cfg80211 iftype. */
+	if (wdev->netdev && wdev->iftype != NL80211_IFTYPE_MONITOR)
+		priv = netdev_priv(wdev->netdev);
+	if (priv && (priv->if_type == ESP_STA_IF || priv->if_type == ESP_AP_IF)) {
+		u8 slot;
+
+		esp_dev = wiphy_priv(wiphy);
+		adapter = esp_dev->adapter;
+		ndev = wdev->netdev;
+		slot = priv->if_num;
+
+		/* esp_remove_card() frees every slot itself. cfg80211 calls
+		 * this under RTNL, which the removal fences with, so once the
+		 * flag is set no delete is in flight and none can start. */
+		if (test_bit(ESP_IFACES_REMOVING, &adapter->state_flags))
+			return -ENODEV;
+
+		if (priv->if_type == ESP_AP_IF) {
+			/* From 5.12 nl80211 has already closed the netdev, which
+			 * released the firmware role. If that was the last role the
+			 * firmware stopped Wi-Fi, and the SET_MODE below would start
+			 * it again with nothing to stop it. Deinit sets the mode
+			 * itself, so stop the SoftAP only while the role is held. */
+			if (test_bit(ESP_INTERFACE_INITIALIZED, &priv->priv_flags))
+				cmd_stop_ap(priv);
+			esp_free_cached_ap_ies(priv);
+		}
+		/* Release the firmware role exactly once: clear the bit first so
+		 * ndo_stop, run by the unregister below, does not repeat it. */
+		if (test_and_clear_bit(ESP_INTERFACE_INITIALIZED, &priv->priv_flags))
+			cmd_deinit_interface(priv);
+		if (priv->nb.notifier_call)
+			unregister_inetaddr_notifier(&priv->nb);
+		clear_bit(ESP_NETWORK_UP, &priv->priv_flags);
+		/* Unpublish, wait for lockless readers (TX wake), then drain RX
+		 * readers that already fetched priv. */
+		if (slot < ESP_MAX_INTERFACE && esp_priv_slot_locked(adapter, slot) == priv)
+			rcu_assign_pointer(adapter->priv[slot], NULL);
+		synchronize_rcu();
+		if (adapter->if_rx_workqueue)
+			flush_workqueue(adapter->if_rx_workqueue);
+		/* The regulatory and multicast-filter workers keep priv across
+		 * a firmware command, which neither wait above covers. The slot
+		 * is unpublished, so a worker that starts now finds the other
+		 * interface or none. Flush, not cancel: that interface may
+		 * still need the pending work. */
+		flush_work(&adapter->reg_apply_work);
+		flush_work(&adapter->mac_filter_work);
+		/* Last: with the slot unpublished and the readers drained, no
+		 * event can queue new MLME or CSA work for this interface. */
+		esp_wifi_put_bss(priv);
+		esp_mlme_cancel(priv);
+		esp_csa_work_cancel_locked(priv);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
+		ndev->needs_free_netdev = true;
+		cfg80211_unregister_wdev(wdev);
+#else
+		unregister_netdevice(ndev);
+		free_netdev(ndev);
+#endif
+		return 0;
+	}
+
+	if (wdev->iftype != NL80211_IFTYPE_MONITOR)
 		return -EOPNOTSUPP;
 
 	esp_dev = wiphy_priv(wiphy);
@@ -948,16 +1014,18 @@ static struct wireless_dev *esp_cfg80211_add_virtual_iface(struct wiphy *wiphy,
 		const char *name, unsigned char name_assign_type,
 		enum nl80211_iftype type, struct vif_params *params)
 {
-	/*
-	 * Userspace virtual-interface creation is a new capability only for
-	 * monitor mode. STA/AP lifecycle remains owned by the existing Hosted
-	 * control path; exposing those internal helpers through cfg80211 would
-	 * create interfaces that esp_cfg80211_del_iface() cannot tear down.
-	 */
-	if (type != NL80211_IFTYPE_MONITOR)
-		return ERR_PTR(-EOPNOTSUPP);
+	if (type == NL80211_IFTYPE_MONITOR)
+		return esp_cfg80211_add_monitor_iface(wiphy, name, name_assign_type);
 
-	return esp_cfg80211_add_monitor_iface(wiphy, name, name_assign_type);
+	if (type == NL80211_IFTYPE_AP || type == NL80211_IFTYPE_STATION) {
+		struct wireless_dev *wdev;
+
+		wdev = esp_cfg80211_add_iface(wiphy, name, name_assign_type, type, params);
+		/* cfg80211 dereferences the result unless it is an ERR_PTR. */
+		return wdev ? wdev : ERR_PTR(-EIO);
+	}
+
+	return ERR_PTR(-EOPNOTSUPP);
 }
 
 /* Pre-4.12 cfg80211 supplies a separate monitor-flags argument. The
@@ -971,6 +1039,25 @@ static struct wireless_dev *esp_cfg80211_add_virtual_iface_with_flags(
 	(void)flags;
 	return esp_cfg80211_add_virtual_iface(wiphy, name, name_assign_type,
 					     type, params);
+}
+
+/* An existing netdev already owning this if_type would make if_type based
+ * packet routing ambiguous. */
+static bool esp_iface_type_in_use(struct esp_adapter *adapter,
+				  enum ESP_INTERFACE_TYPE want)
+{
+	int k;
+
+	for (k = 0; k < ESP_MAX_INTERFACE; k++) {
+		struct esp_wifi_device *o = esp_priv_slot_locked(adapter, k);
+
+		if (o && o->if_type == want) {
+			esp_err("interface type %d already present on %s\n",
+				want, o->ndev ? o->ndev->name : "?");
+			return true;
+		}
+	}
+	return false;
 }
 
 struct wireless_dev *esp_cfg80211_add_iface(struct wiphy *wiphy,
@@ -1001,14 +1088,27 @@ struct wireless_dev *esp_cfg80211_add_iface(struct wiphy *wiphy,
 	if (type == NL80211_IFTYPE_MONITOR)
 		return esp_cfg80211_add_monitor_iface(wiphy, name, name_assign_type);
 
-	if (type == NL80211_IFTYPE_STATION) {
-		esp_nw_if_num = ESP_STA_NW_IF;
-	} else if (type == NL80211_IFTYPE_AP) {
-		esp_nw_if_num = ESP_AP_NW_IF;
-	} else {
+	/* Card removal owns priv[]; see esp_remove_card(). */
+	if (test_bit(ESP_IFACES_REMOVING, &esp_dev->adapter->state_flags))
+		return ERR_PTR(-ENODEV);
+
+	if (type != NL80211_IFTYPE_STATION && type != NL80211_IFTYPE_AP) {
 		esp_info("%u network type[%u] is not supported\n",
 				 __LINE__, type);
 		return NULL;
+	}
+
+	if (esp_iface_type_in_use(esp_dev->adapter,
+				  type == NL80211_IFTYPE_AP ? ESP_AP_IF : ESP_STA_IF))
+		return ERR_PTR(-EBUSY);
+
+	/* Roles are not tied to slots: use the first free one. */
+	for (esp_nw_if_num = 0; esp_nw_if_num < ESP_MAX_INTERFACE; esp_nw_if_num++)
+		if (!rcu_access_pointer(esp_dev->adapter->priv[esp_nw_if_num]))
+			break;
+	if (esp_nw_if_num >= ESP_MAX_INTERFACE) {
+		esp_err("no free interface slot\n");
+		return ERR_PTR(-EBUSY);
 	}
 
 	ndev = ALLOC_NETDEV(sizeof(struct esp_wifi_device), name, name_assign_type,
@@ -1024,10 +1124,9 @@ struct wireless_dev *esp_cfg80211_add_iface(struct wiphy *wiphy,
 	esp_wdev->esp_dev = esp_dev;
 	esp_wdev->ndev = ndev;
 	esp_wdev->adapter = esp_dev->adapter;
-	esp_wdev->adapter->priv[esp_nw_if_num] = esp_wdev;
+	esp_wdev->if_type = (type == NL80211_IFTYPE_AP) ? ESP_AP_IF : ESP_STA_IF;
+	esp_wdev->if_num = esp_nw_if_num;
 	esp_wdev->tx_pwr = mbm_to_esp_pwr(MAX_TX_POWER_MBM);
-	esp_verbose("Updated priv[%u] to %px\n",
-                esp_nw_if_num, esp_wdev->adapter->priv[esp_nw_if_num]);
 	dev_net_set(ndev, wiphy_net(wiphy));
 	SET_NETDEV_DEV(ndev, wiphy_dev(esp_wdev->wdev.wiphy));
 	esp_wdev->wdev.netdev = ndev;
@@ -1038,6 +1137,13 @@ struct wireless_dev *esp_cfg80211_add_iface(struct wiphy *wiphy,
 	esp_mlme_init(esp_wdev);
 	esp_wdev->stop_data = 1;
 	esp_wdev->port_open = 0;
+
+	/* Publish only now: a reader that finds the slot sees the role, the
+	 * locks and the MLME state already set up (rcu_assign_pointer() orders
+	 * the stores above before the pointer). */
+	rcu_assign_pointer(esp_wdev->adapter->priv[esp_nw_if_num], esp_wdev);
+	esp_verbose("Updated priv[%u] to %px\n",
+		    esp_nw_if_num, esp_priv_slot_locked(esp_wdev->adapter, esp_nw_if_num));
 
 #ifdef TODO
 	if (cmd_update_fw_time(esp_wdev))
@@ -1053,6 +1159,20 @@ struct wireless_dev *esp_cfg80211_add_iface(struct wiphy *wiphy,
 		goto free_and_return;
 
 	ETH_HW_ADDR_SET(ndev, esp_wdev->mac_address);
+	esp_dbg("Configured %s (if_type=%d, if_num=%d) with MAC " MACSTR "\n",
+		 ndev->name, esp_wdev->if_type, esp_nw_if_num, MAC2STR(esp_wdev->mac_address));
+
+	/* Send the netdev's MAC: CMD_GET_MAC returns the factory MAC, not the one the library holds. */
+	if (esp_wdev->if_type == ESP_AP_IF) {
+		u8 mac[ETH_ALEN];
+		int mac_ret;
+
+		ether_addr_copy(mac, esp_wdev->mac_address);
+		mac_ret = cmd_set_mac(esp_wdev, mac);
+		if (mac_ret)
+			esp_warn("%s: cannot set the SoftAP MAC " MACSTR " in the firmware: %d\n",
+				 ndev->name, MAC2STR(mac), mac_ret);
+	}
 
 	esp_init_priv(ndev);
 
@@ -1068,8 +1188,9 @@ struct wireless_dev *esp_cfg80211_add_iface(struct wiphy *wiphy,
 free_and_return:
 	if (fw_initialized)
 		cmd_deinit_interface(esp_wdev);
-	if (esp_wdev->adapter->priv[esp_nw_if_num] == esp_wdev)
-		esp_wdev->adapter->priv[esp_nw_if_num] = NULL;
+	if (esp_priv_slot_locked(esp_wdev->adapter, esp_nw_if_num) == esp_wdev)
+		rcu_assign_pointer(esp_wdev->adapter->priv[esp_nw_if_num], NULL);
+	synchronize_rcu();
 	esp_mlme_cancel(esp_wdev);
 	esp_rx_gro_destroy(esp_wdev);
 	dev_net_set(ndev, NULL);
@@ -1080,7 +1201,7 @@ free_and_return:
 int esp_cfg80211_register_iface(struct esp_wifi_device *priv)
 {
 	struct net_device *ndev;
-	int ret;
+	int ret = 0;
 
 	if (!priv || !priv->ndev)
 		return -EINVAL;
@@ -1095,7 +1216,14 @@ int esp_cfg80211_register_iface(struct esp_wifi_device *priv)
 	ret = register_inetaddr_notifier(&priv->nb);
 	if (ret)
 		return ret;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
+	if (priv->wdev.wiphy && priv->wdev.wiphy->registered)
+		ret = cfg80211_register_netdevice(ndev);
+	else
+		ret = register_netdevice(ndev);
+#else
 	ret = register_netdevice(ndev);
+#endif
 	if (ret) {
 		unregister_inetaddr_notifier(&priv->nb);
 		return ret;
@@ -1132,6 +1260,63 @@ static bool esp_cfg80211_is_monitor_dev(const struct net_device *ndev)
 		ndev->ieee80211_ptr->iftype == NL80211_IFTYPE_MONITOR;
 }
 
+/* Move the firmware role of a netdev. Returns 0 with the new role held,
+ * or an error with the old role restored. */
+static int esp_convert_fw_role(struct esp_wifi_device *priv,
+			       enum ESP_INTERFACE_TYPE esp_if_type)
+{
+	struct esp_adapter *adapter = priv->adapter;
+	struct net_device *dev = priv->ndev;
+	u8 old_if_type = priv->if_type;
+	int ret;
+
+	/* Converting a role tears down and rebuilds firmware state. With
+	 * monitor capture active the firmware would rebuild the shared
+	 * radio mid-conversion, so keep the two operations apart. */
+	if (adapter && adapter->monitor_up) {
+		esp_info("%s: cannot change mode while a monitor interface is up\n",
+			 dev->name);
+		return -EBUSY;
+	}
+
+	/* The firmware only holds a role for this netdev while it is
+	 * initialised (up). When it is down there is nothing to move:
+	 * ndo_open will initialise the new role. */
+	if (!test_bit(ESP_INTERFACE_INITIALIZED, &priv->priv_flags))
+		return 0;
+
+	/* New role first so one role is always held and Wi-Fi is
+	 * never stopped mid-conversion. */
+	ret = cmd_init_interface_role(priv, esp_if_type);
+	if (ret) {
+		esp_err("%s: conversion init (role %d) failed: %d\n",
+			dev->name, esp_if_type, ret);
+		return ret;
+	}
+	ret = cmd_deinit_interface_role(priv, old_if_type);
+	if (ret) {
+		esp_err("%s: conversion deinit (role %d) failed: %d\n",
+			dev->name, old_if_type, ret);
+		(void)cmd_deinit_interface_role(priv, esp_if_type);
+		return ret;
+	}
+	ret = cmd_set_mode(priv, esp_get_mode_from_iface_type(esp_if_type));
+	if (ret) {
+		/* cfg80211 keeps the old type on error: restore the
+		 * old role in the firmware to match. */
+		esp_err("%s: conversion set_mode failed: %d, rolling back\n",
+			dev->name, ret);
+		if (cmd_init_interface_role(priv, old_if_type) ||
+		    cmd_deinit_interface_role(priv, esp_if_type)) {
+			esp_err("%s: conversion rollback failed, scheduling recovery\n",
+				dev->name);
+			esp_schedule_fw_reset_recovery(adapter);
+			esp_request_firmware_restart(adapter);
+		}
+	}
+	return ret;
+}
+
 static int esp_cfg80211_change_iface(struct wiphy *wiphy,
 					struct net_device *dev,
 					enum nl80211_iftype type,
@@ -1156,6 +1341,8 @@ static int esp_cfg80211_change_iface(struct wiphy *wiphy,
 		esp_err("empty priv\n");
 		return -EINVAL;
 	}
+	if (test_bit(ESP_IFACES_REMOVING, &priv->adapter->state_flags))
+		return -ENODEV;
 
 	esp_if_type = esp_nl_mode_to_esp_iface(type);
 	esp_info("current iface type=%d new iface type=%d\n", priv->if_type, esp_if_type);
@@ -1169,15 +1356,41 @@ static int esp_cfg80211_change_iface(struct wiphy *wiphy,
 		return 0;
 	}
 
-	ret = cmd_set_mode(priv, esp_get_mode_from_iface_type(esp_if_type));
+	if (priv->adapter &&
+	    test_bit(ESP_CLEANUP_IN_PROGRESS, &priv->adapter->state_flags))
+		return -ESHUTDOWN;
 
-	if (ret == 0) {
-		priv->if_type = esp_if_type;
-		priv->wdev.iftype = type;
-		/* update Mac address of interface */
-		cmd_get_mac(priv);
-		ETH_HW_ADDR_SET(dev, priv->mac_address/*mac_addr->sa_data*/);
+	/* Roles are not tied to a netdev slot. The target role may be held by
+	 * another netdev (the radio supports one STA and one AP). */
+	if (esp_get_priv_by_type(priv->adapter, esp_if_type)) {
+		if (priv->if_type == ESP_AP_IF && esp_if_type == ESP_STA_IF) {
+			/* The firmware has one STA role and it is taken, so the AP netdev keeps its role:
+			 * return an error (success without setting wdev->iftype trips a WARN_ON).
+			 * -EBUSY if stop_ap failed and the AP still runs. */
+			esp_info("AP interface %s: cannot become station, STA role in use\n",
+				 dev->name);
+			return READ_ONCE(priv->channel) ? -EBUSY : -EOPNOTSUPP;
+		}
+		esp_info("%s: cannot switch to mode %d, that role is already in use\n",
+			 dev->name, type);
+		return -EOPNOTSUPP;
 	}
+
+	ret = esp_convert_fw_role(priv, esp_if_type);
+	if (ret)
+		return ret;
+
+	/* This netdev's scan, MLME wait, and CSA belong to the old
+	 * role. The chip mode command does not cancel them. */
+	esp_scan_abort_or_disarm(priv);
+	esp_mlme_timeout_clear_waits(priv);
+	esp_cancel_csa(priv);
+	esp_free_cached_ap_ies(priv);
+	priv->if_type = esp_if_type;
+	priv->wdev.iftype = type;
+	/* update Mac address of interface */
+	cmd_get_mac(priv);
+	ETH_HW_ADDR_SET(dev, priv->mac_address/*mac_addr->sa_data*/);
 
 	esp_info("wdev iftype=%d, ret=%d\n", priv->wdev.iftype, ret);
 
@@ -1966,7 +2179,7 @@ static struct esp_wifi_device *esp_tx_power_carrier(struct esp_adapter *adapter)
 	int i;
 
 	for (i = 0; i < ESP_MAX_INTERFACE; i++) {
-		priv = esp_priv_slot(adapter, i);
+		priv = esp_priv_slot_locked(adapter, i);
 		if (priv && priv->ndev &&
 		    (priv->if_type == ESP_STA_IF || priv->if_type == ESP_AP_IF) &&
 		    test_bit(ESP_INTERFACE_INITIALIZED, &priv->priv_flags))
@@ -3264,7 +3477,7 @@ static void esp_reg_apply_worker(struct work_struct *work)
 		if (!esp_data_session_ready(adapter))
 			return;
 
-		priv = esp_get_control_priv(adapter);
+		priv = esp_get_control_priv_worker(adapter);
 		if (!priv || !test_bit(ESP_NETWORK_UP, &priv->priv_flags))
 			return;
 
@@ -3652,7 +3865,7 @@ int esp_mark_scan_done_and_disconnect(struct esp_wifi_device *priv, uint8_t loca
 		int i;
 
 		for (i = 0; i < ESP_MAX_INTERFACE; i++) {
-			struct esp_wifi_device *other = esp_priv_slot(priv->adapter, i);
+			struct esp_wifi_device *other = esp_priv_slot_worker(priv->adapter, i);
 
 			if (other && other != priv)
 				esp_mark_scan_done_for_wdev(other, &priv->wdev, true);

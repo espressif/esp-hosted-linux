@@ -3127,6 +3127,12 @@ static int esp_set_mac_address(struct net_device *ndev, void *data)
 	if (!priv || !priv->adapter)
 		return -EINVAL;
 
+	/* A new MAC restarts the interface in the library: accept it only while the netdev is down. */
+	if (netif_running(ndev)) {
+		esp_adapter_info(priv->adapter, "MAC change refused: %s is up\n", ndev->name);
+		return -EBUSY;
+	}
+
 	esp_adapter_info(priv->adapter, "Setting MAC address to " MACSTR "\n",
 			 MAC2STR(sa->sa_data));
 	ret = cmd_set_mac(priv, sa->sa_data);
@@ -3229,6 +3235,9 @@ void esp_init_priv(struct net_device *ndev)
 static int esp_add_network_ifaces(struct esp_adapter *adapter)
 {
 	struct wireless_dev *wdev = NULL;
+	enum nl80211_iftype type;
+	bool restored = false;
+	int i;
 
 	if (!adapter) {
 		esp_info("adapter not yet init\n");
@@ -3236,7 +3245,31 @@ static int esp_add_network_ifaces(struct esp_adapter *adapter)
 	}
 
 	rtnl_lock();
-	wdev = esp_cfg80211_add_iface(adapter->wiphy, "wlan%d", 1, NL80211_IFTYPE_STATION, NULL);
+	/* After a firmware restart, recreate the netdevs that were there (same
+	 * names and roles) so hostapd can be started on the SoftAP netdev again.
+	 * Otherwise only wlan0 (station role) exists by default; an AP netdev is
+	 * created on demand or wlan0 is converted. One STA and one AP at a time. */
+	for (i = 0; i < ESP_MAX_INTERFACE; i++) {
+		if (!adapter->saved_ifaces[i].used)
+			continue;
+		restored = true;
+		type = adapter->saved_ifaces[i].if_type == ESP_AP_IF ?
+		       NL80211_IFTYPE_AP : NL80211_IFTYPE_STATION;
+		wdev = esp_cfg80211_add_iface(adapter->wiphy, adapter->saved_ifaces[i].name,
+					      NET_NAME_USER, type, NULL);
+		/* The saved name may be taken by now: take any free one. */
+		if (!wdev || IS_ERR(wdev))
+			wdev = esp_cfg80211_add_iface(adapter->wiphy, "wlan%d", NET_NAME_ENUM,
+						      type, NULL);
+		if (!wdev || IS_ERR(wdev)) {
+			esp_warn("cannot restore %s after the firmware restart\n",
+				 adapter->saved_ifaces[i].name);
+			wdev = NULL;
+		}
+		adapter->saved_ifaces[i].used = false;
+	}
+	if (!restored)
+		wdev = esp_cfg80211_add_iface(adapter->wiphy, "wlan%d", 1, NL80211_IFTYPE_STATION, NULL);
 	rtnl_unlock();
 
 	if (IS_ERR(wdev))
@@ -3255,13 +3288,24 @@ static int esp_publish_network_ifaces(struct esp_adapter *adapter)
 		return -EINVAL;
 
 	rtnl_lock();
+	/* cfg80211_register_netdevice() asserts that the wiphy lock is held;
+	 * nl80211 holds it when it adds an interface, but this path does not
+	 * come from nl80211. */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
+	if (adapter->wiphy)
+		wiphy_lock(adapter->wiphy);
+#endif
 	for (iface_idx = 0; iface_idx < ESP_MAX_INTERFACE; iface_idx++) {
-		if (!esp_priv_slot(adapter, iface_idx))
+		if (!esp_priv_slot_locked(adapter, iface_idx))
 			continue;
-		ret = esp_cfg80211_register_iface(esp_priv_slot(adapter, iface_idx));
+		ret = esp_cfg80211_register_iface(esp_priv_slot_locked(adapter, iface_idx));
 		if (ret)
 			break;
 	}
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
+	if (adapter->wiphy)
+		wiphy_unlock(adapter->wiphy);
+#endif
 	rtnl_unlock();
 	return ret;
 }
@@ -3298,6 +3342,8 @@ static int esp_add_card(struct esp_adapter *adapter)
 			goto rollback_commands;
 	}
 
+	/* The interfaces are ours again; cfg80211 may add and delete them. */
+	clear_bit(ESP_IFACES_REMOVING, &adapter->state_flags);
 	ret = esp_add_network_ifaces(adapter);
 	if (ret)
 		goto rollback_wiphy;
@@ -3320,12 +3366,13 @@ static int esp_remove_network_ifaces(struct esp_adapter *adapter)
 	struct esp_wifi_device *priv = NULL;
 
 	for (iface_idx = 0; iface_idx < ESP_MAX_INTERFACE; iface_idx++) {
-		priv = adapter->priv[iface_idx];
+		priv = esp_priv_slot_locked(adapter, iface_idx);
 		if (!priv)
 			continue;
 		if (!test_bit(ESP_NETWORK_UP, &priv->priv_flags)) {
 			ndev = priv->ndev;
-			adapter->priv[iface_idx] = NULL;
+			rcu_assign_pointer(adapter->priv[iface_idx], NULL);
+			synchronize_rcu();
 			esp_mlme_cancel(priv);
 			esp_csa_work_cancel_unlocked(priv, adapter->wiphy);
 			if (ndev) {
@@ -3337,6 +3384,9 @@ static int esp_remove_network_ifaces(struct esp_adapter *adapter)
 		}
 
 		ndev = priv->ndev;
+		/* Unpublish before anything is freed or unregistered. */
+		rcu_assign_pointer(adapter->priv[iface_idx], NULL);
+		synchronize_rcu();
 		esp_mlme_cancel(priv);
 		esp_csa_work_cancel_unlocked(priv, adapter->wiphy);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
@@ -3354,7 +3404,6 @@ static int esp_remove_network_ifaces(struct esp_adapter *adapter)
 			ndev = NULL;
 		}
 #endif
-		adapter->priv[iface_idx] = NULL;
 	}
 
 	return 0;
@@ -3395,13 +3444,34 @@ static int esp_stop_network_ifaces(struct esp_adapter *adapter)
 	uint8_t iface_idx = 0;
 
 	for (iface_idx = 0; iface_idx < ESP_MAX_INTERFACE; iface_idx++)
-		stop_network_iface(esp_priv_slot(adapter, iface_idx));
+		stop_network_iface(esp_priv_slot_locked(adapter, iface_idx));
 
 	rtnl_lock();
 	if (adapter->wiphy)
 		cfg80211_shutdown_all_interfaces(adapter->wiphy);
 	rtnl_unlock();
 	return 0;
+}
+
+static void esp_save_network_ifaces(struct esp_adapter *adapter)
+{
+	struct esp_wifi_device *priv;
+	bool any = false;
+	int i;
+
+	for (i = 0; i < ESP_MAX_INTERFACE && !any; i++)
+		any = !!esp_priv_slot_locked(adapter, i);
+	if (!any)
+		return;
+
+	for (i = 0; i < ESP_MAX_INTERFACE; i++) {
+		priv = esp_priv_slot_locked(adapter, i);
+		adapter->saved_ifaces[i].used = priv && priv->ndev;
+		if (!adapter->saved_ifaces[i].used)
+			continue;
+		adapter->saved_ifaces[i].if_type = priv->if_type;
+		strscpy(adapter->saved_ifaces[i].name, priv->ndev->name, IFNAMSIZ);
+	}
 }
 
 int esp_remove_card(struct esp_adapter *adapter, bool notify_fw)
@@ -3418,8 +3488,25 @@ int esp_remove_card(struct esp_adapter *adapter, bool notify_fw)
 		!test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags) &&
 		!test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags);
 
+	/* The slot walks below and the netdev frees run without RTNL, but
+	 * cfg80211 add/del/change_iface run with it and edit priv[]. Set the
+	 * flag so they refuse from now on, then take and drop RTNL once: a
+	 * call already inside has finished when that returns, and a later one
+	 * sees the flag. Holding RTNL over the walks instead would block all
+	 * networking while they wait for firmware replies. */
+	set_bit(ESP_IFACES_REMOVING, &adapter->state_flags);
 	esp_cmd_abort_waiters(adapter);
+	rtnl_lock();
+	rtnl_unlock();
 	esp_cancel_endpoint_control_work(adapter);
+
+	/* A firmware restart brings the netdevs back as they were. Keep an
+	 * earlier snapshot if the restart already removed them and has not
+	 * recreated them yet. */
+	if (!notify_fw &&
+	    !test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags) &&
+	    !test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags))
+		esp_save_network_ifaces(adapter);
 
 	if (!notify_fw)
 		set_bit(ESP_SKIP_FW_DEINIT, &adapter->state_flags);
@@ -3455,7 +3542,7 @@ struct esp_wifi_device *get_priv_from_payload_header(struct esp_adapter *adapter
 		return NULL;
 
 	/* Match by role: wlan0 may carry the AP role (legacy single-netdev). */
-	priv = esp_get_priv_by_type(adapter, header->if_type);
+	priv = esp_get_priv_by_type_worker(adapter, header->if_type);
 	return priv;
 }
 
@@ -4139,7 +4226,7 @@ static void update_mac_filter(struct work_struct *work)
 
 	/* The multicast wake filter belongs to the station. The first occupied
 	 * slot can hold the SoftAP, whose list must not be sent. */
-	priv = esp_get_priv_by_type(adapter, ESP_STA_IF);
+	priv = esp_get_priv_by_type_worker(adapter, ESP_STA_IF);
 	if (!priv)
 		return;
 	ndev = priv->ndev;
@@ -4605,7 +4692,12 @@ void esp_prepare_adapter_for_remove(struct esp_adapter *adapter)
 	 * UNLOADING is already visible; join any admitted physical controls
 	 * before using the bus for the final firmware deinit.
 	 */
+	/* This function walks priv[] below; fence cfg80211 add/del/change_iface
+	 * off exactly as esp_remove_card() does. */
+	set_bit(ESP_IFACES_REMOVING, &adapter->state_flags);
 	esp_cmd_abort_waiters(adapter);
+	rtnl_lock();
+	rtnl_unlock();
 	down_write(&adapter->binding_sem);
 	up_write(&adapter->binding_sem);
 	esp_stop_adapter_control_work(adapter);
@@ -4624,7 +4716,7 @@ void esp_prepare_adapter_for_remove(struct esp_adapter *adapter)
 		set_bit(ESP_ALLOW_DEINIT, &adapter->state_flags);
 
 	for (iface_idx = 0; iface_idx < ESP_MAX_INTERFACE; iface_idx++) {
-		priv = esp_priv_slot(adapter, iface_idx);
+		priv = esp_priv_slot_locked(adapter, iface_idx);
 		if (!priv || !test_bit(ESP_INTERFACE_INITIALIZED, &priv->priv_flags))
 			continue;
 		if (can_deinit_fw && cmd_deinit_interface(priv))
