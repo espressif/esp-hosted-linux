@@ -1190,6 +1190,18 @@ static int esp_cfg80211_scan(struct wiphy *wiphy,
 		return -EINVAL;
 	}
 
+	if (priv->if_type == ESP_AP_IF || request->wdev->iftype == NL80211_IFTYPE_AP) {
+		/* Route AP-side scans through the STA VIF; scan on the AP netdev if it is down or absent. */
+		struct esp_wifi_device *sta = priv->adapter ?
+			esp_get_priv_by_type(priv->adapter, ESP_STA_IF) : NULL;
+
+		if (sta && test_bit(ESP_INTERFACE_INITIALIZED, &sta->priv_flags) &&
+		    test_bit(ESP_NETWORK_UP, &sta->priv_flags)) {
+			priv = sta;
+		}
+	}
+
+
 	return cmd_scan_request(priv, request);
 }
 
@@ -3232,6 +3244,21 @@ int esp_mark_scan_done_and_disconnect(struct esp_wifi_device *priv, uint8_t loca
 
 	if (!priv)
 		return -EINVAL;
+
+	/* Finish any scan this netdev owns before it goes down. Also cancels the watchdog. */
+	ESP_MARK_SCAN_DONE(priv, true);
+
+	/* Finish a scan cfg80211 holds for this wdev but another netdev stores. */
+	if (priv->adapter) {
+		int i;
+
+		for (i = 0; i < ESP_MAX_INTERFACE; i++) {
+			struct esp_wifi_device *other = esp_priv_slot(priv->adapter, i);
+
+			if (other && other != priv)
+				esp_mark_scan_done_for_wdev(other, &priv->wdev, true);
+		}
+	}
 
 	if (priv->wdev.iftype != NL80211_IFTYPE_STATION)
 		return 0;

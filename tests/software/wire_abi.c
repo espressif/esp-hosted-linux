@@ -21,9 +21,11 @@ _Static_assert(ESP_MAX_OFFSET_SIZE == 16, "maximum DMA padding changed");
 _Static_assert(MAX_PRIORITY_QUEUES == 3, "wire priority count changed");
 _Static_assert(offsetof(struct scan_request, ie_len) == 50,
                "scan IE length no longer occupies the reserved wire bytes");
-_Static_assert(offsetof(struct scan_request, ie) == 52,
+_Static_assert(offsetof(struct scan_request, chan_bitmap_2g) == 52, "scan channel bitmap moved");
+_Static_assert(offsetof(struct scan_request, chan_bitmap_5g) == 54, "scan channel bitmap moved");
+_Static_assert(offsetof(struct scan_request, ie) == 58,
                "scan request wire prefix changed");
-_Static_assert(sizeof(struct scan_request) == 52,
+_Static_assert(sizeof(struct scan_request) == 58,
                "scan request wire prefix size changed");
 _Static_assert(ESP_SCAN_IE_MAX_LEN == 512, "scan IE ABI limit changed");
 

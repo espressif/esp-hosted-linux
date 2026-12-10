@@ -824,8 +824,7 @@ void esp_mlme_cancel(struct esp_wifi_device *priv)
 
 	esp_wifi_clear_assoc_pending(priv);
 	esp_wifi_clear_auth_pending(priv);
-	if (priv->scan_in_progress || priv->request)
-		ESP_MARK_SCAN_DONE(priv, true);
+	esp_scan_abort_or_disarm(priv);
 }
 
 static int handle_mgmt_tx_done(struct esp_wifi_device *priv,
@@ -3503,7 +3502,7 @@ int internal_scan_request(struct esp_wifi_device *priv, char *ssid,
 
 	cmd_len = sizeof(struct scan_request);
 
-	cmd_node = prepare_command_request(priv->adapter, CMD_SCAN_REQUEST, cmd_len);
+	cmd_node = prepare_command_request_for_if(priv->adapter, priv->if_type, CMD_SCAN_REQUEST, cmd_len);
 
 	if (IS_ERR_OR_NULL(cmd_node))
 		return cmd_prepare_err(cmd_node);
@@ -3548,6 +3547,58 @@ int internal_scan_request(struct esp_wifi_device *priv, char *ssid,
 	return ret;
 }
 
+/* Bit of a 5 GHz channel in wifi_scan_channel_bitmap_t.ghz_5_channels
+ * (wifi_5g_channel_bit_t: 36 is bit 1 ... 177 is bit 28), 0 if unknown. */
+static unsigned int esp_scan_5g_channel_bit(u8 chan)
+{
+	static const u8 chans[] = {
+		36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120,
+		124, 128, 132, 136, 140, 144, 149, 153, 157, 161, 165, 169,
+		173, 177,
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(chans); i++)
+		if (chans[i] == chan)
+			return i + 1;
+	return 0;
+}
+
+/* Convert the scan request channels to the firmware bitmap; fail on a channel with no bit. */
+static int esp_scan_channels_to_bitmap(const struct cfg80211_scan_request *request,
+				       u16 *bm_2g, u32 *bm_5g)
+{
+	u16 b2 = 0;
+	u32 b5 = 0;
+	unsigned int bit;
+	u32 i;
+
+	for (i = 0; i < request->n_channels; i++) {
+		struct ieee80211_channel *chan = request->channels[i];
+
+		if (!chan)
+			return -EINVAL;
+		if (chan->band == NL80211_BAND_2GHZ &&
+		    chan->hw_value >= 1 && chan->hw_value <= 14) {
+			b2 |= BIT(chan->hw_value);
+		} else if (chan->band == NL80211_BAND_5GHZ &&
+			   (bit = esp_scan_5g_channel_bit(chan->hw_value))) {
+			b5 |= BIT(bit);
+		} else {
+			esp_err("Scan channel %u (band %d) cannot be scanned by list\n",
+				chan->hw_value, chan->band);
+			return -EOPNOTSUPP;
+		}
+	}
+	if (!(b2 & ~BIT(0)))
+		b2 |= BIT(0);
+	if (!(b5 & ~BIT(0)))
+		b5 |= BIT(0);
+	*bm_2g = b2;
+	*bm_5g = b5;
+	return 0;
+}
+
 int cmd_scan_request(struct esp_wifi_device *priv, struct cfg80211_scan_request *request)
 {
 	size_t cmd_len;
@@ -3557,6 +3608,9 @@ int cmd_scan_request(struct esp_wifi_device *priv, struct cfg80211_scan_request 
 	int scan_eligible_channels = 0;
 	enum nl80211_band band;
 	int i;
+	unsigned int scan_timeout_ms = 15000;
+	u16 bitmap_2g = 0;
+	u32 bitmap_5g = 0;
 
 	if (!priv || !priv->adapter || !request) {
 		esp_err("Invalid argument\n");
@@ -3594,9 +3648,13 @@ int cmd_scan_request(struct esp_wifi_device *priv, struct cfg80211_scan_request 
 			}
 		}
 		if (scan_eligible_channels > 0 && request->n_channels < scan_eligible_channels) {
-			esp_err("Channel subset scan not supported (%u of %d scan-eligible channels)\n",
-				request->n_channels, scan_eligible_channels);
-			return -EOPNOTSUPP;
+			/* Scan only the requested channels (firmware channel bitmap). */
+			ret = esp_scan_channels_to_bitmap(request, &bitmap_2g, &bitmap_5g);
+			if (ret) {
+				esp_err("Channel subset scan refused (%u of %d channels): %d\n",
+					request->n_channels, scan_eligible_channels, ret);
+				return ret;
+			}
 		}
 	}
 
@@ -3614,7 +3672,7 @@ int cmd_scan_request(struct esp_wifi_device *priv, struct cfg80211_scan_request 
 				  request->ie_len, &cmd_len))
 		return -EOVERFLOW;
 
-	cmd_node = prepare_command_request(priv->adapter, CMD_SCAN_REQUEST, cmd_len);
+	cmd_node = prepare_command_request_for_if(priv->adapter, priv->if_type, CMD_SCAN_REQUEST, cmd_len);
 
 	if (IS_ERR_OR_NULL(cmd_node))
 		return cmd_prepare_err(cmd_node);
@@ -3628,7 +3686,7 @@ int cmd_scan_request(struct esp_wifi_device *priv, struct cfg80211_scan_request 
 	}
 
 #if LINUX_VERSION_CODE > KERNEL_VERSION(4, 8, 0)
-	scan_req->duration = request->duration;
+	scan_req->duration = esp_wire_cpu_to_le16(request->duration);
 #endif
 #if LINUX_VERSION_CODE > KERNEL_VERSION(4, 7, 0)
 	memcpy(scan_req->bssid, request->bssid, MAC_ADDR_LEN);
@@ -3638,6 +3696,8 @@ int cmd_scan_request(struct esp_wifi_device *priv, struct cfg80211_scan_request 
 		scan_req->channel = request->channels[0]->hw_value;
 	else
 		scan_req->channel = 0;
+	scan_req->chan_bitmap_2g = esp_wire_cpu_to_le16(bitmap_2g);
+	scan_req->chan_bitmap_5g = esp_wire_cpu_to_le32(bitmap_5g);
 
 	scan_req->ie_len = esp_wire_cpu_to_le16((u16)request->ie_len);
 	if (request->ie_len)
@@ -3645,17 +3705,35 @@ int cmd_scan_request(struct esp_wifi_device *priv, struct cfg80211_scan_request 
 
 	priv->scan_in_progress = true;
 	priv->request = request;
+	/* Arm before the wait. SCAN_DONE can arrive as soon as the command
+	 * is accepted; arming afterwards re-queues a timer that completion
+	 * already cancelled. mod replaces any leftover deadline. */
+#if LINUX_VERSION_CODE > KERNEL_VERSION(4, 8, 0)
+	if (request->duration) {
+		unsigned int dwell_ms = ((unsigned int)request->duration * 1024) / 1000;
+		unsigned int chans = request->n_channels ? request->n_channels : 38;
+		unsigned int est_ms = chans * (dwell_ms + 60) + 5000;
+		if (est_ms > scan_timeout_ms)
+			scan_timeout_ms = est_ms;
+	}
+#endif
+	mod_delayed_work(system_wq, &priv->scan_timeout_work,
+			 msecs_to_jiffies(scan_timeout_ms));
 
 	queue_cmd_node(priv->adapter, cmd_node, ESP_CMD_DFLT_PRIO);
 
 	ret = wait_and_decode_cmd_resp(priv, cmd_node);
 	if (ret) {
+		cancel_delayed_work(&priv->scan_timeout_work);
 		priv->scan_in_progress = false;
 		priv->request = NULL;
 		return ret;
 	}
 
-	schedule_delayed_work(&priv->scan_timeout_work, msecs_to_jiffies(15000));
+	/* Completion may have cleared the scan and cancelled the timer
+	 * while this thread was still in the command wait. */
+	if (!priv->scan_in_progress && !priv->request)
+		cancel_delayed_work(&priv->scan_timeout_work);
 	return 0;
 }
 

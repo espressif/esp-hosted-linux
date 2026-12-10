@@ -385,8 +385,13 @@ struct scan_request {
 	uint16_t   duration;
 	char       ssid[MAX_SSID_LEN+1];
 	uint8_t    channel;
-	/* Reuses the two reserved bytes so the fixed wire prefix stays unchanged. */
+	/* Length of ie[]. Takes the two former reserved bytes. */
 	uint16_t   ie_len;
+	/* Channel list for a multi-channel scan (channel == 0), same layout as
+	 * wifi_scan_channel_bitmap_t. Both zero: scan all channels. */
+	uint16_t   chan_bitmap_2g;
+	uint32_t   chan_bitmap_5g;
+	/* Probe-request IEs of the host, ie_len bytes. Must stay last. */
 	uint8_t    ie[];
 } __packed;
 

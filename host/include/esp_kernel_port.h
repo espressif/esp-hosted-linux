@@ -137,6 +137,20 @@ enum ieee80211_privacy {
 #endif
 
 
+static inline void esp_complete_scan_req(struct cfg80211_scan_request *req,
+					 bool abort)
+{
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(4, 8, 0))
+	cfg80211_scan_done(req, abort);
+#else
+	struct cfg80211_scan_info info = {
+		.aborted = abort,
+	};
+
+	cfg80211_scan_done(req, &info);
+#endif
+}
+
 static inline struct cfg80211_scan_request *
 esp_mark_scan_done(struct esp_wifi_device *priv, bool abort)
 {
@@ -145,22 +159,48 @@ esp_mark_scan_done(struct esp_wifi_device *priv, bool abort)
 	if (!priv)
 		return NULL;
 
+	/* Drop a watchdog armed for this scan, including one left pending
+	 * after an earlier completion. Safe from the timeout handler itself. */
+	cancel_delayed_work(&priv->scan_timeout_work);
 	req = xchg(&priv->request, NULL);
 	priv->scan_in_progress = false;
-	if (req) {
-#if (LINUX_VERSION_CODE < KERNEL_VERSION(4, 8, 0))
-		cfg80211_scan_done(req, abort);
-#else
-		struct cfg80211_scan_info info = {
-			.aborted = abort,
-		};
-		cfg80211_scan_done(req, &info);
-#endif
-	}
+	if (req)
+		esp_complete_scan_req(req, abort);
 	return req;
 }
 
+/* Finish the scan on @priv only if cfg80211 filed it under @wdev. */
+static inline void esp_mark_scan_done_for_wdev(struct esp_wifi_device *priv,
+					       struct wireless_dev *wdev,
+					       bool abort)
+{
+	struct cfg80211_scan_request *req;
+
+	if (!priv || !wdev)
+		return;
+
+	req = READ_ONCE(priv->request);
+	if (!req || req->wdev != wdev)
+		return;
+	/* Lose the race against the scan-done event, never complete twice. */
+	if (cmpxchg(&priv->request, req, NULL) != req)
+		return;
+
+	cancel_delayed_work(&priv->scan_timeout_work);
+	priv->scan_in_progress = false;
+	esp_complete_scan_req(req, abort);
+}
+
 #define ESP_MARK_SCAN_DONE(PrIv, abort) esp_mark_scan_done(PrIv, abort)
+
+/* Abort a scan that is still pending, otherwise just disarm its timeout. */
+static inline void esp_scan_abort_or_disarm(struct esp_wifi_device *priv)
+{
+	if (priv->scan_in_progress || priv->request)
+		ESP_MARK_SCAN_DONE(priv, true);
+	else
+		cancel_delayed_work(&priv->scan_timeout_work);
+}
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 13, 0)
 static inline void *skb_put_data(struct sk_buff *skb, const void *data,

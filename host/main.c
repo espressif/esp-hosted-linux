@@ -3366,6 +3366,7 @@ static int stop_network_iface(struct esp_wifi_device *priv)
 
 	esp_mlme_timeout_clear_waits(priv);
 	if (!test_bit(ESP_NETWORK_UP, &priv->priv_flags)) {
+		esp_scan_abort_or_disarm(priv);
 		if (test_bit(ESP_INTERFACE_INITIALIZED, &priv->priv_flags) &&
 		    priv->adapter &&
 		    !test_bit(ESP_SKIP_FW_DEINIT, &priv->adapter->state_flags))
