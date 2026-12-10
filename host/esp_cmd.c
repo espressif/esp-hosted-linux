@@ -1849,7 +1849,7 @@ static struct command_node *prepare_command_request(struct esp_adapter *adapter,
 	if (esp_cmd_adapter_owned(cmd_code))
 		return prepare_command_request_for_if(adapter, ESP_STA_IF, cmd_code, len);
 
-	priv = adapter->priv[ESP_STA_NW_IF];
+	priv = esp_get_control_priv(adapter);
 	if (!priv) {
 		esp_err("No command interface context\n");
 		return ERR_PTR(-ENODEV);
@@ -3400,7 +3400,7 @@ int cmd_monitor_config(struct esp_adapter *adapter, bool enable, u8 channel)
 	if (!adapter)
 		return -EINVAL;
 
-	control_priv = adapter->priv[ESP_STA_NW_IF];
+	control_priv = esp_get_control_priv(adapter);
 	if (!control_priv)
 		return -ENODEV;
 
@@ -3983,7 +3983,7 @@ int esp_cfg_cleanup(struct esp_adapter *adapter)
 	uint8_t iface_idx = 0;
 
 	for (iface_idx = 0; iface_idx < ESP_MAX_INTERFACE; iface_idx++) {
-		priv = adapter->priv[iface_idx];
+		priv = esp_priv_slot(adapter, iface_idx);
 		if (!priv)
 			continue;
 

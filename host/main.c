@@ -3252,9 +3252,9 @@ static int esp_publish_network_ifaces(struct esp_adapter *adapter)
 
 	rtnl_lock();
 	for (iface_idx = 0; iface_idx < ESP_MAX_INTERFACE; iface_idx++) {
-		if (!adapter->priv[iface_idx])
+		if (!esp_priv_slot(adapter, iface_idx))
 			continue;
-		ret = esp_cfg80211_register_iface(adapter->priv[iface_idx]);
+		ret = esp_cfg80211_register_iface(esp_priv_slot(adapter, iface_idx));
 		if (ret)
 			break;
 	}
@@ -3385,7 +3385,7 @@ static int esp_stop_network_ifaces(struct esp_adapter *adapter)
 	uint8_t iface_idx = 0;
 
 	for (iface_idx = 0; iface_idx < ESP_MAX_INTERFACE; iface_idx++)
-		stop_network_iface(adapter->priv[iface_idx]);
+		stop_network_iface(esp_priv_slot(adapter, iface_idx));
 
 	rtnl_lock();
 	if (adapter->wiphy)
@@ -3437,24 +3437,16 @@ struct esp_wifi_device *get_priv_from_payload_header(struct esp_adapter *adapter
 						      struct esp_payload_header *header)
 {
 	struct esp_wifi_device *priv = NULL;
-	u8 i = 0;
 
 	if (!adapter || !header)
 		return NULL;
 
-	for (i = 0; i < ESP_MAX_INTERFACE; i++) {
-		priv = adapter->priv[i];
-		if (!priv) {
-			esp_err("dropping pkt, driver not initialized\n");
-			continue;
-		}
-		if (priv->if_num == header->if_num &&
-		    priv->if_type == header->if_type)
-			return priv;
-		esp_err("dropping pkt, priv iftype=%d ifnum=%d, header iftype=%d ifnum=%d\n",
-			priv->if_type, priv->if_num, header->if_type, header->if_num);
-	}
-	return NULL;
+	if (header->if_type != ESP_STA_IF && header->if_type != ESP_AP_IF)
+		return NULL;
+
+	/* Match by role: wlan0 may carry the AP role (legacy single-netdev). */
+	priv = esp_get_priv_by_type(adapter, header->if_type);
+	return priv;
 }
 
 static bool esp_bootup_event_structurally_valid(struct sk_buff *skb)
@@ -4102,7 +4094,9 @@ static void update_mac_filter(struct work_struct *work)
 	    test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags))
 		return;
 
-	priv = adapter->priv[0];
+	/* The multicast wake filter belongs to the station. The first occupied
+	 * slot can hold the SoftAP, whose list must not be sent. */
+	priv = esp_get_priv_by_type(adapter, ESP_STA_IF);
 	if (!priv)
 		return;
 	ndev = priv->ndev;
@@ -4587,7 +4581,7 @@ void esp_prepare_adapter_for_remove(struct esp_adapter *adapter)
 		set_bit(ESP_ALLOW_DEINIT, &adapter->state_flags);
 
 	for (iface_idx = 0; iface_idx < ESP_MAX_INTERFACE; iface_idx++) {
-		priv = adapter->priv[iface_idx];
+		priv = esp_priv_slot(adapter, iface_idx);
 		if (!priv || !test_bit(ESP_INTERFACE_INITIALIZED, &priv->priv_flags))
 			continue;
 		if (can_deinit_fw && cmd_deinit_interface(priv))

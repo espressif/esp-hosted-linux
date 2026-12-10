@@ -8,6 +8,7 @@
 #ifndef __esp__h_
 #define __esp__h_
 
+#include <linux/version.h>
 #include <linux/workqueue.h>
 #include <linux/wait.h>
 #include <linux/interrupt.h>
@@ -212,8 +213,13 @@ struct esp_adapter {
 	/* ESP_IF_TX_CAP_* of the bound endpoint, written by the backend. */
 	u32                     tx_caps;
 
-	/* Private for each interface */
-	struct esp_wifi_device  *priv[ESP_MAX_INTERFACE];
+	/* Private for each interface. Published with rcu_assign_pointer(), and
+	 * unpublished with synchronize_rcu() before the netdev is freed. Read
+	 * with esp_priv_slot(): under rcu_read_lock() if the caller can run
+	 * while an interface is deleted (TX wake), otherwise the caller holds
+	 * rtnl/the wiphy lock or is the netdev's own callback. The RX worker
+	 * can sleep, so it is drained with flush_workqueue() after unpublish. */
+	struct esp_wifi_device __rcu *priv[ESP_MAX_INTERFACE];
 	struct hci_dev          *hcidev;
 	struct esp_monitor_device *monitor;
 	bool                    monitor_present;
@@ -302,6 +308,9 @@ struct esp_adapter {
 	u32                     tx_aggr_size;
 };
 
+/* Reader of one priv[] slot. See the comment in struct esp_adapter. */
+#define esp_priv_slot(adapter, i)	rcu_dereference_check((adapter)->priv[i], 1)
+
 /* Call with fw_recovery_lock held; a reset callback must not adopt a
  * newer attempt simply because it ran late.
  */
@@ -371,6 +380,13 @@ struct esp_monitor_device {
 	struct net_device       *ndev;
 	struct esp_adapter      *adapter;
 };
+
+/* CSA events are delivered from a wiphy_work, which runs with the wiphy lock
+ * held. Below 6.7 the cfg80211 notifiers also need wdev->mtx, so the older
+ * kernels keep a delayed work that trylocks both. */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0)
+#define ESP_CSA_WIPHY_WORK
+#endif
 
 struct esp_wifi_device {
 	struct wireless_dev     wdev;
@@ -448,6 +464,32 @@ struct esp_wifi_device {
 	bool                    auth_awaiting_mlme;
 	bool                    disconnect_awaiting_mlme;
 	bool                    assoc_mlme_notified;
+	u8                      channel;
+#ifdef ESP_CSA_WIPHY_WORK
+	struct wiphy_work       csa_work;
+#else
+	struct delayed_work     csa_work;
+#endif
+	struct cfg80211_chan_def csa_chandef;
+	/* Firmware CSA events in arrival order, delivered by csa_work.
+	 * Protected by bss_lock. */
+	struct list_head        csa_events;
+	unsigned int            csa_events_len;
+	/* "started" was announced to cfg80211 and no completion has arrived. */
+	bool                    csa_started_notified;
+};
+
+/* More queued CSA events than this means the worker is not running. */
+#define ESP_CSA_EVENTS_MAX	16
+
+/* One CSA event from the firmware, queued for csa_work. */
+struct esp_csa_event {
+	struct list_head        list;
+	u8                      state;	/* ESP_CSA_EVENT_* */
+	u8                      count;
+	/* STARTED: the target. COMPLETE: where the AP is now.
+	 * CANCELLED: where the AP stayed. */
+	struct cfg80211_chan_def chandef;
 };
 
 /* A kernel without CONFIG_GRO_CELLS does not have these functions. */
@@ -481,4 +523,10 @@ struct esp_skb_cb {
 	u32                         cmd_generation;
 	u32                         boot_reset_epoch;
 };
+
+#ifdef ESP_CSA_WIPHY_WORK
+void esp_csa_work_handler(struct wiphy *wiphy, struct wiphy_work *work);
+#else
+void esp_csa_work_handler(struct work_struct *work);
+#endif
 #endif

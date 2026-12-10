@@ -292,7 +292,7 @@ static int esp_monitor_open(struct net_device *ndev)
 	 * but monitor commands themselves stay explicitly addressed to
 	 * ESP_MONITOR_IF on the wire.
 	 */
-	control_priv = adapter->priv[ESP_STA_NW_IF];
+	control_priv = esp_get_control_priv(adapter);
 	if (!control_priv)
 		return -ENODEV;
 	if (!test_bit(ESP_INTERFACE_INITIALIZED, &control_priv->priv_flags)) {
@@ -327,7 +327,7 @@ static bool esp_monitor_has_active_wlan_user(struct esp_adapter *adapter)
 	int i;
 
 	for (i = 0; i < ESP_MAX_INTERFACE; i++) {
-		priv = adapter->priv[i];
+		priv = esp_priv_slot(adapter, i);
 		if (priv && priv->ndev &&
 		    (priv->if_type == ESP_STA_IF || priv->if_type == ESP_AP_IF) &&
 		    netif_running(priv->ndev))
@@ -380,7 +380,7 @@ static int esp_monitor_stop(struct net_device *ndev)
 	 * If wlan0 was closed while monitor mode kept the firmware Wi-Fi
 	 * engine alive, stop it now that the last radio user is gone.
 	 */
-	control_priv = adapter->priv[ESP_STA_NW_IF];
+	control_priv = esp_get_control_priv(adapter);
 	if (!esp_monitor_has_active_wlan_user(adapter) && control_priv &&
 	    !test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags)) {
 		/* Also handles wlan0 closed while monitor kept the radio alive:
@@ -1575,7 +1575,7 @@ static int esp_cfg80211_suspend(struct wiphy *wiphy,
 		    wowlan->any, wowlan->disconnect, wowlan->magic_pkt,
 		    wowlan->four_way_handshake, wowlan->eap_identity_req);
 
-	priv = adapter->priv[0];
+	priv = esp_get_control_priv(adapter);
 	if (!priv) {
 		esp_err("Empty priv\n");
 		return 0;
@@ -1597,7 +1597,7 @@ static int esp_cfg80211_resume(struct wiphy *wiphy)
 		return -EINVAL;
 	}
 
-	priv = adapter->priv[0];
+	priv = esp_get_control_priv(adapter);
 	if (!priv) {
 		esp_err("Empty priv\n");
 		return 0;
@@ -1610,6 +1610,22 @@ static void esp_cfg80211_set_wakeup(struct wiphy *wiphy,
 			bool enabled)
 {
 	/*esp_dbg("\n");*/
+}
+
+/* TX power is radio-wide: any non-monitor netdev can carry it, slot 0 preferred. */
+static struct esp_wifi_device *esp_tx_power_carrier(struct esp_adapter *adapter)
+{
+	struct esp_wifi_device *priv;
+	int i;
+
+	for (i = 0; i < ESP_MAX_INTERFACE; i++) {
+		priv = esp_priv_slot(adapter, i);
+		if (priv && priv->ndev &&
+		    (priv->if_type == ESP_STA_IF || priv->if_type == ESP_AP_IF) &&
+		    test_bit(ESP_INTERFACE_INITIALIZED, &priv->priv_flags))
+			return priv;
+	}
+	return NULL;
 }
 
 static int esp_cfg80211_set_tx_power(struct wiphy *wiphy,
@@ -1631,13 +1647,20 @@ static int esp_cfg80211_set_tx_power(struct wiphy *wiphy,
 		return -EINVAL;
 	}
 
-	esp_dbg("\n");
-
-	priv = adapter->priv[0];
-	if (!priv) {
-		esp_err("Empty priv\n");
-		return 0;
+	if (wdev && wdev->netdev) {
+		if (wdev->iftype == NL80211_IFTYPE_MONITOR)
+			return -EOPNOTSUPP;
+		priv = netdev_priv(wdev->netdev);
+	} else {
+		priv = esp_tx_power_carrier(adapter);
 	}
+
+	if (!priv || !priv->adapter) {
+		esp_err("TX power: no initialised WLAN interface to carry the request\n");
+		return -ENODEV;
+	}
+
+	esp_dbg("\n");
 
         switch (type) {
         case NL80211_TX_POWER_AUTOMATIC:
@@ -2844,7 +2867,7 @@ static void esp_reg_apply_worker(struct work_struct *work)
 		if (!esp_data_session_ready(adapter))
 			return;
 
-		priv = READ_ONCE(adapter->priv[ESP_STA_NW_IF]);
+		priv = esp_get_control_priv(adapter);
 		if (!priv || !test_bit(ESP_NETWORK_UP, &priv->priv_flags))
 			return;
 

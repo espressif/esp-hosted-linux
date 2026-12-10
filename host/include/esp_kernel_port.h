@@ -341,6 +341,42 @@ static inline bool wireless_dev_current_bss_exists(struct wireless_dev *wdev)
 #define ZERO_LINK_ID
 #endif
 
+/* Interfaces are looked up by role, not by slot: after a legacy
+ * `iw dev wlan0 set type __ap` the first netdev carries the AP role. */
+static inline struct esp_wifi_device *
+esp_get_priv_by_type(struct esp_adapter *adapter, u8 if_type)
+{
+	int i;
+
+	if (!adapter)
+		return NULL;
+	for (i = 0; i < ESP_MAX_INTERFACE; i++) {
+		struct esp_wifi_device *p = esp_priv_slot(adapter, i);
+
+		if (p && p->if_type == if_type)
+			return p;
+	}
+	return NULL;
+}
+
+/* Context used for adapter-wide commands (OTA, regulatory, monitor radio
+ * lifetime ...). Roles are not tied to slots, so use any live netdev. */
+static inline struct esp_wifi_device *
+esp_get_control_priv(struct esp_adapter *adapter)
+{
+	int i;
+
+	if (!adapter)
+		return NULL;
+	for (i = 0; i < ESP_MAX_INTERFACE; i++) {
+		struct esp_wifi_device *p = esp_priv_slot(adapter, i);
+
+		if (p)
+			return p;
+	}
+	return NULL;
+}
+
 /* In kernel version 5.15 and later, eth_hw_addr_set() is provided by the kernel.
  * However, in LTS kernels, this function has been backported in later releases.
  * To maintain compatibility with older kernels (pre-5.15), we define a macro
