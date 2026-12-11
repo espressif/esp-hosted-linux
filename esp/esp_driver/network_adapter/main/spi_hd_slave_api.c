@@ -428,9 +428,13 @@ static esp_err_t spi_hd_queue_dma(spi_slave_chan_t chan,
                                   TickType_t timeout)
 {
 #ifdef CONFIG_ESP_SPI_HD_DMA_APPEND
+    /* Once appended, *trans belongs to DMA and its completion owner, which
+     * may reuse or free it at once: publish from a copy taken before.
+     */
+    spi_slave_hd_data_t published = *trans;
     esp_err_t ret = spi_slave_hd_append_trans(SPI_HD_HOST, chan, trans, timeout);
     if (ret == ESP_OK) {
-        spi_slave_hd_event_t event = { .trans = trans };
+        spi_slave_hd_event_t event = { .trans = &published };
         int awoken = 0;
         /* Append mode does not invoke *_dma_ready. Publish only after the
          * descriptor has been linked; RX credits now cover the full chain.
