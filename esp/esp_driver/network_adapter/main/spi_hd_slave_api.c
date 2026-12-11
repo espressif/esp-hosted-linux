@@ -287,15 +287,159 @@ static if_ops_t if_ops = {
     .deinit = esp_spi_hd_deinit,
 };
 
-/* Also called from the append TX completion callback, which runs in the
- * cache-safe GDMA ISR, also during flash writes: keep it in IRAM and use the
- * inline LL setter (gpio_set_level() is in flash). The pin was validated by
- * gpio_config() at init.
+#ifdef CONFIG_ESP_SPI_HD_DMA_APPEND
+/*
+ * A Data Ready rising edge can couple into the host's CS line. On an
+ * ESP32-C2 / Raspberry Pi 5 QSPI link an edge raised while the host held CS
+ * low deasserted CS at the slave for an instant: the slave ended the WRDMA
+ * early, dropped the rest of it without an error and parsed the remaining
+ * data as commands. In append mode Data Ready is therefore raised only while
+ * CS is deasserted; a raise wanted during a host transaction completes from
+ * the next CS rising edge. Lowering it is harmless at any time. This narrows
+ * the window rather than closing it: the master can still assert CS between
+ * the CS sample and the Data Ready write.
+ *
+ * The wanted level, the driven level and the CS interrupt enable change
+ * together under s_data_ready_lock.
+ */
+static portMUX_TYPE s_data_ready_lock = portMUX_INITIALIZER_UNLOCKED;
+static bool s_data_ready_want;
+static bool s_data_ready_level;
+static bool s_cs_watch;
+static bool s_data_ready_gated;
+static bool s_data_ready_stopped = true;
+
+/* The next Data Ready level: lower at once, raise only while CS is high. */
+static bool spi_hd_data_ready_next(bool want, bool level, bool cs_high)
+{
+    return want && (level || cs_high);
+}
+
+/* Caller holds s_data_ready_lock. Bring the Data Ready level and the CS
+ * interrupt in line with the wanted level. CS is watched while a raise is
+ * deferred. Only tasks raise the wanted level, so the CS interrupt is never
+ * enabled from an ISR.
+ */
+static void spi_hd_data_ready_apply_locked(void)
+{
+    for (;;) {
+        bool want = s_data_ready_gated && !s_data_ready_stopped &&
+                    s_data_ready_want;
+        bool level = spi_hd_data_ready_next(want, s_data_ready_level,
+                                            gpio_get_level(GPIO_CS));
+        bool watch = want && !level;
+
+        if (level != s_data_ready_level) {
+            gpio_set_level(GPIO_DATA_READY, level ? 1 : 0);
+            s_data_ready_level = level;
+        }
+        if (watch == s_cs_watch)
+            return;
+        s_cs_watch = watch;
+        if (!watch) {
+            gpio_intr_disable(GPIO_CS);
+            return;
+        }
+        gpio_intr_enable(GPIO_CS);
+        /* CS may have risen before the interrupt was enabled: look again. */
+    }
+}
+
+static void spi_hd_data_ready_cs_isr(void *arg)
+{
+    (void)arg;
+    portENTER_CRITICAL_ISR(&s_data_ready_lock);
+    spi_hd_data_ready_apply_locked();
+    portEXIT_CRITICAL_ISR(&s_data_ready_lock);
+}
+
+/* Called from tasks and from the GDMA TX EOF callback. */
+static void spi_hd_set_data_ready(bool active)
+{
+    portENTER_CRITICAL_SAFE(&s_data_ready_lock);
+    s_data_ready_want = active;
+    spi_hd_data_ready_apply_locked();
+    portEXIT_CRITICAL_SAFE(&s_data_ready_lock);
+}
+
+/* Force Data Ready low; nothing raises it again until
+ * spi_hd_data_ready_gate_init(). Used at init, shutdown and before a
+ * restart.
+ */
+static void spi_hd_data_ready_off(void)
+{
+    portENTER_CRITICAL_SAFE(&s_data_ready_lock);
+    s_data_ready_stopped = true;
+    s_data_ready_want = false;
+    gpio_set_level(GPIO_DATA_READY, 0);
+    s_data_ready_level = false;
+    spi_hd_data_ready_apply_locked();
+    portEXIT_CRITICAL_SAFE(&s_data_ready_lock);
+}
+
+static esp_err_t spi_hd_data_ready_gate_init(void)
+{
+    esp_err_t ret = gpio_install_isr_service(0);
+
+    if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE)
+        return ret;
+    gpio_intr_disable(GPIO_CS);
+    ret = gpio_set_intr_type(GPIO_CS, GPIO_INTR_POSEDGE);
+    if (ret == ESP_OK)
+        ret = gpio_isr_handler_add(GPIO_CS, spi_hd_data_ready_cs_isr, NULL);
+    if (ret != ESP_OK) {
+        gpio_set_intr_type(GPIO_CS, GPIO_INTR_DISABLE);
+        return ret;
+    }
+    /* Adding the handler enabled the interrupt; s_cs_watch controls it. */
+    gpio_intr_disable(GPIO_CS);
+    portENTER_CRITICAL(&s_data_ready_lock);
+    s_data_ready_want = false;
+    s_cs_watch = false;
+    s_data_ready_gated = true;
+    s_data_ready_stopped = false;
+    portEXIT_CRITICAL(&s_data_ready_lock);
+    return ESP_OK;
+}
+
+static void spi_hd_data_ready_gate_deinit(void)
+{
+    bool gated;
+
+    spi_hd_data_ready_off();
+    portENTER_CRITICAL(&s_data_ready_lock);
+    gated = s_data_ready_gated;
+    s_data_ready_gated = false;
+    portEXIT_CRITICAL(&s_data_ready_lock);
+    if (!gated)
+        return;
+    gpio_isr_handler_remove(GPIO_CS);
+    gpio_set_intr_type(GPIO_CS, GPIO_INTR_DISABLE);
+}
+#else
+/* Called from tasks and from the CMD9 callback in the Slave HD ISR. Kept in
+ * IRAM with the inline LL setter (gpio_set_level() is in flash); the pin was
+ * validated by gpio_config() at init.
  */
 static void IRAM_ATTR spi_hd_set_data_ready(bool active)
 {
     gpio_ll_set_level(&GPIO, GPIO_DATA_READY, active ? 1 : 0);
 }
+
+static void spi_hd_data_ready_off(void)
+{
+    spi_hd_set_data_ready(false);
+}
+
+static esp_err_t spi_hd_data_ready_gate_init(void)
+{
+    return ESP_OK;
+}
+
+static void spi_hd_data_ready_gate_deinit(void)
+{
+}
+#endif
 
 static void spi_hd_write_reg32(uint32_t addr, uint32_t value)
 {
@@ -320,7 +464,7 @@ static void spi_hd_restart_peer(void)
     portEXIT_CRITICAL(&s_lifecycle_lock);
     if (!restart)
         return;
-    spi_hd_set_data_ready(false);
+    spi_hd_data_ready_off();
     if (s_driver_initialized)
         spi_hd_write_reg32(SPIHD_REG_SLAVE_READY, 0);
     vTaskDelay(pdMS_TO_TICKS(20));
@@ -1132,7 +1276,8 @@ static void spi_hd_cleanup_resources(void)
         vTaskDelay(1);
     } while (true);
 
-    spi_hd_set_data_ready(false);
+    spi_hd_data_ready_gate_deinit();
+    spi_hd_data_ready_off();
     if (s_driver_initialized) {
         spi_hd_write_reg32(SPIHD_REG_SLAVE_READY, 0);
         if (spi_slave_hd_deinit(SPI_HD_HOST) != ESP_OK) {
@@ -1256,10 +1401,19 @@ static interface_handle_t *esp_spi_hd_init(void)
     ret = gpio_config(&dr_cfg);
     if (ret != ESP_OK)
         return NULL;
-    spi_hd_set_data_ready(false);
+    spi_hd_data_ready_off();
     ret = gpio_set_pull_mode(GPIO_DATA_READY, GPIO_PULLDOWN_ONLY);
     if (ret != ESP_OK)
         return NULL;
+#ifdef CONFIG_ESP_SPI_HD_DMA_APPEND
+    /* The host only needs an edge for its interrupt; a slow one couples
+     * less into the bus (see the Data Ready comment above). Qualified in
+     * append mode only.
+     */
+    ret = gpio_set_drive_capability(GPIO_DATA_READY, GPIO_DRIVE_CAP_0);
+    if (ret != ESP_OK)
+        return NULL;
+#endif
     ret = gpio_set_pull_mode(GPIO_SCLK, GPIO_PULLUP_ONLY);
     if (ret != ESP_OK)
         return NULL;
@@ -1276,6 +1430,12 @@ static interface_handle_t *esp_spi_hd_init(void)
         return NULL;
     }
     s_driver_initialized = true;
+
+    ret = spi_hd_data_ready_gate_init();
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Data Ready CS gate init failed: %s", esp_err_to_name(ret));
+        goto fail;
+    }
 
     spi_hd_rx_sem = xSemaphoreCreateCounting(
         SPI_HD_RX_QUEUE_SIZE * MAX_PRIORITY_QUEUES, 0);
