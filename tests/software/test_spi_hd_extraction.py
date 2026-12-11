@@ -90,6 +90,36 @@ class SpiHdExtractionTests(unittest.TestCase):
         self.assertIn('spi_hd_transport_fatal("unaligned RX DMA segment"', consume)
         self.assertLess(consume.index("unaligned RX DMA segment"), consume.index("while (data && len)"))
 
+    def test_firmware_e2h_slot_waits_for_host_read(self):
+        fw = (ROOT / "esp/esp_driver/network_adapter/main/spi_hd_slave_api.c").read_text()
+        done = extract_typed_function(fw, "spi_hd_tx_done_task", "void")
+        queue = extract_typed_function(fw, "spi_hd_queue_dma", "esp_err_t")
+        wait = extract_typed_function(fw, "spi_hd_wait_tx_consumed", "bool")
+        isr = extract_typed_function(fw, "spi_hd_data_ready_cs_isr", "void")
+        # The slot and descriptor are released only after the host's read.
+        self.assertLess(done.index("spi_hd_wait_tx_consumed()"),
+                        done.index("spi_hd_release_tx_owner(desc)"))
+        self.assertLess(done.index("spi_hd_wait_tx_consumed()"),
+                        done.index("xSemaphoreGive(spi_hd_tx_sem)"))
+        # Publication must not read the descriptor after the append.
+        self.assertLess(queue.index("spi_slave_hd_data_t published = *trans;"),
+                        queue.index("spi_slave_hd_append_trans("))
+        self.assertIn(".trans = &published", queue)
+        self.assertLess(queue.index("spi_hd_tx_track_begin()"),
+                        queue.index("spi_slave_hd_append_trans("))
+        # Notifications are hints: every wakeup re-polls the tracked state.
+        self.assertLess(wait.index("spi_hd_tx_poll_locked()"), wait.index("ulTaskNotifyTake("))
+        self.assertIn("spi_hd_tx_track_done(&s_tx_track)", wait)
+        self.assertIn("spi_hd_check_restart()", wait)
+        self.assertLess(isr.index("vTaskNotifyGiveFromISR"), isr.index("portEXIT_CRITICAL_ISR"))
+        # Append mode has no EOF callback lowering Data Ready, and the weak
+        # Data Ready drive is limited to append mode.
+        self.assertNotIn(".cb_sent", fw)
+        drive = fw.index("GPIO_DRIVE_CAP_0")
+        guard = fw.rindex("#if", 0, drive)
+        self.assertTrue(fw.startswith("#ifdef CONFIG_ESP_SPI_HD_DMA_APPEND", guard))
+        self.assertNotIn("#endif", fw[guard:drive])
+
     def test_missing_ack_fails_extractor(self):
         with self.assertRaises(ValueError):
             extract_function("static bool spihd_other(void) { return true; }",

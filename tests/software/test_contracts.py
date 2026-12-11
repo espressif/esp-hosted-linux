@@ -107,6 +107,7 @@ class SourceContractTests(unittest.TestCase):
                           "spi_production_cmd_stateful_dummy_extracted",
                           "usb_stream_fragment_coalesce_resync_mps_extracted",
                           "spi_hd_batch_ack_predicates_extracted",
+                          "spi_hd_firmware_tx_tracking_extracted",
 })
         self.assertTrue(implemented.isdisjoint(manifest["software_unimplemented"]))
 
