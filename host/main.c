@@ -1852,6 +1852,98 @@ unlock:
 	spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
 }
 
+/*
+ * Wi-Fi TX credits. Frames in transit to the firmware plus frames its Wi-Fi
+ * driver still holds are kept below the window the firmware reports, by
+ * stopping the network queues. When the radio stalls the backlog then waits
+ * in the qdisc, not in the firmware where it would block the transport.
+ */
+static void esp_fc_set_queues(struct esp_adapter *adapter, bool stop)
+{
+	int i;
+
+	for (i = 0; i < ESP_MAX_INTERFACE; i++) {
+		struct esp_wifi_device *priv = adapter->priv[i];
+
+		if (!priv || !priv->ndev)
+			continue;
+		if (stop)
+			netif_stop_queue(priv->ndev);
+		else
+			netif_wake_queue(priv->ndev);
+	}
+}
+
+static inline u8 esp_fc_outstanding(struct esp_adapter *adapter)
+{
+	return (u8)(adapter->fc_tx_seq - adapter->fc_fw_seq) + adapter->fc_fw_out;
+}
+
+static void esp_fc_reset(struct esp_adapter *adapter)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&adapter->fc_lock, flags);
+	adapter->fc_window = 0;
+	adapter->fc_tx_seq = 0;
+	adapter->fc_fw_seq = 0;
+	adapter->fc_fw_out = 0;
+	if (adapter->fc_blocked) {
+		adapter->fc_blocked = false;
+		esp_fc_set_queues(adapter, false);
+	}
+	spin_unlock_irqrestore(&adapter->fc_lock, flags);
+}
+
+static u8 esp_fc_next_seq(struct esp_adapter *adapter)
+{
+	unsigned long flags;
+	u8 seq;
+
+	spin_lock_irqsave(&adapter->fc_lock, flags);
+	seq = ++adapter->fc_tx_seq;
+	spin_unlock_irqrestore(&adapter->fc_lock, flags);
+	return seq;
+}
+
+/* A numbered frame was queued to the transport. */
+static void esp_fc_sent(struct esp_adapter *adapter)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&adapter->fc_lock, flags);
+	if (adapter->fc_window && !adapter->fc_blocked &&
+	    esp_fc_outstanding(adapter) >= adapter->fc_window) {
+		adapter->fc_blocked = true;
+		adapter->fc_block_count++;
+		esp_fc_set_queues(adapter, true);
+	}
+	spin_unlock_irqrestore(&adapter->fc_lock, flags);
+}
+
+static void esp_fc_report(struct esp_adapter *adapter, u8 seq, u8 out, u8 window)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&adapter->fc_lock, flags);
+	/* Never ahead of what was sent, never backwards. */
+	if ((u8)(seq - adapter->fc_fw_seq) <= (u8)(adapter->fc_tx_seq - adapter->fc_fw_seq)) {
+		adapter->fc_fw_seq = seq;
+		adapter->fc_fw_out = out;
+	}
+	if (window && adapter->fc_window != window) {
+		adapter->fc_window = window;
+		esp_adapter_info(adapter, "Wi-Fi TX credit window: %u frames\n", window);
+	}
+	if (adapter->fc_blocked &&
+	    esp_fc_outstanding(adapter) + max_t(u8, adapter->fc_window / 8, 1) <=
+	    adapter->fc_window) {
+		adapter->fc_blocked = false;
+		esp_fc_set_queues(adapter, false);
+	}
+	spin_unlock_irqrestore(&adapter->fc_lock, flags);
+}
+
 static int process_tx_packet(struct sk_buff *skb)
 {
 	struct esp_wifi_device *priv = NULL;
@@ -1866,6 +1958,7 @@ static int process_tx_packet(struct sk_buff *skb)
 	bool is_eapol;
 	bool inplace_unaligned;
 	bool copy_csum;
+	bool fc;
 
 	/* Get the priv */
 	cb = (struct esp_skb_cb *) skb->cb;
@@ -1984,6 +2077,12 @@ static int process_tx_packet(struct sk_buff *skb)
 	else
 		payload_header->packet_type = PACKET_TYPE_DATA;
 
+	fc = READ_ONCE(priv->adapter->ext_capabilities) & ESP_EXT_CAP_TX_CREDIT;
+	if (fc && !priv->stop_data && (priv->port_open || is_eapol)) {
+		payload_header->flags |= ESP_H2E_FLAG_TX_SEQ;
+		payload_header->reserved1 = esp_fc_next_seq(priv->adapter);
+	}
+
 	/* A copying backend sums the frame while it copies it. */
 	if ((priv->adapter->capabilities & ESP_CHECKSUM_ENABLED) && !copy_csum)
 		payload_header->checksum = esp_wire_cpu_to_le16(compute_checksum(skb->data,
@@ -2000,6 +2099,8 @@ static int process_tx_packet(struct sk_buff *skb)
 			priv->stats.tx_packets++;
 			priv->stats.tx_bytes += len;
 		}
+		if (fc)
+			esp_fc_sent(priv->adapter);
 	} else {
 		dev_kfree_skb_any(skb);
 		priv->stats.tx_dropped++;
@@ -2590,6 +2691,7 @@ static void esp_clear_boot_metadata(struct esp_adapter *adapter)
 {
 	WRITE_ONCE(adapter->capabilities, 0);
 	WRITE_ONCE(adapter->ext_capabilities, 0);
+	esp_fc_reset(adapter);
 	WRITE_ONCE(adapter->rcp_session_nonce, 0);
 	WRITE_ONCE(adapter->radio_service_active, ESP_RADIO_SERVICE_NONE);
 	WRITE_ONCE(adapter->radio_service_flags, 0);
@@ -2697,6 +2799,7 @@ static int process_event_esp_bootup(struct esp_adapter *adapter, u8 *evt_buf, u8
 		goto fail;
 
 	/* Commit parsed transport/session metadata only after validation. */
+	esp_fc_reset(adapter);
 	adapter->capabilities = meta.capabilities;
 	adapter->ext_capabilities = meta.ext_capabilities;
 	adapter->rcp_session_nonce = meta.rcp_nonce;
@@ -3688,6 +3791,18 @@ static void process_rx_packet(struct esp_adapter *adapter, struct sk_buff *skb,
 	skb_pull(skb, offset);
 
 	if (payload_header->if_type == ESP_STA_IF || payload_header->if_type == ESP_AP_IF) {
+		if (payload_header->reserved3 &&
+		    (payload_header->packet_type == PACKET_TYPE_DATA ||
+		     payload_header->packet_type == PACKET_TYPE_TX_CREDIT) &&
+		    (adapter->ext_capabilities & ESP_EXT_CAP_TX_CREDIT))
+			esp_fc_report(adapter, payload_header->reserved1,
+				      payload_header->reserved3 - 1,
+				      payload_header->packet_type == PACKET_TYPE_TX_CREDIT ?
+				      skb->data[0] : 0);
+		if (payload_header->packet_type == PACKET_TYPE_TX_CREDIT) {
+			dev_kfree_skb_any(skb);
+			return;
+		}
 		if (payload_header->packet_type == PACKET_TYPE_COMMAND_RESPONSE) {
 			process_cmd_resp(adapter, skb);
 			return;
@@ -3876,6 +3991,9 @@ void esp_tx_pause(struct esp_wifi_device *priv)
 void esp_tx_resume(struct esp_wifi_device *priv)
 {
 	if (!priv || !priv->ndev)
+		return;
+	/* Out of Wi-Fi TX credits: the credit report wakes the queue. */
+	if (priv->adapter && READ_ONCE(priv->adapter->fc_blocked))
 		return;
 	if (netif_queue_stopped((const struct net_device *)priv->ndev))
 		netif_wake_queue(priv->ndev);
@@ -4367,6 +4485,7 @@ static struct esp_adapter *esp_alloc_adapter(void)
 	init_rwsem(&adapter->binding_sem);
 	init_waitqueue_head(&adapter->wait_for_cmd_resp);
 	spin_lock_init(&adapter->cmd_lock);
+	spin_lock_init(&adapter->fc_lock);
 	spin_lock_init(&adapter->cmd_pending_queue_lock);
 	spin_lock_init(&adapter->cmd_free_queue_lock);
 	INIT_LIST_HEAD(&adapter->cmd_pending_queue);

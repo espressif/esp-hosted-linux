@@ -1543,11 +1543,15 @@ DONE:
     return ret;
 }
 
+void hosted_wifi_tx_done(uint16_t len);
+void hosted_wifi_tx_inflight_reset(void);
+
 static IRAM_ATTR void esp_wifi_tx_done_cb(uint8_t ifidx, uint8_t *data,
                                           uint16_t *len, bool txstatus)
 {
     if (ifidx == WIFI_IF_STA) {
     }
+    hosted_wifi_tx_done(len ? *len : 0);
 }
 
 static void wifi_event_handler(void* arg, esp_event_base_t event_base,
@@ -1624,6 +1628,7 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
 #endif
         handle_sta_disconnected_event((wifi_event_sta_disconnected_t*) event_data, wakeup_flag);
         station_connected = 0;
+        hosted_wifi_tx_inflight_reset();
         station_authorized = 0;
         /*esp_wifi_internal_reg_rxcb(WIFI_IF_STA, NULL);*/
         break;
@@ -1695,6 +1700,7 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
         }
         ESP_LOGI(TAG, "softap stopped");
         softap_started = 0;
+        hosted_wifi_tx_inflight_reset();
         break;
 
     case WIFI_EVENT_STA_STOP:

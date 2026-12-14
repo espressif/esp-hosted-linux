@@ -365,6 +365,265 @@ static void print_h2e_stats(void)
 static inline void print_h2e_stats(void) { }
 #endif
 
+#if CONFIG_ESP_SPI_HOST_INTERFACE
+/*
+ * Flow control between the host transport and the Wi-Fi driver.
+ *
+ * Wi-Fi TX and RX buffers share the internal heap and one TX queue, and the
+ * driver simply refuses a frame when it is full. Bulk frames from the host
+ * (H2E) are therefore counted while they sit in the driver, using the
+ * TX-done callback, and a bulk frame waits for a completion when
+ *
+ *  - H2E_TX_INFLIGHT_MAX bulk frames are already pending. The remaining TX
+ *    buffers stay free for small frames (TCP ACKs, ping, EAPOL), which are
+ *    never counted and never wait for this limit; or
+ *  - the driver refused the frame.
+ *
+ * While recv_task waits, the transport queue fills and the host is paused
+ * by the normal transport flow control, so the sender slows down instead of
+ * losing frames. A frame is dropped only after the wait bound.
+ */
+#define H2E_BULK_MIN_LEN            256
+/* Longest wait for room: bulk frame, small frame */
+#define H2E_BULK_MAX_WAIT_MS        100
+#define H2E_SMALL_MAX_WAIT_MS       20
+
+#ifdef CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM
+#define H2E_TX_BUFS                 CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM
+#else
+#define H2E_TX_BUFS                 0
+#endif
+
+/* TX buffers left for small frames */
+#define H2E_TX_SMALL_RESERVE        ((H2E_TX_BUFS / 6) > 2 ? (H2E_TX_BUFS / 6) : 2)
+
+#ifndef H2E_TX_INFLIGHT_MAX
+#define H2E_TX_INFLIGHT_MAX         (H2E_TX_BUFS >= 6 ? H2E_TX_BUFS - H2E_TX_SMALL_RESERVE : 0)
+#endif
+
+/*
+ * Wi-Fi TX credits (ESP_EXT_CAP_TX_CREDIT). The host numbers the data frames
+ * it sends; firmware reports the last number it took and how many frames
+ * the Wi-Fi driver still holds. The host adds the frames still in transit
+ * and stops its network queues at H2E_FC_WINDOW, so during a radio stall the
+ * backlog waits in the host's queue instead of blocking recv_task.
+ */
+#define H2E_FC_WINDOW               (H2E_TX_BUFS >= 12 ? H2E_TX_BUFS - 4 : 0)
+#define H2E_FC_REPORT_STEP          (H2E_FC_WINDOW / 4)
+
+static volatile bool s_fc_host;             /* host sends sequence numbers */
+static volatile bool s_fc_report_queued;
+static volatile uint8_t s_fc_seq;           /* last host sequence number taken */
+static volatile uint8_t s_fc_rep_seq;       /* ... as last reported */
+static volatile int32_t s_fc_out;           /* frames held by the Wi-Fi driver */
+static volatile int32_t s_fc_rep_out;       /* ... as last reported */
+static uint8_t s_fc_report_payload[4] = { H2E_FC_WINDOW };
+
+static volatile TaskHandle_t s_h2e_tx_waiter;
+static volatile int32_t s_h2e_tx_inflight;
+static volatile uint32_t s_h2e_tx_done_seq;
+
+void hosted_fc_stamp(struct esp_payload_header *header)
+{
+    int32_t out;
+
+    if (!s_fc_host)
+        return;
+    if (header->packet_type == PACKET_TYPE_TX_CREDIT)
+        s_fc_report_queued = false;
+    else if (header->packet_type != PACKET_TYPE_DATA ||
+             (header->if_type != ESP_STA_IF && header->if_type != ESP_AP_IF))
+        return;
+
+    out = __atomic_load_n(&s_fc_out, __ATOMIC_RELAXED);
+    if (out < 0)
+        out = 0;
+    if (out > 254)
+        out = 254;
+    s_fc_rep_seq = s_fc_seq;
+    s_fc_rep_out = out;
+    header->reserved1 = s_fc_rep_seq;
+    header->reserved3 = out + 1;
+}
+
+/* Queue a credit report when the host's view is a quarter window stale and
+ * no E2H data frame has carried one. Task or ISR context. */
+static void IRAM_ATTR fc_report_if_due(bool force)
+{
+    interface_buffer_handle_t buf_handle = {0};
+    BaseType_t queued;
+
+    if (!s_fc_host || s_fc_report_queued || !H2E_FC_WINDOW)
+        return;
+    if (!force &&
+        (uint8_t)(s_fc_seq - s_fc_rep_seq) < H2E_FC_REPORT_STEP &&
+        (s_fc_rep_out - __atomic_load_n(&s_fc_out, __ATOMIC_RELAXED)) < H2E_FC_REPORT_STEP)
+        return;
+    if (!to_host_queue[PRIO_Q_HIGH] || !send_task_handle)
+        return;
+
+    buf_handle.if_type = ESP_STA_IF;
+    buf_handle.pkt_type = PACKET_TYPE_TX_CREDIT;
+    buf_handle.payload = s_fc_report_payload;
+    buf_handle.payload_len = sizeof(s_fc_report_payload);
+
+    s_fc_report_queued = true;
+    if (xPortInIsrContext()) {
+        BaseType_t hp_task_woken = pdFALSE;
+
+        queued = xQueueSendFromISR(to_host_queue[PRIO_Q_HIGH], &buf_handle, &hp_task_woken);
+        if (queued == pdTRUE)
+            vTaskNotifyGiveFromISR(send_task_handle, &hp_task_woken);
+        if (hp_task_woken)
+            portYIELD_FROM_ISR();
+    } else {
+        queued = xQueueSend(to_host_queue[PRIO_Q_HIGH], &buf_handle, 0);
+        if (queued == pdTRUE)
+            xTaskNotifyGive(send_task_handle);
+    }
+    if (queued != pdTRUE)
+        s_fc_report_queued = false;
+}
+
+/* recv_task: a numbered data frame from the host has been handed to Wi-Fi
+ * (queued, or dropped). */
+static void fc_frame_taken(const struct esp_payload_header *header)
+{
+    bool first;
+
+    if (!(header->flags & ESP_H2E_FLAG_TX_SEQ))
+        return;
+    first = !s_fc_host;
+    /* Frames of two interfaces may overtake each other: only move forward. */
+    if (first || (int8_t)(header->reserved1 - s_fc_seq) > 0)
+        s_fc_seq = header->reserved1;
+    if (first) {
+        s_fc_rep_seq = s_fc_seq;
+        s_fc_host = true;
+    }
+    fc_report_if_due(first);
+}
+
+void hosted_wifi_tx_inflight_reset(void)
+{
+    __atomic_store_n(&s_h2e_tx_inflight, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&s_fc_out, 0, __ATOMIC_RELAXED);
+    fc_report_if_due(false);
+}
+
+/* Wi-Fi TX-done callback, for every frame the driver finished with. */
+void IRAM_ATTR hosted_wifi_tx_done(uint16_t len)
+{
+    TaskHandle_t waiter;
+
+    /* The callback also reports frames recv_task did not send (management,
+     * null data); those are small, so count bulk frames only on both sides. */
+    if (len > H2E_BULK_MIN_LEN &&
+        __atomic_sub_fetch(&s_h2e_tx_inflight, 1, __ATOMIC_RELAXED) < 0)
+        __atomic_store_n(&s_h2e_tx_inflight, 0, __ATOMIC_RELAXED);
+    if (__atomic_sub_fetch(&s_fc_out, 1, __ATOMIC_RELAXED) < 0)
+        __atomic_store_n(&s_fc_out, 0, __ATOMIC_RELAXED);
+    s_h2e_tx_done_seq++;
+    fc_report_if_due(false);
+
+    waiter = s_h2e_tx_waiter;
+    if (!waiter)
+        return;
+    if (xPortInIsrContext()) {
+        BaseType_t hp_task_woken = pdFALSE;
+
+        vTaskNotifyGiveFromISR(waiter, &hp_task_woken);
+        if (hp_task_woken)
+            portYIELD_FROM_ISR();
+    } else {
+        xTaskNotifyGive(waiter);
+    }
+}
+
+static int wifi_tx_with_retry(wifi_interface_t wifi_if, uint8_t *payload,
+                              uint16_t payload_len)
+{
+    const bool bulk = payload_len > H2E_BULK_MIN_LEN;
+    const uint32_t done_seq = s_h2e_tx_done_seq;
+    TickType_t wait_since = 0;
+    bool waiting = false;
+    bool ignore_limit = false;
+    int ret;
+
+    for (;;) {
+        int32_t limit = 0;
+        uint32_t max_wait_ms = H2E_SMALL_MAX_WAIT_MS;
+
+        if (bulk) {
+            limit = H2E_TX_INFLIGHT_MAX;
+            max_wait_ms = H2E_BULK_MAX_WAIT_MS;
+        }
+
+        if (limit && !ignore_limit &&
+            __atomic_load_n(&s_h2e_tx_inflight, __ATOMIC_RELAXED) >= limit) {
+            ret = ESP_ERR_NO_MEM;
+        } else {
+            /* Count before the call: TX-done can fire before it returns. */
+            if (bulk)
+                __atomic_add_fetch(&s_h2e_tx_inflight, 1, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&s_fc_out, 1, __ATOMIC_RELAXED);
+            ret = esp_wifi_internal_tx(wifi_if, payload, payload_len);
+            if (ret != ESP_OK) {
+                if (__atomic_sub_fetch(&s_fc_out, 1, __ATOMIC_RELAXED) < 0)
+                    __atomic_store_n(&s_fc_out, 0, __ATOMIC_RELAXED);
+                if (bulk &&
+                    __atomic_sub_fetch(&s_h2e_tx_inflight, 1, __ATOMIC_RELAXED) < 0)
+                    __atomic_store_n(&s_h2e_tx_inflight, 0, __ATOMIC_RELAXED);
+            }
+            if (ret != ESP_ERR_NO_MEM)
+                break;
+            H2E_STATS_INC(h2e_wifi_tx_retries);
+            if (ignore_limit)
+                break;
+        }
+
+        if (!waiting) {
+            waiting = true;
+            wait_since = xTaskGetTickCount();
+            s_h2e_tx_waiter = xTaskGetCurrentTaskHandle();
+        } else if ((xTaskGetTickCount() - wait_since) >= pdMS_TO_TICKS(max_wait_ms)) {
+            /* No completion at all: the driver dropped frames without
+             * reporting them, so the count is stale. */
+            if (done_seq == s_h2e_tx_done_seq)
+                hosted_wifi_tx_inflight_reset();
+            /* Out of time: one last try straight at the driver. */
+            ignore_limit = true;
+            continue;
+        }
+        /* Woken by a TX completion; the tick bounds a missed wake-up. */
+        ulTaskNotifyTake(pdTRUE, 1);
+    }
+    if (waiting)
+        s_h2e_tx_waiter = NULL;
+
+    return ret;
+}
+#else /* !CONFIG_ESP_SPI_HOST_INTERFACE */
+/* Wi-Fi TX credits are used on the SPI transport only. */
+#define H2E_FC_WINDOW               0
+static volatile bool s_fc_host;
+
+void hosted_fc_stamp(struct esp_payload_header *header)
+{
+}
+
+static inline void fc_frame_taken(const struct esp_payload_header *header)
+{
+}
+
+void hosted_wifi_tx_inflight_reset(void)
+{
+}
+
+void IRAM_ATTR hosted_wifi_tx_done(uint16_t len)
+{
+}
+
 static int wifi_tx_with_retry(wifi_interface_t wifi_if, uint8_t *payload,
                               uint16_t payload_len)
 {
@@ -382,6 +641,7 @@ static int wifi_tx_with_retry(wifi_interface_t wifi_if, uint8_t *payload,
 
     return ret;
 }
+#endif /* CONFIG_ESP_SPI_HOST_INTERFACE */
 
 #if CONFIG_ESP_SPI_HOST_INTERFACE || CONFIG_ESP_SPI_HD_HOST_INTERFACE
 #ifdef CONFIG_IDF_TARGET_ESP32S2
@@ -983,6 +1243,11 @@ static uint32_t get_extended_capabilities(void)
 
     cap |= interface_transport_ext_capability();
 
+    /* A new host session starts unnumbered until its first data frame. */
+    s_fc_host = false;
+    if (H2E_FC_WINDOW)
+        cap |= ESP_EXT_CAP_TX_CREDIT;
+
 #if CONFIG_ESP_HOSTED_WIFI_ENABLED && CONFIG_SOC_WIFI_SUPPORTED
     cap |= ESP_EXT_CAP_SCAN_IE;
     ESP_LOGI(TAG, "- Probe-request IEs for host scans");
@@ -1430,6 +1695,7 @@ static void process_low_prio_tx_packets(uint16_t queued, uint8_t *aggr_buf)
         header->reserved2 = buf_handle.flag;
         header->offset = htole16(offset);
         header->packet_type = buf_handle.pkt_type;
+        hosted_fc_stamp(header);
         if (header->if_type == ESP_TEST_IF) {
             /* Preserve producer identity in both header and payload.
              * Completion counters are not sequence allocators. */
@@ -1599,6 +1865,7 @@ void process_rx_pkt(interface_buffer_handle_t *buf_handle)
 {
     static const struct esp_payload_header zero_padding_header;
     struct esp_payload_header *header = NULL;
+    const struct esp_payload_header *fc_tracked = NULL;
     uint8_t *payload = NULL;
     uint16_t payload_len = 0;
     uint16_t offset = 0;
@@ -1730,6 +1997,8 @@ void process_rx_pkt(interface_buffer_handle_t *buf_handle)
 
             /* ESP_LOGI(TAG, "Data packet on iface=%d", header->if_type); */
             /* Data Path */
+            if (header->if_type == ESP_STA_IF || header->if_type == ESP_AP_IF)
+                fc_tracked = header;
             if (header->if_type == ESP_STA_IF) {
                 /*ESP_LOGI(TAG, "Station IF");*/
 
@@ -1797,6 +2066,10 @@ void process_rx_pkt(interface_buffer_handle_t *buf_handle)
             }
         }
 
+        if (fc_tracked) {
+            fc_frame_taken(fc_tracked);
+            fc_tracked = NULL;
+        }
         pos += aligned_len;
     }
     print_h2e_stats();

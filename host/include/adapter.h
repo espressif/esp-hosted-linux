@@ -19,6 +19,9 @@
 
 /* ESP Payload Header Flags */
 #define MORE_FRAGMENT                   (1 << 0)
+/* H2E data frame: reserved1 carries the host TX sequence number (see
+ * ESP_EXT_CAP_TX_CREDIT). */
+#define ESP_H2E_FLAG_TX_SEQ             (1 << 1)
 #define MAX_SSID_LEN                    32
 #define ESP_SCAN_IE_MAX_LEN             512
 #define OTA_CHUNK_SIZE                  1016
@@ -97,8 +100,9 @@ enum ESP_PACKET_TYPE {
 	PACKET_TYPE_EAPOL,
 	PACKET_TYPE_RCP_SESSION,
 	PACKET_TYPE_MONITOR,
-	/* Transport-local H2E configuration, consumed by the transport.
-	 * 7 is left for the Wi-Fi TX credit report. */
+	/* TX credit report, see ESP_EXT_CAP_TX_CREDIT. */
+	PACKET_TYPE_TX_CREDIT = 7,
+	/* Transport-local H2E configuration, consumed by the transport. */
 	PACKET_TYPE_TRANSPORT_CONFIG = 8,
 };
 
@@ -203,6 +207,14 @@ enum ESP_EXT_CAPABILITIES {
 	ESP_EXT_CAP_TRANSPORT_SPI = (1u << 18),
 	ESP_EXT_CAP_TRANSPORT_USB = (1u << 19),
 	ESP_EXT_CAP_RAW_TP_FINITE = (1u << 22),
+	/* Wi-Fi TX credits. The host numbers its STA/AP data frames
+	 * (ESP_H2E_FLAG_TX_SEQ, reserved1). Firmware reports, in E2H STA/AP data
+	 * frames and in PACKET_TYPE_TX_CREDIT frames, the last sequence number
+	 * it took (reserved1) and the frames it still holds for Wi-Fi TX plus
+	 * one (reserved3, zero = no report). PACKET_TYPE_TX_CREDIT payload
+	 * byte 0 is the window: the host stops its netdevs while
+	 * frames in transit + frames held >= window. */
+	ESP_EXT_CAP_TX_CREDIT = (1u << 23),
 	/* BOOT carries an independent firmware-incarnation nonce. */
 	ESP_EXT_CAP_BOOT_NONCE = (1u << 24),
 	/* SPI: several data frames per transaction, see struct esp_spi_pack_config. */
