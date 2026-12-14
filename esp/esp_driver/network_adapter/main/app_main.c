@@ -453,10 +453,13 @@ static void IRAM_ATTR fc_report_if_due(bool force)
     interface_buffer_handle_t buf_handle = {0};
     BaseType_t queued;
 
+    /* int, not uint8_t: the step is 0 when the window is 0 (few TX buffers) */
+    int seq_lag = (uint8_t)(s_fc_seq - s_fc_rep_seq);
+
     if (!s_fc_host || s_fc_report_queued || !H2E_FC_WINDOW)
         return;
     if (!force &&
-        (uint8_t)(s_fc_seq - s_fc_rep_seq) < H2E_FC_REPORT_STEP &&
+        seq_lag < H2E_FC_REPORT_STEP &&
         (s_fc_rep_out - __atomic_load_n(&s_fc_out, __ATOMIC_RELAXED)) < H2E_FC_REPORT_STEP)
         return;
     if (!to_host_queue[PRIO_Q_HIGH] || !send_task_handle)
