@@ -75,12 +75,24 @@ static u32 raw_tp_pattern_next(u32 state)
 	return state ^ (state << 5);
 }
 
+/*
+ * The pattern is one little-endian word of generator state per four bytes,
+ * starting after the 8-byte packet header. On an aligned buffer, write and
+ * check it a word at a time: the byte loop alone took about a fifth of a
+ * 1460-byte frame's CPU time on a slow host, which capped the measurement.
+ * The tail (and an unaligned buffer) still goes byte by byte.
+ */
 static void raw_tp_pattern_fill(u8 *data, size_t len, u32 seq, u32 run_id)
 {
 	u32 state = seq ^ (run_id * 0x9e3779b9U) ^ 0x6d2b79f5U;
-	size_t i;
+	size_t i = sizeof(struct raw_tp_packet);
 
-	for (i = sizeof(struct raw_tp_packet); i < len; i++) {
+	if (IS_ALIGNED((uintptr_t)data, 4))
+		for (; i + 4 <= len; i += 4) {
+			state = raw_tp_pattern_next(state);
+			*(__le32 *)(data + i) = cpu_to_le32(state);
+		}
+	for (; i < len; i++) {
 		if (!(i & 3))
 			state = raw_tp_pattern_next(state);
 		data[i] = state >> ((i & 3) * 8);
@@ -90,11 +102,17 @@ static void raw_tp_pattern_fill(u8 *data, size_t len, u32 seq, u32 run_id)
 static bool raw_tp_pattern_valid(const u8 *data, size_t len, u32 seq, u32 run_id)
 {
 	u32 state = seq ^ (run_id * 0x9e3779b9U) ^ 0x6d2b79f5U;
-	size_t i;
+	size_t i = sizeof(struct raw_tp_packet);
 
 	if (len < sizeof(struct raw_tp_packet))
 		return false;
-	for (i = sizeof(struct raw_tp_packet); i < len; i++) {
+	if (IS_ALIGNED((uintptr_t)data, 4))
+		for (; i + 4 <= len; i += 4) {
+			state = raw_tp_pattern_next(state);
+			if (le32_to_cpu(*(const __le32 *)(data + i)) != state)
+				return false;
+		}
+	for (; i < len; i++) {
 		if (!(i & 3))
 			state = raw_tp_pattern_next(state);
 		if (data[i] != (u8)(state >> ((i & 3) * 8)))

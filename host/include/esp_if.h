@@ -17,6 +17,8 @@ struct esp_if_ops {
 	u32 wlan_cap;
 	u32 tx_aggregate_max;
 	u32 tx_aggregate_align;
+	/* Optional common-path features (ESP_IF_F_*); 0 keeps the classic path. */
+	u32 features;
 	/* Optional physical clock negotiation. */
 	int (*adjust_clock)(struct esp_adapter *adapter, u8 mhz);
 	/* Optional graceful close; physical remove must still be host-safe. */
@@ -45,6 +47,33 @@ struct esp_if_ops {
 	/* Called only after generic recovery clears PENDING, to rearm missed work. */
 	void (*resume_after_live_recovery)(struct esp_adapter *adapter);
 };
+
+/*
+ * ESP_IF_F_RX_GRO: give each netdev gro_cells and pass STA and AP data RX to
+ * GRO in batches from the RX worker instead of netif_rx() frame by frame.
+ * read() must run only on if_rx_workqueue. SPI sets it; the other backends
+ * keep netif_rx() until they are measured with it.
+ */
+#define ESP_IF_F_RX_GRO			BIT(0)
+
+/*
+ * esp_if_ops.features: take the transport and the L3 checksum of Wi-Fi data
+ * in one pass and pass it up CHECKSUM_COMPLETE; see esp_frame_csum.h.
+ */
+#define ESP_IF_F_RX_CSUM		BIT(1)
+
+/*
+ * esp_adapter.tx_caps: write() copies the frame, so process_tx_packet() may
+ * push the payload header in place whatever the skb->data alignment.
+ */
+#define ESP_IF_TX_CAP_INPLACE_UNALIGNED	BIT(0)
+
+/*
+ * esp_adapter.tx_caps: write() copies every frame with esp_tx_copy_frame(),
+ * so it takes paged CHECKSUM_PARTIAL skbs and fills the transport checksum of
+ * Wi-Fi frames itself; see esp_frame_csum.h.
+ */
+#define ESP_IF_TX_CAP_COPY_CSUM		BIT(1)
 
 /* Publish immutable bus metadata before the context can be acquired. */
 static inline void esp_publish_transport(struct esp_adapter *adapter, u8 type,

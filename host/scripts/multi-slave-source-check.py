@@ -466,7 +466,7 @@ def main() -> int:
         src["spi"],
     )
     spi_worker_src = spi_worker.group(0) if spi_worker else ""
-    spi_copy = spi_worker_src.find("skb_put_data(tx_skb, src_skb->data")
+    spi_copy = spi_worker_src.find("esp_tx_copy_frame(")
     spi_gate = spi_worker_src.find("if (!spi_accepting_work(context))", spi_copy)
     spi_early_free = spi_worker_src.find("dev_kfree_skb(src_skb)", spi_gate)
     spi_xfer = spi_worker_src.find("spi_sync_transfer(", spi_gate)
@@ -544,16 +544,23 @@ def main() -> int:
     require("TX", ordered(prepare, "skb->len < sizeof", "skb_linearize(skb)",
                           "esp_tx_frame_valid("),
             "TX must linearize before reading the Hosted header", errors)
-    for transport, writer_name in (
-        ("spi", "write_packet"), ("sdio", "write_packet"),
-        ("usb", "esp_usb_write"), ("spi_hd", "spihd_write_packet"),
+    # A backend that copies page fragments keeps them, but checks the same.
+    prepare_paged = function_body(src["tx"], "esp_tx_prepare_paged")
+    require("TX", ordered(prepare_paged, "skb->len < sizeof", "skb->len > max_len",
+                          "skb_linearize(skb)", "esp_tx_frame_valid("),
+            "paged TX must be validated like linear TX", errors)
+    for transport, writer_name, prepare_name in (
+        ("spi", "write_packet", "esp_tx_prepare_paged("),
+        ("sdio", "write_packet", "esp_tx_prepare("),
+        ("usb", "esp_usb_write", "esp_tx_prepare("),
+        ("spi_hd", "spihd_write_packet", "esp_tx_prepare("),
     ):
         writer = re.search(
             r"(?s)static int " + writer_name + r"\([^;{}]*\)\s*\{(.*?)\n\}",
             src[transport],
         )
         body = writer.group(1) if writer else ""
-        validation = body.find("esp_tx_prepare(")
+        validation = body.find(prepare_name)
         publish = body.find("skb_queue_tail(")
         require(transport, bool(writer) and 0 <= validation < publish,
                 "wire validation must precede TX publication", errors)
