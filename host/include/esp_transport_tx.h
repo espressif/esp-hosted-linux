@@ -7,6 +7,7 @@
 #include "esp_stats.h"
 #include "esp_host_wire_bounds.h"
 #include "esp_kernel_port.h"
+#include "esp_frame_csum.h"
 
 /* Callers have checked the linear header before inspecting its fields. */
 static inline bool esp_tx_frame_valid(const struct esp_payload_header *hdr,
@@ -28,6 +29,26 @@ static inline int esp_tx_prepare(struct sk_buff *skb, size_t max_len)
 	if (skb->len > max_len)
 		return -EMSGSIZE;
 	if (skb_is_nonlinear(skb) && skb_linearize(skb))
+		return -ENOMEM;
+	if (!esp_tx_frame_valid((const void *)skb->data, skb->len))
+		return -EINVAL;
+	return 0;
+}
+
+/*
+ * As esp_tx_prepare(), for a backend that copies with esp_tx_copy_frame()
+ * (ESP_IF_TX_CAP_COPY_CSUM): only the wire header needs to be linear.
+ */
+static inline int esp_tx_prepare_paged(struct sk_buff *skb, size_t max_len)
+{
+	if (!skb || skb->len < sizeof(struct esp_payload_header))
+		return -EINVAL;
+	if (skb->len > max_len)
+		return -EMSGSIZE;
+	if ((skb_has_frag_list(skb) ||
+	     skb_headlen(skb) < sizeof(struct esp_payload_header) ||
+	     (!ESP_TX_COPY_FRAGS && skb_is_nonlinear(skb))) &&
+	    skb_linearize(skb))
 		return -ENOMEM;
 	if (!esp_tx_frame_valid((const void *)skb->data, skb->len))
 		return -EINVAL;

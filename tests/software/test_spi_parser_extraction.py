@@ -129,8 +129,8 @@ class SpiParserExtractionTests(unittest.TestCase):
         work = extract_typed_function(source, "esp_spi_work", "void")
         bootstrap = extract_typed_function(source, "esp_spi_bootstrap_check_boot", "int")
         for fn, consume in (
-            (work, "context->consumed_handshake_generation = handshake_generation_before;"),
-            (bootstrap, "context->consumed_handshake_generation = generation;"),
+            (work, "WRITE_ONCE(context->consumed_handshake_generation, handshake_generation_before);"),
+            (bootstrap, "WRITE_ONCE(context->consumed_handshake_generation, generation);"),
         ):
             self.assertIn("esp_spi_next_slot_ready(", fn)
             self.assertLess(fn.index("esp_spi_next_slot_ready("), fn.index(consume))

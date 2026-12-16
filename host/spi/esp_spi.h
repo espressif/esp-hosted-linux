@@ -62,6 +62,15 @@ struct esp_spi_context {
 	uint8_t                     spi_clk_mhz;
 	uint8_t                     reserved;
 	unsigned long               spi_flags;
+	/*
+	 * Transfer buffers owned by the ordered SPI worker, reused for every
+	 * transfer: the outgoing frame is copied into tx_buf, an idle transfer
+	 * sends tx_idle (all zero, never written), and a transfer with no
+	 * advertised RX lands in rx_idle so no skb is allocated for it.
+	 */
+	u8                          *tx_buf;
+	u8                          *tx_idle;
+	u8                          *rx_idle;
 };
 
 enum {

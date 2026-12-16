@@ -18,6 +18,7 @@
 #include <linux/rwsem.h>
 #include <linux/kref.h>
 #include <net/cfg80211.h>
+#include <net/gro_cells.h>
 #include <net/bluetooth/bluetooth.h>
 #include <net/bluetooth/hci_core.h>
 #include "adapter.h"
@@ -200,6 +201,8 @@ struct esp_adapter {
 	void                    *if_context;
 
 	const struct esp_if_ops *if_ops;
+	/* ESP_IF_TX_CAP_* of the bound endpoint, written by the backend. */
+	u32                     tx_caps;
 
 	/* Private for each interface */
 	struct esp_wifi_device  *priv[ESP_MAX_INTERFACE];
@@ -368,6 +371,8 @@ struct esp_wifi_device {
 	struct esp_adapter      *adapter;
 
 	struct net_device_stats stats;
+	/* Data RX GRO; set up only for ESP_IF_F_RX_GRO backends. */
+	struct gro_cells        gro;
 	uint8_t                 mac_address[MAC_ADDR_LEN];
 	uint8_t                 if_type;
 	uint8_t                 if_num;
@@ -436,6 +441,32 @@ struct esp_wifi_device {
 	bool                    disconnect_awaiting_mlme;
 	bool                    assoc_mlme_notified;
 };
+
+/* A kernel without CONFIG_GRO_CELLS does not have these functions. */
+static inline int esp_rx_gro_init(struct esp_wifi_device *priv, struct net_device *ndev)
+{
+#if IS_ENABLED(CONFIG_GRO_CELLS)
+	return gro_cells_init(&priv->gro, ndev);
+#else
+	return -EOPNOTSUPP;
+#endif
+}
+
+static inline void esp_rx_gro_destroy(struct esp_wifi_device *priv)
+{
+#if IS_ENABLED(CONFIG_GRO_CELLS)
+	gro_cells_destroy(&priv->gro);
+#endif
+}
+
+static inline void esp_rx_gro_receive(struct esp_wifi_device *priv, struct sk_buff *skb)
+{
+#if IS_ENABLED(CONFIG_GRO_CELLS)
+	gro_cells_receive(&priv->gro, skb);
+#else
+	dev_kfree_skb_any(skb);
+#endif
+}
 
 struct esp_skb_cb {
 	struct esp_wifi_device      *priv;

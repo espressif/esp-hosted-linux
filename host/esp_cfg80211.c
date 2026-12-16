@@ -1054,6 +1054,7 @@ free_and_return:
 	if (esp_wdev->adapter->priv[esp_nw_if_num] == esp_wdev)
 		esp_wdev->adapter->priv[esp_nw_if_num] = NULL;
 	esp_mlme_cancel(esp_wdev);
+	esp_rx_gro_destroy(esp_wdev);
 	dev_net_set(ndev, NULL);
 	free_netdev(ndev);
 	return NULL;

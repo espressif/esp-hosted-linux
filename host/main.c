@@ -35,6 +35,7 @@
 
 #include "esp_cfg80211.h"
 #include "esp_stats.h"
+#include "esp_frame_csum.h"
 
 #define CONFIG_ALLOW_MULTICAST_WAKEUP 1
 /* Per physical adapter: internal BOOT/control work must not grow without bound. */
@@ -1863,6 +1864,8 @@ static int process_tx_packet(struct sk_buff *skb)
 	u16 total_len = 0;
 	u8 *pos = NULL;
 	bool is_eapol;
+	bool inplace_unaligned;
+	bool copy_csum;
 
 	/* Get the priv */
 	cb = (struct esp_skb_cb *) skb->cb;
@@ -1887,6 +1890,21 @@ static int process_tx_packet(struct sk_buff *skb)
 	if (READ_ONCE(priv->adapter->host_sleep)) {
 		return NETDEV_TX_BUSY;
 	}
+
+	/*
+	 * A backend with ESP_IF_TX_CAP_COPY_CSUM takes the paged
+	 * CHECKSUM_PARTIAL skbs its netdev features let through, and fills the
+	 * transport checksum while copying. Should the netdev outlive such a
+	 * backend, finish the skb here as the stack would have.
+	 */
+	copy_csum = READ_ONCE(priv->adapter->tx_caps) & ESP_IF_TX_CAP_COPY_CSUM;
+	if (unlikely(!copy_csum) &&
+	    ((skb->ip_summed == CHECKSUM_PARTIAL && skb_checksum_help(skb)) ||
+	     skb_linearize(skb))) {
+		priv->stats.tx_errors++;
+		dev_kfree_skb(skb);
+		return NETDEV_TX_OK;
+	}
 	len = skb->len;
 	is_eapol = (skb->protocol == htons(ETH_P_PAE));
 
@@ -1904,9 +1922,23 @@ static int process_tx_packet(struct sk_buff *skb)
 		realloc_skb = 1;
 	}
 
-	if (realloc_skb || !IS_ALIGNED((unsigned long) skb->data, SKB_DATA_ADDR_ALIGNMENT)) {
-		/* Realloc SKB */
-		if (skb_linearize(skb)) {
+	/*
+	 * SDIO and USB DMA straight from skb->data, so it must be aligned.
+	 * A backend that copies the frame (ESP_IF_TX_CAP_INPLACE_UNALIGNED)
+	 * takes the header pushed in place at any alignment: only a nonlinear
+	 * skb, or a head skb_cow_head() cannot make private and large enough,
+	 * needs the copy. TCP clones pass without one (their header is nohdr).
+	 */
+	inplace_unaligned = READ_ONCE(priv->adapter->tx_caps) &
+			    ESP_IF_TX_CAP_INPLACE_UNALIGNED;
+	if (realloc_skb ||
+	    (inplace_unaligned ?
+	     ((skb_is_nonlinear(skb) && !copy_csum) ||
+	      skb_cow_head(skb, pad_len)) :
+	     !IS_ALIGNED((unsigned long) skb->data, SKB_DATA_ADDR_ALIGNMENT))) {
+		/* Realloc SKB; the copy below drops the offload state. */
+		if ((skb->ip_summed == CHECKSUM_PARTIAL &&
+		     skb_checksum_help(skb)) || skb_linearize(skb)) {
 			priv->stats.tx_errors++;
 			dev_kfree_skb(skb);
 			esp_err("Failed to linearize SKB");
@@ -1952,7 +1984,8 @@ static int process_tx_packet(struct sk_buff *skb)
 	else
 		payload_header->packet_type = PACKET_TYPE_DATA;
 
-	if (priv->adapter->capabilities & ESP_CHECKSUM_ENABLED)
+	/* A copying backend sums the frame while it copies it. */
+	if ((priv->adapter->capabilities & ESP_CHECKSUM_ENABLED) && !copy_csum)
 		payload_header->checksum = esp_wire_cpu_to_le16(compute_checksum(skb->data,
 									   len + pad_len));
 
@@ -3038,7 +3071,24 @@ static int esp_hard_start_xmit(struct sk_buff *skb, struct net_device *ndev)
 	return process_tx_packet(skb);
 }
 
+static bool esp_rx_gro_capable(const struct esp_adapter *adapter)
+{
+	const struct esp_if_ops *ops = adapter ? READ_ONCE(adapter->if_ops) : NULL;
+
+	return IS_ENABLED(CONFIG_GRO_CELLS) && ops &&
+	       (ops->features & ESP_IF_F_RX_GRO);
+}
+
+/* Registered netdevs: unregister_netdev() calls this before free_netdev(). */
+static void esp_ndo_uninit(struct net_device *ndev)
+{
+	struct esp_wifi_device *priv = netdev_priv(ndev);
+
+	esp_rx_gro_destroy(priv);
+}
+
 static const struct net_device_ops esp_netdev_ops = {
+	.ndo_uninit = esp_ndo_uninit,
 	.ndo_open = esp_open,
 	.ndo_stop = esp_stop,
 	.ndo_start_xmit = esp_hard_start_xmit,
@@ -3050,9 +3100,21 @@ static const struct net_device_ops esp_netdev_ops = {
 
 void esp_init_priv(struct net_device *ndev)
 {
+	struct esp_wifi_device *priv = netdev_priv(ndev);
+
+	/* Before registration; gro_cells_destroy() is a no-op without cells. */
+	if (esp_rx_gro_capable(priv->adapter) && !priv->gro.cells &&
+	    esp_rx_gro_init(priv, ndev))
+		netdev_warn(ndev, "GRO cells unavailable; using netif_rx\n");
 	ndev->netdev_ops = &esp_netdev_ops;
 	ndev->needed_headroom = roundup(sizeof(struct esp_payload_header) +
 			INTERFACE_HEADER_PADDING, 4);
+	/* The backend's copy checksums, and walks page fragments: GSO then
+	 * segments by reference instead of copying and summing each segment. */
+	if (READ_ONCE(priv->adapter->tx_caps) & ESP_IF_TX_CAP_COPY_CSUM) {
+		ndev->hw_features |= ESP_NETIF_F_COPY_CSUM;
+		ndev->features |= ESP_NETIF_F_COPY_CSUM;
+	}
 }
 
 static int esp_add_network_ifaces(struct esp_adapter *adapter)
@@ -3157,6 +3219,7 @@ static int esp_remove_network_ifaces(struct esp_adapter *adapter)
 			adapter->priv[iface_idx] = NULL;
 			esp_mlme_cancel(priv);
 			if (ndev) {
+				esp_rx_gro_destroy(priv);
 				dev_net_set(ndev, NULL);
 				free_netdev(ndev);
 			}
@@ -3508,7 +3571,8 @@ static bool esp_rx_session_ready(struct esp_adapter *adapter)
 		!test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags);
 }
 
-static void process_rx_packet(struct esp_adapter *adapter, struct sk_buff *skb)
+static void process_rx_packet(struct esp_adapter *adapter, struct sk_buff *skb,
+			      struct sk_buff_head *gro_q)
 {
 	struct esp_wifi_device *priv = NULL;
 	struct esp_payload_header *payload_header = NULL;
@@ -3516,6 +3580,9 @@ static void process_rx_packet(struct esp_adapter *adapter, struct sk_buff *skb)
 	u16 rx_checksum = 0, checksum = 0;
 	bool validate_checksum = false;
 	struct hci_dev *hdev = READ_ONCE(adapter->hcidev);
+	const struct esp_if_ops *ops = READ_ONCE(adapter->if_ops);
+	bool l3_summed = false;
+	__wsum l3_csum = 0;
 
 	if (!skb)
 		return;
@@ -3562,7 +3629,19 @@ static void process_rx_packet(struct esp_adapter *adapter, struct sk_buff *skb)
 	if (validate_checksum) {
 		rx_checksum = esp_wire_le16_to_cpu(payload_header->checksum);
 		payload_header->checksum = 0;
-		checksum = compute_checksum(skb->data, len + offset);
+		if (ops && (ops->features & ESP_IF_F_RX_CSUM) &&
+		    esp_rx_frame_sum(payload_header, skb->len, skb->data)) {
+			/* One pass for this checksum and the L3 one. */
+			struct esp_copy_sum s = { 0 };
+
+			esp_sum(skb->data, len + offset, &s);
+			checksum = (u16)s.bytes;
+			l3_csum = esp_csum_from(skb->data, esp_copy_sum_wsum(&s),
+						offset + ETH_HLEN);
+			l3_summed = true;
+		} else {
+			checksum = compute_checksum(skb->data, len + offset);
+		}
 		if (checksum != rx_checksum) {
 			esp_adapter_err(adapter, "ESP_RX_CHECKSUM_ERROR: if=%u pkt=%u len=%u offset=%u skb_len=%u expected=0x%04x got=0x%04x\n",
 				payload_header->if_type, payload_header->packet_type,
@@ -3629,10 +3708,18 @@ static void process_rx_packet(struct esp_adapter *adapter, struct sk_buff *skb)
 			}
 			skb->dev = priv->ndev;
 			skb->protocol = eth_type_trans(skb, priv->ndev);
-			skb->ip_summed = CHECKSUM_NONE;
+			if (l3_summed) {
+				skb->csum = l3_csum;
+				skb->ip_summed = CHECKSUM_COMPLETE;
+			} else {
+				skb->ip_summed = CHECKSUM_NONE;
+			}
 			priv->stats.rx_bytes += skb->len;
-			NETIF_RX_NI(skb);
 			priv->stats.rx_packets++;
+			if (gro_q && priv->gro.cells)
+				__skb_queue_tail(gro_q, skb);
+			else
+				NETIF_RX_NI(skb);
 		} else if (payload_header->packet_type == PACKET_TYPE_EVENT) {
 			process_cmd_event(priv, skb);
 			dev_kfree_skb_any(skb);
@@ -3787,15 +3874,65 @@ void esp_tx_resume(struct esp_wifi_device *priv)
 		netif_wake_queue(priv->ndev);
 }
 
+/*
+ * Hand the STA and AP data frames of one read burst to GRO under a single
+ * BH-disabled section, so the gro_cells NAPI poll that runs at
+ * local_bh_enable() sees them together and can merge TCP segments (fewer
+ * stack traversals and fewer ACKs). The list lives only inside one
+ * esp_get_packets() call and is delivered before any packet that is not
+ * data. Teardown flushes if_rx_workqueue before it unregisters or frees
+ * a netdev, so no queued skb outlives its netdev.
+ */
+#define ESP_RX_GRO_BATCH 32U
+
+static void esp_rx_gro_flush(struct sk_buff_head *gro_q)
+{
+	struct sk_buff *skb;
+
+	if (skb_queue_empty(gro_q))
+		return;
+	local_bh_disable();
+	while ((skb = __skb_dequeue(gro_q)) != NULL) {
+		struct esp_wifi_device *priv = netdev_priv(skb->dev);
+
+		esp_rx_gro_receive(priv, skb);
+	}
+	local_bh_enable();
+}
+
+/* The frames process_rx_packet() may queue to the GRO list. */
+static bool esp_rx_gro_candidate(const struct sk_buff *skb)
+{
+	const struct esp_payload_header *header = (const void *)skb->data;
+
+	return skb_headlen(skb) >= sizeof(*header) &&
+	       (header->if_type == ESP_STA_IF || header->if_type == ESP_AP_IF) &&
+	       header->packet_type == PACKET_TYPE_DATA;
+}
+
 static int esp_get_packets(struct esp_adapter *adapter)
 {
 	struct sk_buff *skb = NULL;
+	struct sk_buff_head gro_q, *gro;
 
 	if (!adapter || !adapter->if_ops || !adapter->if_ops->read)
 		return -EINVAL;
+	__skb_queue_head_init(&gro_q);
+	gro = esp_rx_gro_capable(adapter) ? &gro_q : NULL;
 	while (esp_rx_work_allowed(adapter) &&
-	       (skb = adapter->if_ops->read(adapter)))
-		process_rx_packet(adapter, skb);
+	       (skb = adapter->if_ops->read(adapter))) {
+		/*
+		 * Deliver waiting data before anything else (EAPOL, events,
+		 * command responses, BOOT). RX order holds, and no event that
+		 * changes an interface runs while frames for it still wait.
+		 */
+		if (!skb_queue_empty(&gro_q) && !esp_rx_gro_candidate(skb))
+			esp_rx_gro_flush(&gro_q);
+		process_rx_packet(adapter, skb, gro);
+		if (skb_queue_len(&gro_q) >= ESP_RX_GRO_BATCH)
+			esp_rx_gro_flush(&gro_q);
+	}
+	esp_rx_gro_flush(&gro_q);
 	return 0;
 }
 
