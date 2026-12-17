@@ -2704,6 +2704,8 @@ static int process_event_esp_bootup(struct esp_adapter *adapter, u8 *evt_buf, u8
 	if (meta.tx_aggr_size)
 		esp_adapter_info(adapter, "Slave RX Buffer Size configured dynamically: %u bytes\n",
 				 meta.tx_aggr_size);
+	if (adapter->if_ops && adapter->if_ops->boot_committed)
+		adapter->if_ops->boot_committed(adapter);
 
 	/* Apply optional backend clock/lane negotiation after validation. */
 	ret = esp_adjust_transport_clock(adapter, meta.boot_spi_clk);
@@ -3581,11 +3583,16 @@ static void process_rx_packet(struct esp_adapter *adapter, struct sk_buff *skb,
 	bool validate_checksum = false;
 	struct hci_dev *hdev = READ_ONCE(adapter->hcidev);
 	const struct esp_if_ops *ops = READ_ONCE(adapter->if_ops);
-	bool l3_summed = false;
+	u32 rx_flags = 0;
 	__wsum l3_csum = 0;
 
 	if (!skb)
 		return;
+	/* What the backend's copy already summed; see esp_frame_csum.h. */
+	if (ops && (ops->features & ESP_IF_F_RX_CSUM)) {
+		rx_flags = esp_rx_cb(skb)->flags;
+		l3_csum = esp_rx_cb(skb)->l3_csum;
+	}
 	if (skb->len < sizeof(*payload_header)) {
 		esp_adapter_err(adapter, "RX drop: runt transport frame skb_len=%u header=%zu\n",
 			skb->len, sizeof(*payload_header));
@@ -3626,7 +3633,7 @@ static void process_rx_packet(struct esp_adapter *adapter, struct sk_buff *skb,
 	else
 		validate_checksum = adapter->capabilities & ESP_CHECKSUM_ENABLED;
 
-	if (validate_checksum) {
+	if (validate_checksum && !(rx_flags & ESP_RX_CB_CSUM_OK)) {
 		rx_checksum = esp_wire_le16_to_cpu(payload_header->checksum);
 		payload_header->checksum = 0;
 		if (ops && (ops->features & ESP_IF_F_RX_CSUM) &&
@@ -3638,7 +3645,7 @@ static void process_rx_packet(struct esp_adapter *adapter, struct sk_buff *skb,
 			checksum = (u16)s.bytes;
 			l3_csum = esp_csum_from(skb->data, esp_copy_sum_wsum(&s),
 						offset + ETH_HLEN);
-			l3_summed = true;
+			rx_flags |= ESP_RX_CB_L3_CSUM;
 		} else {
 			checksum = compute_checksum(skb->data, len + offset);
 		}
@@ -3708,7 +3715,7 @@ static void process_rx_packet(struct esp_adapter *adapter, struct sk_buff *skb,
 			}
 			skb->dev = priv->ndev;
 			skb->protocol = eth_type_trans(skb, priv->ndev);
-			if (l3_summed) {
+			if (rx_flags & ESP_RX_CB_L3_CSUM) {
 				skb->csum = l3_csum;
 				skb->ip_summed = CHECKSUM_COMPLETE;
 			} else {
@@ -4378,8 +4385,12 @@ static struct esp_adapter *esp_alloc_adapter(void)
 	INIT_WORK(&adapter->events_work, esp_events_work);
 	INIT_WORK(&adapter->mac_filter_work, update_mac_filter);
 
+	/*
+	 * Not WQ_HIGHPRI: on a host with one CPU, the process that sends must
+	 * get its turn between two batches of received acknowledgements.
+	 */
 	adapter->if_rx_workqueue =
-		alloc_workqueue("ESP_IF_RX_WORK_QUEUE", WQ_HIGHPRI, 0);
+		alloc_workqueue("ESP_IF_RX_WORK_QUEUE", 0, 0);
 	if (!adapter->if_rx_workqueue)
 		goto fail;
 

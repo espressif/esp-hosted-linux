@@ -147,7 +147,8 @@ static uint8_t gpio_data_ready;
 static QueueHandle_t spi_rx_queue[MAX_PRIORITY_QUEUES] = {NULL};
 static QueueHandle_t spi_tx_queue[MAX_PRIORITY_QUEUES] = {NULL};
 
-#define SPI_SLOT_NUM            3
+/* One transaction armed, one completed and being processed. */
+#define SPI_SLOT_NUM            2
 #define SPI_RX_POOL_SIZE        (SPI_SLOT_NUM + SPI_RX_QUEUE_SIZE + 2)
 
 typedef struct {
@@ -157,11 +158,61 @@ typedef struct {
     bool has_tx;
     bool is_raw_tp;
     bool reboot_ack;
+    bool packed;            /* frames were appended to the first one */
     size_t tx_wire_len;
     uint32_t raw_tp_run_id;
+    uint16_t raw_tp_frames;
 } spi_slot_t;
 
 static spi_slot_t s_slots[SPI_SLOT_NUM];
+
+/*
+ * Frame packing (ESP_EXT_CAP_SPI_PACK, struct esp_spi_pack_config): 0 while
+ * off, else the most bytes one transaction may carry, the smaller of
+ * RX_BUF_SIZE and the host's transaction size. Set from the host's config
+ * frame, cleared with every boot event, read when arming a transaction.
+ */
+static volatile uint32_t s_pack_limit;
+
+/*
+ * The most bytes the next slot may carry, as announced with the slot armed
+ * last (struct esp_spi_pack_end): the host clocks no more unless it has more to
+ * send. 0 if nothing was announced, which leaves s_pack_limit.
+ */
+static size_t s_next_limit;
+
+/*
+ * How many more slots announce the full size. A slot that took several frames
+ * or left some waiting sets it: a stream has gaps, and a limit of one frame
+ * after each of them would cost it a transaction.
+ */
+#define SPI_FULL_SIZE_SLOTS     16
+static uint8_t s_full_size_slots;
+
+static inline bool spi_pack_frame_type(uint8_t if_type)
+{
+    return if_type == ESP_STA_IF || if_type == ESP_AP_IF ||
+           if_type == ESP_TEST_IF;
+}
+
+static inline size_t spi_pack_align(size_t pos)
+{
+    return (pos + 3) & ~(size_t)3;
+}
+
+/* The host's transaction size while packing is off (its SPI_BUF_SIZE). */
+#define SPI_UNPACKED_XFER_LEN   1600
+
+_Static_assert(RX_BUF_SIZE % 4 == 0 && RX_BUF_SIZE >= SPI_UNPACKED_XFER_LEN,
+               "CONFIG_ESP_SPI_BUF_SIZE must be a multiple of 4, at least 1600");
+
+/* Bytes the host clocks per transaction, as far as this side knows. */
+static inline size_t spi_wire_len(size_t pack_limit)
+{
+    size_t n = pack_limit ? pack_limit : SPI_UNPACKED_XFER_LEN;
+
+    return n < RX_BUF_SIZE ? n : RX_BUF_SIZE;
+}
 static QueueHandle_t s_rx_buf_pool = NULL;
 static uint8_t *s_emergency_rx_buf = NULL;
 static bool s_emergency_rx_in_use = false;
@@ -294,6 +345,12 @@ esp_err_t hosted_spi_boot_event(uint32_t cap, uint32_t ext_cap)
     interface_buffer_handle_t buf_handle = {0};
     uint16_t frame_len;
     esp_err_t ret;
+
+    /* A new session starts unpacked until the host configures packing. */
+    s_pack_limit = 0;
+    /* 1600 bytes have no room behind a full-size frame. */
+    if (RX_BUF_SIZE > SPI_UNPACKED_XFER_LEN)
+        ext_cap |= ESP_EXT_CAP_SPI_PACK;
 
     memset(&buf_handle, 0, sizeof(buf_handle));
 
@@ -441,23 +498,24 @@ static bool get_next_tx_buffer(interface_buffer_handle_t *buf_handle)
 
 /*
  * Linux clocks a full fixed-size SPI transaction to receive an advertised
- * E2H frame even when it has no H2E payload to send. In that case the host TX
- * buffer is deliberately all zeroes. This is transport idle, not a truncated
- * RCP frame. Accept only the exact all-zero transaction so any nonzero
- * malformed bytes remain fail-closed once an RCP session is active.
+ * E2H frame even when it has no H2E payload to send. In that case it sends
+ * zeroes. This is transport idle, not a truncated RCP frame. No frame starts
+ * with an all-zero header; with RCP, accept only the exact all-zero
+ * transaction so any nonzero malformed bytes remain fail-closed once an RCP
+ * session is active.
  */
-static bool spi_is_host_idle_transaction(const uint8_t *buf)
+static bool spi_is_host_idle_transaction(const uint8_t *buf, size_t received)
 {
-    size_t i;
+#ifdef CONFIG_ESP_HOSTED_RCP
+    size_t n = received;
+#else
+    size_t n = sizeof(struct esp_payload_header);
+    (void)received;
+#endif
 
-    if (!buf)
-        return false;
-
-    for (i = 0; i < RX_BUF_SIZE; i++) {
-        if (buf[i] != 0)
-            return false;
-    }
-    return true;
+    while (n && !buf[n - 1])
+        n--;
+    return !n;
 }
 
 static void spi_fail_rcp_rx(const struct esp_payload_header *header,
@@ -474,6 +532,72 @@ static void spi_fail_rcp_rx(const struct esp_payload_header *header,
     (void)header;
     (void)reason;
 #endif
+}
+
+/* The host's struct esp_spi_pack_config: switch frame packing on or off. */
+static void spi_pack_configure(const uint8_t *payload, uint16_t len)
+{
+    struct esp_spi_pack_config cfg;
+    uint32_t xfer_len;
+
+    if (len < sizeof(cfg)) {
+        ESP_LOGW(TAG, "Short SPI pack config (%u bytes) ignored", len);
+        return;
+    }
+    memcpy(&cfg, payload, sizeof(cfg));
+    xfer_len = le32toh(cfg.xfer_len);
+    if (cfg.version != ESP_SPI_PACK_VERSION ||
+        !(cfg.flags & ESP_SPI_PACK_F_ENABLE) || xfer_len < 1600) {
+        s_pack_limit = 0;
+        ESP_LOGI(TAG, "SPI frame packing off");
+        return;
+    }
+    s_pack_limit = xfer_len < RX_BUF_SIZE ? xfer_len : RX_BUF_SIZE;
+    ESP_LOGI(TAG, "SPI frame packing on: up to %u bytes per transaction",
+             (unsigned)s_pack_limit);
+}
+
+/*
+ * Bytes of a packed H2E transaction: the first frame (first_len bytes, already
+ * validated) and every data frame after it, each 4-byte aligned, up to an
+ * all-zero header or the clocked length. A malformed follower ends the walk;
+ * the frames before it are still delivered.
+ */
+static uint32_t spi_pack_rx_span(uint8_t *buf, uint32_t first_len, size_t received)
+{
+    static const struct esp_payload_header zero_header;
+    uint32_t end = first_len;
+    size_t pos = spi_pack_align(first_len);
+
+    while (pos + sizeof(struct esp_payload_header) <= received) {
+        struct esp_payload_header *h = (struct esp_payload_header *)(buf + pos);
+        uint16_t len = le16toh(h->len), offset = le16toh(h->offset);
+#if CONFIG_ESP_SPI_CHECKSUM
+        uint16_t rx_checksum;
+#endif
+
+        if (!memcmp(h, &zero_header, sizeof(*h)))
+            break;
+        if (!spi_pack_frame_type(h->if_type) || !len ||
+            !ESP_OFFSET_VALID(offset) || offset > received - pos ||
+            len > received - pos - offset) {
+            ESP_LOGE(TAG, "Bad packed H2E frame at %u: if=%u len=%u offset=%u",
+                     (unsigned)pos, h->if_type, len, offset);
+            break;
+        }
+#if CONFIG_ESP_SPI_CHECKSUM
+        rx_checksum = le16toh(h->checksum);
+        h->checksum = 0;
+        if (compute_checksum((uint8_t *)h, len + offset) != rx_checksum) {
+            ESP_LOGE(TAG, "Packed H2E frame at %u: checksum mismatch",
+                     (unsigned)pos);
+            break;
+        }
+#endif
+        end = pos + offset + len;
+        pos = spi_pack_align(end);
+    }
+    return end;
 }
 
 static int process_spi_rx(interface_buffer_handle_t *buf_handle, size_t received)
@@ -502,7 +626,7 @@ static int process_spi_rx(interface_buffer_handle_t *buf_handle, size_t received
     offset = le16toh(header->offset);
 
     if (len == 0) {
-        if (spi_is_host_idle_transaction((const uint8_t *)buf_handle->payload))
+        if (spi_is_host_idle_transaction(buf_handle->payload, received))
             return -1;
         spi_fail_rcp_rx(header, "zero SPI H2E payload");
         return -1;
@@ -532,11 +656,21 @@ static int process_spi_rx(interface_buffer_handle_t *buf_handle, size_t received
     }
 #endif
 
+    if (header->if_type == ESP_INTERNAL_IF &&
+        header->packet_type == PACKET_TYPE_TRANSPORT_CONFIG) {
+        spi_pack_configure(buf_handle->payload + offset, len);
+        return 1;
+    }
+
     /* Buffer is valid */
     buf_handle->if_type = header->if_type;
     buf_handle->if_num = header->if_num;
     buf_handle->free_buf_handle = esp_spi_read_done;
-    buf_handle->payload_len = le16toh(header->len) + offset;
+    buf_handle->payload_len = len + offset;
+    if (s_pack_limit && spi_pack_frame_type(header->if_type))
+        buf_handle->payload_len = spi_pack_rx_span(buf_handle->payload,
+                                                   buf_handle->payload_len,
+                                                   received);
     buf_handle->priv_buffer_handle = buf_handle->payload;
 
     ret = xQueueSend(spi_rx_queue[esp_hosted_spi_queue_priority(header->if_type)],
@@ -563,8 +697,85 @@ static inline void recycle_spi_rx_buf(uint8_t *rx_buf)
     }
 }
 
+/*
+ * Append queued data frames to a slot whose first frame (pos bytes) is a data
+ * frame, each 4-byte aligned, while they fit in limit bytes. Only this task
+ * takes frames off the queues, so a peeked frame is the one received next.
+ * Returns the end of the last frame; the caller marks it.
+ */
+static size_t spi_pack_tx(spi_slot_t *slot, size_t pos, size_t limit)
+{
+    QueueHandle_t q = spi_tx_queue[PRIO_Q_LOW];
+    interface_buffer_handle_t next;
+
+    for (;;) {
+        size_t at = spi_pack_align(pos);
+
+        if (at + sizeof(struct esp_payload_header) > limit ||
+            xQueuePeek(q, &next, 0) != pdTRUE || !next.payload)
+            break;
+        if (next.if_type == ESP_TEST_IF &&
+            !debug_raw_tp_is_run_active(next.raw_tp_run_id)) {
+            /* A frame of a finished run: drop it as get_next_tx_buffer() does. */
+            if (xQueueReceive(q, &next, 0) == pdTRUE &&
+                next.free_buf_handle && next.priv_buffer_handle)
+                next.free_buf_handle(next.priv_buffer_handle);
+            continue;
+        }
+        if (!spi_pack_frame_type(next.if_type) || at + next.payload_len > limit)
+            break;
+        if (next.if_type == ESP_TEST_IF && slot->raw_tp_frames &&
+            next.raw_tp_run_id != slot->raw_tp_run_id)
+            break;
+        if (xQueueReceive(q, &next, 0) != pdTRUE)
+            break;
+
+        memset(slot->dma_tx + pos, 0, at - pos);
+        memcpy(slot->dma_tx + at, next.payload, next.payload_len);
+        pos = at + next.payload_len;
+        slot->packed = true;
+        if (next.if_type == ESP_TEST_IF) {
+            if (!slot->raw_tp_frames)
+                slot->raw_tp_run_id = next.raw_tp_run_id;
+            slot->raw_tp_frames++;
+            slot->is_raw_tp = true;
+        }
+        if (next.free_buf_handle && next.priv_buffer_handle)
+            next.free_buf_handle(next.priv_buffer_handle);
+    }
+    return pos;
+}
+
+/*
+ * End what a slot carries (end bytes) with the limit for the next one: the full
+ * size while frames come in numbers, else a single frame. Returns the limit, or
+ * 0 if packing is off or there is no room to announce it.
+ */
+static size_t spi_pack_end(spi_slot_t *slot, size_t end, size_t pack_limit)
+{
+    struct esp_spi_pack_end mark = { .magic = ESP_SPI_PACK_END_MAGIC };
+    size_t at = spi_pack_align(end);
+    size_t next = SPI_UNPACKED_XFER_LEN;
+
+    if (slot->packed || spi_tx_queues_pending())
+        s_full_size_slots = SPI_FULL_SIZE_SLOTS;
+    if (s_full_size_slots) {
+        s_full_size_slots--;
+        next = pack_limit;
+    }
+    if (at + sizeof(mark) > pack_limit)
+        return 0;
+    mark.next_len = htole16((uint16_t)next);
+    mark.next_len_inv = htole16((uint16_t)~next);
+    memset(slot->dma_tx + end, 0, at - end);
+    memcpy(slot->dma_tx + at, &mark, sizeof(mark));
+    return next;
+}
+
 static void queue_next_transaction(void)
 {
+    size_t pack_limit = s_pack_limit;
+    size_t limit = pack_limit;
     esp_err_t ret = ESP_OK;
     spi_slot_t *slot = NULL;
     interface_buffer_handle_t buf_handle = {0};
@@ -605,8 +816,13 @@ static void queue_next_transaction(void)
     slot->has_tx = false;
     slot->is_raw_tp = false;
     slot->reboot_ack = false;
+    slot->packed = false;
     slot->tx_wire_len = 0;
     slot->raw_tp_run_id = 0;
+    slot->raw_tp_frames = 0;
+
+    if (s_next_limit && s_next_limit < limit)
+        limit = s_next_limit;
 
     /* 4. Dequeue next TX buffer if available */
     has_tx = get_next_tx_buffer(&buf_handle);
@@ -615,6 +831,7 @@ static void queue_next_transaction(void)
         slot->is_raw_tp = (buf_handle.if_type == ESP_TEST_IF);
         slot->tx_wire_len = buf_handle.payload_len;
         slot->raw_tp_run_id = buf_handle.raw_tp_run_id;
+        slot->raw_tp_frames = slot->is_raw_tp ? 1 : 0;
         if (buf_handle.if_type == ESP_INTERNAL_IF &&
             buf_handle.payload_len >=
                 sizeof(struct esp_payload_header) + sizeof(struct command_header)) {
@@ -638,20 +855,37 @@ static void queue_next_transaction(void)
         }
 
         memcpy(slot->dma_tx, buf_handle.payload, buf_handle.payload_len);
-        if (buf_handle.payload_len < RX_BUF_SIZE) {
-            memset(slot->dma_tx + buf_handle.payload_len, 0, RX_BUF_SIZE - buf_handle.payload_len);
-        }
         if (buf_handle.free_buf_handle) {
             buf_handle.free_buf_handle(buf_handle.priv_buffer_handle);
             buf_handle.free_buf_handle = NULL;
         }
+        if (pack_limit && spi_pack_frame_type(buf_handle.if_type))
+            slot->tx_wire_len = spi_pack_tx(slot, slot->tx_wire_len, limit);
+        s_next_limit = spi_pack_end(slot, slot->tx_wire_len, pack_limit);
+        if (!s_next_limit) {
+            /*
+             * Zero the rest of what the host clocks. Past that, a zero
+             * header after the last frame ends the frames even for a host
+             * that has just switched to packing and clocks more than
+             * expected.
+             */
+            size_t wire = spi_wire_len(pack_limit);
+            size_t end = spi_pack_align(slot->tx_wire_len) + sizeof(struct esp_payload_header);
+            if (end < wire)
+                end = wire;
+            if (end > RX_BUF_SIZE)
+                end = RX_BUF_SIZE;
+            if (slot->tx_wire_len < end)
+                memset(slot->dma_tx + slot->tx_wire_len, 0, end - slot->tx_wire_len);
+        }
     } else {
         /* No pending frame: prepare dummy header */
-        memset(slot->dma_tx, 0, RX_BUF_SIZE);
+        memset(slot->dma_tx, 0, spi_wire_len(pack_limit));
         struct esp_payload_header *dummy_hdr = (struct esp_payload_header *)slot->dma_tx;
         dummy_hdr->if_type = 0xF;
         dummy_hdr->if_num  = 0xF;
         dummy_hdr->len     = 0;
+        s_next_limit = spi_pack_end(slot, sizeof(*dummy_hdr), pack_limit);
 
         /* Clear data_ready before rechecking TX queues so a concurrent
          * esp_spi_write() producer cannot lose its wakeup. */
@@ -660,7 +894,8 @@ static void queue_next_transaction(void)
 
     /* 5. Set up transaction */
     memset(&slot->trans, 0, sizeof(spi_slave_transaction_t));
-    memset(rx_buf, 0, RX_BUF_SIZE);
+    /* Only the clocked bytes are read (process_spi_rx() takes their count). */
+    memset(rx_buf, 0, sizeof(struct esp_payload_header));
     slot->trans.rx_buffer = rx_buf;
     slot->trans.tx_buffer = slot->dma_tx;
     slot->trans.user = slot;
@@ -725,12 +960,25 @@ static void spi_transaction_post_process_task(void* pvParameters)
             slot = NULL;
         }
 
+        /*
+         * A packing host clocks every frame of a packed slot. A shorter
+         * transaction means it no longer packs (a new host session, which
+         * starts by rebooting this side): stop packing and drop the slot's
+         * data frames rather than replay them, so its H2E side, such as
+         * the reboot command, is still taken.
+         */
+        if (ret == ESP_OK && spi_trans && slot && slot->has_tx && slot->packed &&
+            spi_trans->trans_len < slot->tx_wire_len * SPI_BITS_PER_WORD) {
+            s_pack_limit = 0;
+            ESP_LOGW(TAG, "Host stopped packing; dropped a packed E2H transaction");
+        }
+
         /* Replay only an E2H frame whose real bytes were not clocked.
          * A short padded tail is not a reason to duplicate a complete frame.
          * Keep the exact descriptor (and reboot ACK ownership) until it
          * completes; do not consume the truncated H2E side.
          */
-        if (ret == ESP_OK && spi_trans && slot && slot->has_tx &&
+        if (ret == ESP_OK && spi_trans && slot && slot->has_tx && !slot->packed &&
             spi_trans->trans_len < slot->tx_wire_len * SPI_BITS_PER_WORD) {
             ESP_LOGW(TAG, "Short SPI E2H frame; re-arming descriptor");
             if (spi_trans->rx_buffer)
@@ -752,7 +1000,7 @@ static void spi_transaction_post_process_task(void* pvParameters)
             ESP_LOGE(TAG, "spi transmit error, ret : 0x%x\r\n", ret);
             if (slot) {
                 if (slot->is_raw_tp) {
-                    debug_raw_tp_tx_failed(slot->raw_tp_run_id, 1);
+                    debug_raw_tp_tx_failed(slot->raw_tp_run_id, slot->raw_tp_frames);
                 }
                 if (spi_trans->rx_buffer) {
                     recycle_spi_rx_buf((uint8_t *)spi_trans->rx_buffer);
@@ -769,7 +1017,7 @@ static void spi_transaction_post_process_task(void* pvParameters)
         }
 
         if (slot && slot->is_raw_tp) {
-            debug_raw_tp_tx_complete(slot->raw_tp_run_id, 1);
+            debug_raw_tp_tx_complete(slot->raw_tp_run_id, slot->raw_tp_frames);
         }
 
         if (reboot_after_ack) {
@@ -912,6 +1160,8 @@ static interface_handle_t * esp_spi_init(void)
         s_slots[i].has_tx = false;
         s_slots[i].is_raw_tp = false;
         s_slots[i].raw_tp_run_id = 0;
+        s_slots[i].raw_tp_frames = 0;
+        s_slots[i].packed = false;
     }
 
     s_emergency_rx_buf = heap_caps_malloc(RX_BUF_SIZE, MALLOC_CAP_DMA);
@@ -963,7 +1213,8 @@ static int32_t esp_spi_write(interface_handle_t *handle, interface_buffer_handle
         MAKE_SPI_DMA_ALIGNED(total_len);
     }
 
-    if (total_len > RX_BUF_SIZE) {
+    /* A single frame must fit an unpacked transaction, whatever RX_BUF_SIZE. */
+    if (total_len > SPI_UNPACKED_XFER_LEN) {
         ESP_LOGE(TAG, "Max frame length exceeded %ld.. drop it\n", total_len);
         if (buf_handle->if_type == ESP_TEST_IF) {
             debug_raw_tp_tx_failed(buf_handle->raw_tp_run_id, 1);

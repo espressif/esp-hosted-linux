@@ -191,6 +191,23 @@ menu "Example Configuration"
         help
             Very small RX queue will lower ESP <== SPI == Host data rate
 
+    config ESP_SPI_BUF_SIZE
+        int "SPI transaction size in bytes"
+        depends on ESP_SPI_HOST_INTERFACE
+        range 1600 8192
+        default 1600
+        help
+            Size of every SPI transaction buffer; a multiple of 4. With 1600
+            every transaction carries one frame. Above that the firmware
+            offers frame packing: the host clocks this many bytes per
+            transaction and fits several data frames into it; 3200 holds two
+            full-size frames and 4800 three. An older host keeps clocking
+            1600 bytes and is unaffected. The firmware preallocates
+            ESP_SPI_RX_Q_SIZE + 7 buffers of this size in internal RAM: the
+            receive pool, the transaction slots and a spare.
+            Keep ESP_SPI_RX_Q_SIZE at 2 or more: with 1, a host that does
+            not pack sends about a third slower.
+
     config ESP_SPI_CHECKSUM
         bool "SPI checksum ENABLE/DISABLE"
         default y

@@ -12,7 +12,9 @@
  *
  * RX: with ESP_IF_F_RX_CSUM process_rx_packet() takes the transport checksum
  * and the L3 checksum of a data frame in one pass, and the frame goes up
- * CHECKSUM_COMPLETE, so GRO/TCP do not walk it again.
+ * CHECKSUM_COMPLETE, so GRO/TCP do not walk it again. A backend that copies a
+ * frame into its skb may sum it on the way with esp_rx_copy_frame(), which
+ * leaves the result in skb->cb; then there is no pass in between at all.
  */
 
 #include <linux/version.h>
@@ -175,6 +177,21 @@ static inline void esp_tx_copy_frame(const struct esp_adapter *adapter,
 	}
 }
 
+/* RX skb->cb from a backend's copy to process_rx_packet(). */
+struct esp_rx_cb {
+	u32	flags;
+	__wsum	l3_csum;
+};
+
+#define ESP_RX_CB_CSUM_OK	BIT(0)	/* the transport checksum matched */
+#define ESP_RX_CB_L3_CSUM	BIT(1)	/* l3_csum is the CHECKSUM_COMPLETE value */
+
+static inline struct esp_rx_cb *esp_rx_cb(struct sk_buff *skb)
+{
+	BUILD_BUG_ON(sizeof(struct esp_rx_cb) > sizeof(skb->cb));
+	return (struct esp_rx_cb *)skb->cb;
+}
+
 /*
  * Wi-Fi data frames the RX side sums for CHECKSUM_COMPLETE. That sum must
  * cover the whole skb, so an skb with bytes after the frame does not qualify.
@@ -188,6 +205,51 @@ static inline bool esp_rx_frame_sum(const struct esp_payload_header *hdr,
 	       len >= ETH_HLEN &&
 	       (u32)len + esp_wire_le16_to_cpu(hdr->offset) == skb_len &&
 	       !((unsigned long)at & 1);
+}
+
+/* The checksums of an RX frame copied and summed into s. */
+static inline void esp_rx_sum_done(struct sk_buff *skb, const u8 *frame,
+				   struct esp_copy_sum *s, bool hosted)
+{
+	const struct esp_payload_header *hdr = (const void *)frame;
+	struct esp_rx_cb *cb = esp_rx_cb(skb);
+	const u8 *cf = (const u8 *)&hdr->checksum;
+	u16 offset = esp_wire_le16_to_cpu(hdr->offset);
+
+	if (hosted) {
+		/* A mismatch takes the usual check and report. */
+		if ((u16)(s->bytes - cf[0] - cf[1]) !=
+		    esp_wire_le16_to_cpu(hdr->checksum))
+			return;
+		cb->flags |= ESP_RX_CB_CSUM_OK;
+	}
+	cb->l3_csum = esp_csum_from(frame, esp_copy_sum_wsum(s),
+				    offset + ETH_HLEN);
+	cb->flags |= ESP_RX_CB_L3_CSUM;
+}
+
+/*
+ * Copy one RX frame (span bytes at src) into skb, summing a Wi-Fi data frame
+ * on the way; see esp_rx_cb.
+ */
+static inline void esp_rx_copy_frame(const struct esp_adapter *adapter,
+				     struct sk_buff *skb, const void *src,
+				     u32 span)
+{
+	bool hosted = READ_ONCE(adapter->capabilities) & ESP_CHECKSUM_ENABLED;
+	u8 *to = skb_put(skb, span);
+	struct esp_copy_sum s = { 0 };
+
+	if (!esp_rx_frame_sum(src, span, to)) {
+		memcpy(to, src, span);
+		return;
+	}
+	/* Without a transport checksum only the L3 sum is needed. */
+	if (hosted)
+		esp_copy_sum(to, src, span, &s);
+	else
+		esp_copy_sum_words(to, src, span, &s);
+	esp_rx_sum_done(skb, to, &s, hosted);
 }
 
 #endif

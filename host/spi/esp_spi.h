@@ -13,6 +13,15 @@
 #include <linux/list.h>
 
 #define SPI_BUF_SIZE            1600
+/* Largest transaction once frame packing is negotiated. */
+#define SPI_MAX_BUF_SIZE        8192
+
+/* Frame packing (ESP_EXT_CAP_SPI_PACK), negotiated once per firmware boot. */
+enum esp_spi_pack_state {
+	ESP_SPI_PACK_OFF,	/* one frame per SPI_BUF_SIZE transaction */
+	ESP_SPI_PACK_WANT,	/* firmware can pack: send it the config frame */
+	ESP_SPI_PACK_ON,	/* both sides pack data frames into xfer_len */
+};
 
 struct gpio_desc;
 
@@ -45,6 +54,14 @@ struct esp_spi_context {
 	struct sk_buff_head         rx_q[MAX_PRIORITY_QUEUES];
 	struct workqueue_struct     *spi_workqueue;
 	struct work_struct          spi_work;
+	/*
+	 * Runs the same transactions as spi_work, at normal priority; see
+	 * esp_spi_wake(). xfer_lock makes them take turns.
+	 */
+	struct workqueue_struct     *tx_workqueue;
+	struct work_struct          tx_work;
+	struct mutex                xfer_lock;
+	bool                        tx_from_task;
 	struct work_struct          reset_work;
 	u32                         reset_attempt_id;
 	struct workqueue_struct     *nw_cmd_reinit_workqueue;
@@ -63,7 +80,7 @@ struct esp_spi_context {
 	uint8_t                     reserved;
 	unsigned long               spi_flags;
 	/*
-	 * Transfer buffers owned by the ordered SPI worker, reused for every
+	 * Transfer buffers owned by the holder of xfer_lock, reused for every
 	 * transfer: the outgoing frame is copied into tx_buf, an idle transfer
 	 * sends tx_idle (all zero, never written), and a transfer with no
 	 * advertised RX lands in rx_idle so no skb is allocated for it.
@@ -71,6 +88,18 @@ struct esp_spi_context {
 	u8                          *tx_buf;
 	u8                          *tx_idle;
 	u8                          *rx_idle;
+	/*
+	 * Frame packing. The buffers above hold SPI_MAX_BUF_SIZE bytes. Once
+	 * pack_state is ON a transaction carries up to xfer_len bytes, received
+	 * frames are copied out of rx_idle, and pack_len is the firmware's
+	 * announced transaction size to switch to. rx_len is the most the next
+	 * transaction carries to us (struct esp_spi_pack_end); xfer_lock
+	 * protects it.
+	 */
+	atomic_t                    pack_state;
+	u32                         xfer_len;
+	u32                         pack_len;
+	u32                         rx_len;
 };
 
 enum {

@@ -80,6 +80,7 @@ static struct esp_spi_context spi_context;
 #define unlikely(v) (v)
 static size_t skb_headlen(const struct sk_buff *skb) { return skb->len; }
 static unsigned int g_boot_rescue_retired;
+static unsigned int g_pack_resets;
 static unsigned int g_rcp_fail_count;
 static unsigned int g_new_pkt_intr_count;
 
@@ -87,6 +88,12 @@ static void clear_bit(unsigned int bit, unsigned long *flags)
 {
     *flags &= ~(1UL << bit);
     g_boot_rescue_retired++;
+}
+
+static void esp_spi_pack_reset(struct esp_spi_context *context)
+{
+    assert(context == &spi_context);
+    g_pack_resets++;
 }
 
 static void esp_spi_fail_rcp_rx(struct esp_spi_context *context, const char *reason)
@@ -341,6 +348,7 @@ static void reset_rx_harness_state(void)
     spi_context.data_path = 1;
     spi_context.spi_flags = 1UL << ESP_SPI_BOOT_RESCUE;
     g_boot_rescue_retired = 0;
+    g_pack_resets = 0;
     g_rcp_fail_count = 0;
     g_new_pkt_intr_count = 0;
 }
@@ -362,6 +370,7 @@ static void test_process_rx_buf_boot_and_internal_validation(void)
     assert(process_rx_buf(&spi_context, &skb, true) == 0);
     assert(skb.len == frame_len);
     assert(g_boot_rescue_retired == 1);
+    assert(g_pack_resets == 1); /* new firmware: one frame per transaction */
     assert(g_rcp_fail_count == 0);
     assert(spi_context.rx_q[PRIO_Q_HIGH].count == 1);
     assert(g_new_pkt_intr_count == 1);
@@ -377,6 +386,7 @@ static void test_process_rx_buf_boot_and_internal_validation(void)
     skb.len = SPI_BUF_SIZE;
     assert(process_rx_buf(&spi_context, &skb, true) == -EINVAL);
     assert(g_boot_rescue_retired == 0);
+    assert(g_pack_resets == 0);
     assert(g_rcp_fail_count == 1);
     assert(spi_context.rx_q[PRIO_Q_HIGH].count == 0);
     assert(g_new_pkt_intr_count == 0);

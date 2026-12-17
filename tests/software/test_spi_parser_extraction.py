@@ -126,7 +126,7 @@ class SpiParserExtractionTests(unittest.TestCase):
 
     def test_fd_spi_handshake_credit_is_per_binding(self):
         source = (ROOT / "host/spi/esp_spi.c").read_text()
-        work = extract_typed_function(source, "esp_spi_work", "void")
+        work = extract_typed_function(source, "esp_spi_transact", "void")
         bootstrap = extract_typed_function(source, "esp_spi_bootstrap_check_boot", "int")
         for fn, consume in (
             (work, "WRITE_ONCE(context->consumed_handshake_generation, handshake_generation_before);"),
@@ -138,6 +138,22 @@ class SpiParserExtractionTests(unittest.TestCase):
         self.assertLess(work.index("esp_spi_next_slot_ready("), work.index("esp_priority_dequeue("))
         self.assertIn("consumed_handshake_generation",
                       (ROOT / "host/spi/esp_spi.h").read_text())
+
+    def test_spi_clocks_only_what_it_sends_when_nothing_is_received(self):
+        source = (ROOT / "host/spi/esp_spi.c").read_text()
+        work = extract_typed_function(source, "esp_spi_transact", "void")
+        # DATA_READY means "this slot carries data" only once HANDSHAKE is up.
+        self.assertLess(work.index('"handshake", &trans_ready'),
+                        work.index('"data-ready", &rx_pending'))
+        # Firmware that does not pack expects whole transactions.
+        self.assertIn("tx_only = pack == ESP_SPI_PACK_ON && !rx_pending;", work)
+        # Some controllers end a transfer without a receive buffer by polling.
+        self.assertIn("rx_buf = rx_skb ? skb_put(rx_skb, SPI_BUF_SIZE) : context->rx_idle;", work)
+
+        fw = (ROOT / "esp/esp_driver/network_adapter/main/spi_slave_api.c").read_text()
+        ready = fw[fw.index("void IRAM_ATTR spi_post_setup_cb"):]
+        self.assertLess(ready.index("spi_gpio_set_high(gpio_data_ready);"),
+                        ready.index("spi_gpio_set_high(gpio_handshake);"))
 
     def test_spi_firmware_workers_leave_idle_windows(self):
         fw = ROOT / "esp/esp_driver/network_adapter/main"
