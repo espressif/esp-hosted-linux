@@ -3129,6 +3129,9 @@ int esp_add_wiphy(struct esp_adapter *adapter)
 
 	wiphy->reg_notifier = esp_reg_notifier;
 
+	/* Match the firmware's WIFI_PS_NONE default regardless of kernel config. */
+	wiphy->flags &= ~WIPHY_FLAG_PS_ON_BY_DEFAULT;
+
 	/* Advertise supported cfg80211 capabilities. */
 	wiphy->flags |= WIPHY_FLAG_AP_PROBE_RESP_OFFLOAD;
 	wiphy->flags |= WIPHY_FLAG_REPORTS_OBSS;
