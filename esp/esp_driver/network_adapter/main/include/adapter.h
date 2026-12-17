@@ -97,7 +97,53 @@ enum ESP_PACKET_TYPE {
 	PACKET_TYPE_EAPOL,
 	PACKET_TYPE_RCP_SESSION,
 	PACKET_TYPE_MONITOR,
+	/* Transport-local H2E configuration, consumed by the transport.
+	 * 7 is left for the Wi-Fi TX credit report. */
+	PACKET_TYPE_TRANSPORT_CONFIG = 8,
 };
+
+/*
+ * SPI frame packing. Firmware that can pack advertises ESP_EXT_CAP_SPI_PACK
+ * in its boot event. The host then sends this payload once, as an
+ * ESP_INTERNAL_IF frame of PACKET_TYPE_TRANSPORT_CONFIG, and from the next
+ * transaction on both sides may pack data frames: STA, AP and test frames
+ * back to back, each starting 4-byte aligned, ended by an all-zero header or
+ * by the end of the transaction. Other frames still travel one per
+ * transaction. The firmware drops the setting with every boot event.
+ *
+ * The firmware raises DATA_READY before it arms a transaction that carries
+ * anything to the host, and keeps it high until then. If DATA_READY is low
+ * once HANDSHAKE is high, the host may therefore clock only the bytes it
+ * sends, rounded up to 4.
+ *
+ * Otherwise it clocks what it sends or what the firmware may have for it,
+ * whichever is longer. The firmware limits the next transaction when it arms
+ * the current one, and says so in an esp_spi_pack_end after the last frame,
+ * 4-byte aligned, or after the header of an idle transaction. If the host did
+ * not get an announcement, it clocks xfer_len.
+ */
+#define ESP_SPI_PACK_VERSION            1
+#define ESP_SPI_PACK_F_ENABLE           (1u << 0)
+
+struct esp_spi_pack_config {
+	uint8_t    version;
+	uint8_t    flags;
+	uint16_t   reserved;
+	/* Most bytes per transaction from now on, little-endian. */
+	uint32_t   xfer_len;
+} __packed;
+
+/* As long as a payload header, and no valid one: its if_type is 0xF. */
+#define ESP_SPI_PACK_END_MAGIC          0xFF
+
+struct esp_spi_pack_end {
+	uint8_t    magic;
+	uint8_t    reserved[7];
+	/* Most bytes the next transaction carries to the host, and their
+	 * complement, little-endian. */
+	uint16_t   next_len;
+	uint16_t   next_len_inv;
+} __packed;
 
 #define ESP_RCP_SESSION_VERSION         1
 
@@ -159,6 +205,8 @@ enum ESP_EXT_CAPABILITIES {
 	ESP_EXT_CAP_RAW_TP_FINITE = (1u << 22),
 	/* BOOT carries an independent firmware-incarnation nonce. */
 	ESP_EXT_CAP_BOOT_NONCE = (1u << 24),
+	/* SPI: several data frames per transaction, see struct esp_spi_pack_config. */
+	ESP_EXT_CAP_SPI_PACK = (1u << 26),
 };
 
 #define ESP_EXT_CAP_TRANSPORT_MASK (ESP_EXT_CAP_TRANSPORT_SDIO | \

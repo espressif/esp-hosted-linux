@@ -21,6 +21,8 @@ struct esp_if_ops {
 	u32 features;
 	/* Optional physical clock negotiation. */
 	int (*adjust_clock)(struct esp_adapter *adapter, u8 mhz);
+	/* Optional: a BOOT record's metadata (capabilities, sizes) was just committed. */
+	void (*boot_committed)(struct esp_adapter *adapter);
 	/* Optional graceful close; physical remove must still be host-safe. */
 	int (*shutdown)(void *context);
 	/* read() transfers one skb to the common RX path; NULL means no packet.
@@ -58,7 +60,9 @@ struct esp_if_ops {
 
 /*
  * esp_if_ops.features: take the transport and the L3 checksum of Wi-Fi data
- * in one pass and pass it up CHECKSUM_COMPLETE; see esp_frame_csum.h.
+ * in one pass and pass it up CHECKSUM_COMPLETE. read() hands over skbs whose
+ * cb holds a struct esp_rx_cb, zeroed or filled by esp_rx_copy_frame(); see
+ * esp_frame_csum.h.
  */
 #define ESP_IF_F_RX_CSUM		BIT(1)
 

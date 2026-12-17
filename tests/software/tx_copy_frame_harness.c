@@ -1,6 +1,6 @@
-/* The production esp_tx_copy_frame() and esp_rx_frame_sum() of
- * host/include/esp_frame_csum.h, with linear and paged skbs, against a plain
- * copy with both checksums filled in afterwards. LINUX_VERSION_CODE picks the
+/* The production esp_tx_copy_frame(), esp_rx_frame_sum() and
+ * esp_rx_copy_frame() of host/include/esp_frame_csum.h, TX with linear and
+ * paged skbs, against a plain copy with both checksums taken afterwards. LINUX_VERSION_CODE picks the
  * page fragment walk (5.11 and later) or the copy-then-sum fallback.
  * test_copy_sum.py passes the header without its #include lines.
  */
@@ -33,6 +33,8 @@ static u16 esp_wire_cpu_to_le16(u16 v) { return v; }
 
 #define KERNEL_VERSION(a, b, c) (((a) << 16) + ((b) << 8) + (c))
 #define READ_ONCE(x) (x)
+#define BIT(n) (1u << (n))
+#define BUILD_BUG_ON(c) _Static_assert(!(c), #c)
 #define ETH_HLEN 14
 #define PAGE_SIZE 4096u
 #define CHECKSUM_NONE 0
@@ -52,6 +54,7 @@ struct sk_buff {
 	u8 *head, *data;
 	u32 len, data_len;
 	u8 ip_summed;
+	u8 cb[48] __attribute__((aligned(8)));
 	u16 csum_start, csum_offset;
 	struct skb_shared_info sh;
 };
@@ -64,6 +67,14 @@ static u32 skb_headlen(const struct sk_buff *s) { return s->len - s->data_len; }
 static bool skb_is_nonlinear(const struct sk_buff *s) { return s->data_len; }
 static bool skb_has_frag_list(const struct sk_buff *s) { (void)s; return false; }
 static int skb_headroom(const struct sk_buff *s) { return (int)(s->data - s->head); }
+
+static u8 *skb_put(struct sk_buff *s, u32 n)
+{
+	u8 *tail = s->data + s->len;
+
+	s->len += n;
+	return tail;
+}
 
 static int skb_copy_bits(const struct sk_buff *s, int off, void *to, int len)
 {
@@ -236,10 +247,61 @@ static int rx_frames(void)
 	return esp_rx_frame_sum(&h, full, head);
 }
 
+/* A frame copied out of a packed transaction, with both checksums noted. */
+static int rx_copies(void)
+{
+	static u8 frame[FRAME_MAX] __attribute__((aligned(8)));
+	struct esp_payload_header *h = (void *)frame;
+	const u32 hlen = sizeof(*h);
+	int iter;
+
+	for (iter = 0; iter < 20000; iter++) {
+		struct esp_adapter a = {
+			.capabilities = rnd(4) ? ESP_CHECKSUM_ENABLED : 0 };
+		u32 len = hlen + 60 + rnd(FRAME_MAX - hlen - 60), i, flags;
+		bool wifi = rnd(8), bad = !rnd(8);
+		struct sk_buff s;
+		u16 l3;
+
+		for (i = 0; i < len; i++)
+			frame[i] = (u8)rand();
+		h->if_type = wifi ? ESP_STA_IF : ESP_HCI_IF;
+		h->packet_type = PACKET_TYPE_DATA;
+		h->offset = hlen;
+		h->len = (u16)(len - hlen);
+		h->checksum = 0;
+		h->checksum = (u16)(compute_checksum(frame, (u16)len) + bad);
+		memset(&s, 0, sizeof(s));
+		s.head = s.data = dst;
+		memset(dst, 0xa5, sizeof(dst));
+		memset(want, 0xa5, sizeof(want));
+		memcpy(want, frame, len);
+
+		esp_rx_copy_frame(&a, &s, frame, len);
+		flags = esp_rx_cb(&s)->flags;
+		if (s.len != len || memcmp(dst, want, sizeof(dst)))
+			return 1;
+		/* A bad transport checksum leaves the usual check to report it. */
+		if (!wifi || (a.capabilities && bad)) {
+			if (flags)
+				return 1;
+			continue;
+		}
+		if (flags != (ESP_RX_CB_L3_CSUM |
+			      (a.capabilities ? ESP_RX_CB_CSUM_OK : 0)))
+			return 1;
+		l3 = csum_fold(csum_partial(frame + hlen + ETH_HLEN,
+					    (int)(len - hlen - ETH_HLEN), 0));
+		if (csum_fold(esp_rx_cb(&s)->l3_csum) != l3)
+			return 1;
+	}
+	return 0;
+}
+
 int main(void)
 {
 	srand(1);
-	if (tx_frames() || rx_frames()) {
+	if (tx_frames() || rx_frames() || rx_copies()) {
 		printf("frame checksum: FAIL\n");
 		return 1;
 	}

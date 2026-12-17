@@ -70,9 +70,20 @@ The driver queries these pins via the standard Linux GPIO descriptor API and req
 
 ## Transfer size, mode, and clock
 
-Host-side framing uses `SPI_BUF_SIZE = 1600` bytes and defaults to SPI mode 2 (`CONFIG_ESP_SPI_MODE=2` on firmware paired with `spi-cpol` in Device Tree). Modes `0`–`3` are configurable when supported by both controllers and matched identically via Device Tree `spi-cpol`/`spi-cpha` and firmware `CONFIG_ESP_SPI_MODE`; Mode 2 is the default. Hosted frames include the 12-byte common header plus any alignment padding.
+A transfer is 1600 bytes unless both sides pack frames (see [Frame packing](#frame-packing)). The default is SPI mode 2 (`CONFIG_ESP_SPI_MODE=2` on firmware paired with `spi-cpol` in Device Tree). Modes `0`–`3` are configurable when supported by both controllers and matched identically via Device Tree `spi-cpol`/`spi-cpha` and firmware `CONFIG_ESP_SPI_MODE`; Mode 2 is the default. Hosted frames include the 12-byte common header plus any alignment padding.
 
 Linux clocks the boot-first/recovery exchange at a conservative 1 MHz. After a valid boot event, firmware's optional clock TLV selects the steady-state SPI rate subject to the Device Tree/protocol maximum. Compatible older firmware that omits the TLV falls back to the configured `clockspeed` value or the historical 10 MHz default.
+
+## Frame packing
+
+Every transaction has a fixed cost besides its time on the wire: the ESP must arm the next slot and Linux must react to Handshake. Firmware built with a transaction size above 1600 bytes offers frame packing in its boot event. The host then sends one configuration frame, and from the next transaction on both sides put several Wi-Fi data frames into one transaction. Commands, events, HCI and RCP frames still travel one per transaction.
+
+- `CONFIG_ESP_SPI_BUF_SIZE` (**Example Configuration**, default 1600, up to 8192, a multiple of 4) sets the transaction size. With 1600 packing is off and nothing changes; 3200 bytes hold two full-size frames and 4800 three. The firmware allocates `CONFIG_ESP_SPI_RX_Q_SIZE + 7` buffers of this size from internal RAM, so check the free heap before raising it.
+- Keep `CONFIG_ESP_SPI_RX_Q_SIZE` at 2 or more. With 1, a host that does not pack sends about a third slower.
+- A transaction is only as long as it has to be. When **Data Ready** is low, the host clocks only the bytes it sends. Otherwise it clocks what it sends or what the ESP may have for it, whichever is longer. The ESP announces that limit one transaction ahead, after its last frame: 1600 bytes while frames come one at a time, the full size during a stream. If the host got no announcement, for example after a transfer error, it clocks the full size.
+- The host module parameter `spi_pack=0` turns packing off.
+
+An older host or an older firmware needs no change: the pair then uses one frame per 1600-byte transaction.
 
 ## Transfer sequence
 

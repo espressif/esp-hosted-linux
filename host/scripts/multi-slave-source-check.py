@@ -301,6 +301,10 @@ def main() -> int:
     # physical remove must return the controller fields to their pre-bind
     # values. Probe-error-only restoration is insufficient after a rebind.
     spi_release = function_body(src["spi"], "esp_spi_release_published_context")
+    spi_cancel = function_body(src["spi"], "esp_spi_cancel_work")
+    require("SPI", "cancel_work_sync(&context->spi_work)" in spi_cancel and
+            "cancel_work_sync(&context->tx_work)" in spi_cancel,
+            "SPI teardown leaves one of the transfer works running", errors)
     require("SPI",
             "esp_spi_release_published_context(context, false)" in src["spi"] and
             "esp_spi_release_published_context(context, true)" in src["spi"] and
@@ -308,7 +312,7 @@ def main() -> int:
                     "esp_stop_adapter_control_work(adapter)",
                     "cancel_work_sync(&context->reset_work)",
                     "esp_spi_release_irqs(context, spi)",
-                    "cancel_work_sync(&context->spi_work)",
+                    "esp_spi_cancel_work(context)",
                     "esp_drain_adapter_work(adapter)",
                     "esp_remove_card(adapter, false)",
                     "esp_spi_restore_config(spi,",
@@ -462,7 +466,7 @@ def main() -> int:
     # queue-depth statistic: an RCP skb must retain its kref until the SPI
     # physical transfer, SDIO aggregate CMD53 or USB URB completion.
     spi_worker = re.search(
-        r"(?s)static void esp_spi_work\(.*?(?=static void spi_release_reset_gpio)",
+        r"(?s)static void esp_spi_transact\(.*?(?=static void spi_release_reset_gpio)",
         src["spi"],
     )
     spi_worker_src = spi_worker.group(0) if spi_worker else ""
@@ -2085,12 +2089,12 @@ def main() -> int:
 
     # Raw mode is a bitmask: bidirectional must use the same H2E queue
     # resume, immutable producer sequence and completion accounting as TX-only.
-    for bus in ("spi", "sdio"):
+    for bus, uses in (("spi", 4), ("sdio", 3)):
         require("RAW_TP",
                 not re.search(r"esp_" + bus +
                               r"_raw_tp_mode\(context\)\s*==\s*ESP_TEST_RAW_TP_HOST_TO_ESP",
                               src[bus]) and
-                src[bus].count("esp_" + bus + "_raw_tp_mode(context) & ESP_TEST_RAW_TP_HOST_TO_ESP") == 3,
+                src[bus].count("esp_" + bus + "_raw_tp_mode(context) & ESP_TEST_RAW_TP_HOST_TO_ESP") == uses,
                 f"{bus} H2E queue/accounting must also support bidirectional mode",
                 errors)
     require("RAW_TP",

@@ -119,6 +119,28 @@ module_param_cb(spi_cs_change, &esp_spi_cs_change_ops, NULL, 0644);
 MODULE_PARM_DESC(spi_cs_change,
 		 "Compatibility SPI cs_change default (runtime updates require <=1 SPI session)");
 
+/* Read at each firmware boot; a change applies from the next boot on. */
+static bool spi_pack = true;
+module_param(spi_pack, bool, 0644);
+MODULE_PARM_DESC(spi_pack,
+		 "Pack several data frames into one SPI transaction when the firmware can");
+
+static void esp_spi_boot_committed(struct esp_adapter *adapter);
+
+/* Only data frames are packed; everything else keeps a transaction to itself. */
+static inline bool esp_spi_pack_type(u8 if_type)
+{
+	return if_type == ESP_STA_IF || if_type == ESP_AP_IF ||
+	       if_type == ESP_TEST_IF;
+}
+
+/* Back to one frame per SPI_BUF_SIZE transaction until the next negotiation. */
+static void esp_spi_pack_reset(struct esp_spi_context *context)
+{
+	atomic_set(&context->pack_state, ESP_SPI_PACK_OFF);
+	WRITE_ONCE(context->xfer_len, SPI_BUF_SIZE);
+}
+
 static void esp_spi_unclaim_binding(struct esp_spi_context *ctx)
 {
 	if (!ctx || !ctx->binding_claimed)
@@ -165,6 +187,11 @@ static void esp_spi_release_context(struct esp_spi_context *ctx)
 	if (!ctx)
 		return;
 	adapter = ctx->adapter;
+	/* First: its work queues on spi_workqueue. */
+	if (ctx->tx_workqueue) {
+		destroy_workqueue(ctx->tx_workqueue);
+		ctx->tx_workqueue = NULL;
+	}
 	if (ctx->spi_workqueue) {
 		esp_spi_purge_queues(ctx);
 		destroy_workqueue(ctx->spi_workqueue);
@@ -227,11 +254,49 @@ static void esp_spi_kick(struct esp_spi_context *context)
 		queue_work(context->spi_workqueue, &context->spi_work);
 }
 
-/* Wake the worker for a frame just queued. */
-static void esp_spi_kick_tx(struct esp_spi_context *context)
+/* Nothing to send but data frames, the last of them queued by a task. */
+static bool esp_spi_task_tx_only(struct esp_spi_context *context)
 {
+	return READ_ONCE(context->tx_from_task) &&
+	       atomic_read(&context->pack_state) != ESP_SPI_PACK_WANT &&
+	       skb_queue_empty(&context->tx_q[PRIO_Q_HIGH]) &&
+	       skb_queue_empty(&context->tx_q[PRIO_Q_MID]);
+}
+
+/*
+ * Run a transaction. The worker has high priority, so a program that sends in
+ * a loop would be switched out after every frame, and each frame would take a
+ * transaction of its own. Transactions that only send what a task queued
+ * therefore run at normal priority: on a busy CPU the task runs on and fills
+ * the next one, on an idle CPU it starts at once. Everything else (receive,
+ * commands, HCI, and frames the network stack sends from softirq, mostly TCP
+ * in bursts) goes to the worker.
+ */
+static void esp_spi_wake(struct esp_spi_context *context, bool rx_pending)
+{
+	if (!spi_accepting_work(context))
+		return;
+	if (!rx_pending && context->tx_workqueue && esp_spi_task_tx_only(context))
+		queue_work(context->tx_workqueue, &context->tx_work);
+	else if (context->spi_workqueue)
+		queue_work(context->spi_workqueue, &context->spi_work);
+}
+
+/* Wait for the running transaction and drop a queued one. */
+static void esp_spi_cancel_work(struct esp_spi_context *context)
+{
+	if (context->tx_workqueue)
+		cancel_work_sync(&context->tx_work);
+	if (context->spi_workqueue)
+		cancel_work_sync(&context->spi_work);
+}
+
+/* A frame was queued; data: for a network interface. */
+static void esp_spi_kick_tx(struct esp_spi_context *context, bool data)
+{
+	WRITE_ONCE(context->tx_from_task, data && !in_serving_softirq());
 	/*
-	 * The worker can do nothing until the slave arms the next slot, and
+	 * A transaction can do nothing until the slave arms the next slot, and
 	 * the HANDSHAKE edge that announces it finds this frame. Pairs with
 	 * spi_interrupt_handler().
 	 */
@@ -239,8 +304,7 @@ static void esp_spi_kick_tx(struct esp_spi_context *context)
 	if ((u32)atomic_read(&context->handshake_generation) ==
 	    READ_ONCE(context->consumed_handshake_generation))
 		return;
-
-	esp_spi_kick(context);
+	esp_spi_wake(context, false);
 }
 
 static bool esp_spi_next_slot_ready(bool handshake,
@@ -280,7 +344,7 @@ static void esp_spi_requeue_if_pending(struct esp_spi_context *context,
 			 !skb_queue_empty(&context->tx_q[PRIO_Q_LOW]);
 
 	if (data_ready || has_tx)
-		queue_work(context->spi_workqueue, &context->spi_work);
+		esp_spi_wake(context, data_ready);
 }
 
 /*
@@ -347,8 +411,8 @@ static int esp_spi_quiesce_for_fw_reset(struct esp_adapter *adapter)
 	}
 	WRITE_ONCE(context->data_path, CLOSE_DATAPATH);
 	atomic_set(&adapter->state, ESP_CONTEXT_DISABLED);
-	if (context->spi_workqueue)
-		cancel_work_sync(&context->spi_work);
+	esp_spi_cancel_work(context);
+	esp_spi_pack_reset(context);
 	esp_spi_purge_queues(context);
 	if (adapter->if_rx_workqueue)
 		cancel_work_sync(&adapter->if_rx_work);
@@ -391,8 +455,7 @@ static int esp_spi_recover_transport(struct esp_adapter *adapter)
 		return -EAGAIN;
 
 	atomic_set(&adapter->state, ESP_CONTEXT_RX_READY);
-	if (context->spi_workqueue)
-		cancel_work_sync(&context->spi_work);
+	esp_spi_cancel_work(context);
 
 	if (test_bit(ESP_FW_RESET_EXPECTED, &adapter->state_flags)) {
 		esp_spi_purge_queues(context);
@@ -434,8 +497,7 @@ static void esp_spi_flush_if_traffic(struct esp_adapter *adapter, u8 if_type)
 		esp_queue_extract_if(&context->tx_q[q], &free_q, if_type,
 				     &context->tx_pending, NULL);
 
-	if (context->spi_workqueue)
-		cancel_work_sync(&context->spi_work);
+	esp_spi_cancel_work(context);
 
 	for (q = 0; q < MAX_PRIORITY_QUEUES; q++)
 		esp_queue_extract_if(&context->rx_q[q], &free_q, if_type,
@@ -816,6 +878,13 @@ static void esp_spi_reset_work(struct work_struct *work)
 	}
 	spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
 
+	/*
+	 * The workqueue orders this behind spi_work. tx_work has a queue of its
+	 * own: wait for it here. None of its transactions starts while
+	 * reset_attempt_id is set.
+	 */
+	cancel_work_sync(&context->tx_work);
+
 	if (context->reset_gpio) {
 		/* Boot-first rescue applies only while the initial probe has never
 		 * committed an incarnation. Once Linux explicitly decides a running
@@ -915,6 +984,7 @@ static const struct esp_if_ops if_ops = {
 	.tx_aggregate_max = ESP_TX_AGGR_SIZE_MAX,
 	.tx_aggregate_align = 1,
 	.adjust_clock = esp_spi_adjust_clock,
+	.boot_committed = esp_spi_boot_committed,
 	/* read() runs only from the common RX worker. */
 	.features	= ESP_IF_F_RX_GRO | ESP_IF_F_RX_CSUM,
 	.read		= read_packet,
@@ -956,19 +1026,19 @@ static irqreturn_t spi_data_ready_interrupt_handler(int irq, void *dev)
 }
 
 /*
- * Would esp_spi_work() use the slot HANDSHAKE just announced? It returns at
- * once when there is nothing to receive or send, so waking it then only costs
- * two context switches. No wakeup is lost: a frame queued or a DATA_READY
- * edge after this check kicks the worker by itself.
+ * Is there anything to receive in the slot HANDSHAKE just announced? A line
+ * that can only be read by sleeping cannot be read here: let the worker look.
  */
-static bool esp_spi_slot_wanted(struct esp_spi_context *context)
+static bool esp_spi_rx_wanted(struct esp_spi_context *context)
 {
-	/* A line that can only be read by sleeping cannot be read here. */
-	if (gpiod_cansleep(context->data_ready_gpio) ||
-	    gpiod_get_value(context->data_ready_gpio))
-		return true;
+	return gpiod_cansleep(context->data_ready_gpio) ||
+	       gpiod_get_value(context->data_ready_gpio);
+}
 
-	return !skb_queue_empty(&context->tx_q[PRIO_Q_HIGH]) ||
+static bool esp_spi_tx_wanted(struct esp_spi_context *context)
+{
+	return atomic_read(&context->pack_state) == ESP_SPI_PACK_WANT ||
+	       !skb_queue_empty(&context->tx_q[PRIO_Q_HIGH]) ||
 	       !skb_queue_empty(&context->tx_q[PRIO_Q_MID]) ||
 	       !skb_queue_empty(&context->tx_q[PRIO_Q_LOW]);
 }
@@ -976,6 +1046,7 @@ static bool esp_spi_slot_wanted(struct esp_spi_context *context)
 static irqreturn_t spi_interrupt_handler(int irq, void *dev)
 {
 	struct esp_spi_context *context = spi_get_drvdata((struct spi_device *)dev);
+	bool rx;
 
 	if (!context)
 		return IRQ_HANDLED;
@@ -983,9 +1054,17 @@ static irqreturn_t spi_interrupt_handler(int irq, void *dev)
 	/* Pairs with esp_spi_kick_tx(). */
 	smp_mb__after_atomic();
 
-	if (spi_accepting_work(context) && context->spi_workqueue &&
-	    esp_spi_slot_wanted(context))
-		queue_work(context->spi_workqueue, &context->spi_work);
+	/*
+	 * A transaction with nothing to receive or send returns at once, so
+	 * starting one then only costs two context switches. No wakeup is lost:
+	 * a frame queued, a config frame wanted or a DATA_READY edge after this
+	 * check starts one by itself.
+	 */
+	if (!spi_accepting_work(context))
+		return IRQ_HANDLED;
+	rx = esp_spi_rx_wanted(context);
+	if (rx || esp_spi_tx_wanted(context))
+		esp_spi_wake(context, rx);
 	return IRQ_HANDLED;
 }
 
@@ -1088,7 +1167,7 @@ static int write_packet(struct esp_adapter *adapter, struct sk_buff *skb)
 	}
 #endif
 
-	esp_spi_kick_tx(context);
+	esp_spi_kick_tx(context, prio == PRIO_Q_LOW && !raw_tp);
 	return 0;
 }
 
@@ -1245,6 +1324,9 @@ static int process_rx_buf(struct esp_spi_context *context,
 				return -EINVAL;
 			}
 			clear_bit(ESP_SPI_BOOT_RESCUE, &context->spi_flags);
+			/* A new firmware session starts unpacked. */
+			if (is_boot_evt)
+				esp_spi_pack_reset(context);
 		} else if (header->packet_type != PACKET_TYPE_COMMAND_RESPONSE ||
 			   !esp_spi_bootstrap_frame_valid(context->adapter,
 						   skb->data, false, &frame_len)) {
@@ -1297,21 +1379,288 @@ static struct sk_buff *esp_spi_idle_rx_skb(struct esp_spi_context *context)
 	return skb;
 }
 
-static void esp_spi_work(struct work_struct *work)
+/*
+ * Frame packing (struct esp_spi_pack_config). After each firmware boot that
+ * advertises ESP_EXT_CAP_SPI_PACK the worker sends one config frame (state
+ * WANT). Once it is clocked both sides pack (state ON): a transaction carries
+ * up to xfer_len bytes, data frames sit back to back 4-byte aligned, and an
+ * all-zero header, the firmware's end marker or the end of the transaction
+ * ends them.
+ */
+static void esp_spi_boot_committed(struct esp_adapter *adapter)
 {
-	struct esp_spi_context *context =
-		container_of(work, struct esp_spi_context, spi_work);
+	struct esp_spi_context *context = esp_spi_adapter_context(adapter);
+	u32 size = adapter ? READ_ONCE(adapter->tx_aggr_size) : 0;
+
+	if (!context)
+		return;
+	if (!READ_ONCE(spi_pack) ||
+	    !(READ_ONCE(adapter->ext_capabilities) & ESP_EXT_CAP_SPI_PACK)) {
+		esp_spi_pack_reset(context);
+		return;
+	}
+	/* The firmware's receive buffer is the transaction size it can take. */
+	if (size < SPI_BUF_SIZE || size > SPI_MAX_BUF_SIZE || size % 4)
+		size = SPI_BUF_SIZE;
+	WRITE_ONCE(context->xfer_len, SPI_BUF_SIZE);
+	WRITE_ONCE(context->pack_len, size);
+	atomic_set(&context->pack_state, ESP_SPI_PACK_WANT);
+	esp_spi_kick(context);
+}
+
+static void esp_spi_pack_config_frame(struct esp_spi_context *context)
+{
+	struct esp_payload_header *hdr = (void *)context->tx_buf;
+	struct esp_spi_pack_config *cfg = (void *)(hdr + 1);
+	u16 len = sizeof(*hdr) + sizeof(*cfg);
+
+	memset(context->tx_buf, 0, len);
+	hdr->if_type = ESP_INTERNAL_IF;
+	hdr->packet_type = PACKET_TYPE_TRANSPORT_CONFIG;
+	hdr->len = esp_wire_cpu_to_le16(sizeof(*cfg));
+	hdr->offset = esp_wire_cpu_to_le16(sizeof(*hdr));
+	cfg->version = ESP_SPI_PACK_VERSION;
+	cfg->flags = ESP_SPI_PACK_F_ENABLE;
+	cfg->xfer_len = esp_wire_cpu_to_le32(READ_ONCE(context->pack_len));
+	if (context->adapter->capabilities & ESP_CHECKSUM_ENABLED)
+		hdr->checksum = esp_wire_cpu_to_le16(compute_checksum(context->tx_buf, len));
+}
+
+/* The config frame was clocked: both sides pack from the next transaction. */
+static void esp_spi_pack_started(struct esp_spi_context *context)
+{
+	WRITE_ONCE(context->xfer_len, READ_ONCE(context->pack_len));
+	if (atomic_cmpxchg(&context->pack_state, ESP_SPI_PACK_WANT,
+			   ESP_SPI_PACK_ON) == ESP_SPI_PACK_WANT)
+		esp_adapter_info(context->adapter,
+				 "SPI frame packing on: up to %u bytes per transaction\n",
+				 context->xfer_len);
+	else
+		WRITE_ONCE(context->xfer_len, SPI_BUF_SIZE);
+}
+
+#if TEST_RAW_TP
+/* A host-to-ESP raw throughput frame, and its run. */
+static bool esp_spi_raw_tx_frame(struct esp_spi_context *context,
+				 const struct sk_buff *skb, u32 *run_id)
+{
+	const struct esp_payload_header *hdr = (const void *)skb->data;
+	u16 offset = esp_wire_le16_to_cpu(hdr->offset);
+
+	*run_id = 0;
+	if (!(esp_spi_raw_tp_mode(context) & ESP_TEST_RAW_TP_HOST_TO_ESP) ||
+	    hdr->if_type != ESP_TEST_IF)
+		return false;
+	if (offset + sizeof(struct raw_tp_packet) <= skb->len)
+		*run_id = esp_wire_le32_to_cpu(
+			((const struct raw_tp_packet *)(skb->data + offset))->run_id);
+	return true;
+}
+
+/* The producer owns the wire sequence; only the checksum is (re)computed. */
+static void esp_spi_raw_tx_checksum(struct esp_spi_context *context,
+				    struct sk_buff *skb)
+{
+	struct esp_payload_header *hdr = (void *)skb->data;
+
+	if (!(context->adapter->capabilities & ESP_CHECKSUM_ENABLED))
+		return;
+	hdr->checksum = 0;
+	hdr->checksum = esp_wire_cpu_to_le16(compute_checksum(skb->data,
+			esp_wire_le16_to_cpu(hdr->len) +
+			esp_wire_le16_to_cpu(hdr->offset)));
+}
+#endif
+
+/* Unlink the next low-priority frame if it can follow at offset at. */
+static struct sk_buff *esp_spi_pack_next(struct esp_spi_context *context,
+					 u32 at, u32 limit, u32 raw_count,
+					 u32 raw_run_id, bool *raw, u32 *run_id)
+{
+	struct sk_buff_head *q = &context->tx_q[PRIO_Q_LOW];
+	struct sk_buff *skb;
+
+	*raw = false;
+	spin_lock_bh(&q->lock);
+	skb = skb_peek(q);
+	if (skb && (skb->len < sizeof(struct esp_payload_header) ||
+		    at + skb->len > limit ||
+		    !esp_spi_pack_type(((struct esp_payload_header *)skb->data)->if_type)))
+		skb = NULL;
+#if TEST_RAW_TP
+	if (skb) {
+		*raw = esp_spi_raw_tx_frame(context, skb, run_id);
+		/* A frame of another run waits for the next transaction. */
+		if (*raw && raw_count && *run_id != raw_run_id)
+			skb = NULL;
+	}
+#endif
+	if (skb)
+		__skb_unlink(skb, q);
+	spin_unlock_bh(&q->lock);
+	return skb;
+}
+
+/*
+ * Copy queued data frames after the first (pos bytes in tx_buf) while they
+ * fit in limit bytes, keeping them on packed until the transfer is over.
+ * Returns the end of the last frame.
+ */
+static u32 esp_spi_pack_tx(struct esp_spi_context *context,
+			   struct sk_buff_head *packed, u32 pos, u32 limit,
+			   u32 *raw_count, u32 *raw_run_id)
+{
+	struct sk_buff *skb;
+	u32 at, run_id = 0;
+	bool raw;
+
+	while ((at = ALIGN(pos, 4)) + sizeof(struct esp_payload_header) <= limit &&
+	       (skb = esp_spi_pack_next(context, at, limit, *raw_count,
+					*raw_run_id, &raw, &run_id))) {
+		struct esp_payload_header *hdr = (void *)skb->data;
+		struct esp_skb_cb *cb = (struct esp_skb_cb *)skb->cb;
+
+		if (atomic_read(&context->tx_pending))
+			atomic_dec(&context->tx_pending);
+		if ((hdr->if_type == ESP_STA_IF || hdr->if_type == ESP_AP_IF) &&
+		    cb->priv && atomic_read(&context->tx_pending) < TX_RESUME_THRESHOLD)
+			esp_tx_resume(cb->priv);
+#if TEST_RAW_TP
+		if (raw) {
+			esp_spi_raw_tx_checksum(context, skb);
+			if (!(*raw_count)++)
+				*raw_run_id = run_id;
+		}
+		if ((esp_spi_raw_tp_mode(context) & ESP_TEST_RAW_TP_HOST_TO_ESP) &&
+		    atomic_read(&context->tx_pending) < TX_RESUME_THRESHOLD)
+			esp_raw_tp_queue_resume(context->adapter);
+#endif
+		memset(context->tx_buf + pos, 0, at - pos);
+		esp_tx_copy_frame(context->adapter, context->tx_buf + at, skb);
+		pos = at + skb->len;
+		__skb_queue_tail(packed, skb);
+	}
+	return pos;
+}
+
+/* tx_buf is reused: end the frames with a zero header where one fits. */
+static void esp_spi_pack_end(struct esp_spi_context *context, u32 end, u32 limit)
+{
+	u32 stop = min_t(u32, ALIGN(end, 4) + sizeof(struct esp_payload_header), limit);
+
+	if (stop > end)
+		memset(context->tx_buf + end, 0, stop - end);
+}
+
+static void esp_spi_free_packed(struct sk_buff_head *packed)
+{
+	struct sk_buff *skb;
+
+	while ((skb = __skb_dequeue(packed)))
+		dev_kfree_skb(skb);
+}
+
+/* The firmware's mark after its last frame; takes over the limit it sets. */
+static bool esp_spi_rx_end(struct esp_spi_context *context, const void *at)
+{
+	const struct esp_spi_pack_end *end = at;
+	u16 next = esp_wire_le16_to_cpu(end->next_len);
+
+	BUILD_BUG_ON(sizeof(*end) != sizeof(struct esp_payload_header));
+	if (end->magic != ESP_SPI_PACK_END_MAGIC)
+		return false;
+	if (next >= sizeof(*end) &&
+	    (u16)~next == esp_wire_le16_to_cpu(end->next_len_inv))
+		context->rx_len = ALIGN(next, 4);
+	return true;
+}
+
+/* Whether rx_idle holds an idle transaction; it has nothing but the limit. */
+static bool esp_spi_rx_idle(struct esp_spi_context *context, u32 xfer_len)
+{
+	const struct esp_payload_header *hdr = (const void *)context->rx_idle;
+
+	if (!spi_is_dummy_rx(hdr))
+		return false;
+	if (xfer_len >= sizeof(*hdr) + sizeof(struct esp_spi_pack_end))
+		esp_spi_rx_end(context, hdr + 1);
+	return true;
+}
+
+/*
+ * A packed transaction landed in rx_idle: copy each frame into its own skb
+ * and pass it to process_rx_buf(), which validates it as before. A header
+ * whose span does not fit goes over whole so process_rx_buf() rejects it.
+ */
+static void esp_spi_rx_packed(struct esp_spi_context *context, u32 xfer_len)
+{
+	const u8 *buf = context->rx_idle;
+	bool more = true;
+	u32 pos = 0;
+
+	if (esp_spi_rx_idle(context, xfer_len))
+		return;
+
+	while (pos + sizeof(struct esp_payload_header) <= xfer_len) {
+		const struct esp_payload_header *hdr = (const void *)(buf + pos);
+		u32 len = esp_wire_le16_to_cpu(hdr->len);
+		u32 span = len + esp_wire_le16_to_cpu(hdr->offset);
+		struct sk_buff *skb;
+
+		if (pos && (esp_spi_rx_end(context, hdr) || !more ||
+			    !memchr_inv(hdr, 0, sizeof(*hdr))))
+			break;
+		more = esp_spi_pack_type(hdr->if_type);
+		if (!len || span > xfer_len - pos)
+			span = xfer_len - pos;
+		skb = esp_spi_alloc_skb(span);
+		if (!skb) {
+			/* As in esp_spi_idle_rx_skb(), for every frame left. */
+			esp_err("Failed to alloc SPI RX skb; frames lost, resetting firmware\n");
+			esp_restart_firmware(context->adapter);
+			return;
+		}
+		/* One pass: copy, and sum a Wi-Fi data frame for the checks
+		 * process_rx_packet() and the stack would otherwise repeat. */
+		esp_rx_copy_frame(context->adapter, skb, hdr, span);
+		if (process_rx_buf(context, skb, true)) {
+			dev_kfree_skb(skb);
+			break;
+		}
+		pos = ALIGN(pos + span, 4);
+	}
+}
+
+/*
+ * A transfer in one direction needs no buffer for the other one. Lend one to
+ * a controller with DMA, which moves it for free: some end a send-only
+ * transfer by polling. Without DMA the CPU would copy it for nothing.
+ */
+static bool esp_spi_lend_idle_buf(struct esp_spi_context *context)
+{
+	return ESP_FD_CONTROLLER(context->esp_spi_dev)->can_dma;
+}
+
+/* One transaction, if a slot is free and there is anything to transfer. */
+static void esp_spi_transact(struct esp_spi_context *context)
+{
 	struct spi_transfer trans;
 	struct sk_buff *rx_skb = NULL, *src_skb = NULL;
 	struct esp_skb_cb *cb = NULL;
 	struct esp_payload_header *payload_header = NULL;
+	struct sk_buff_head packed;
 	u8 *rx_buf = NULL;
 	int ret = 0;
 	bool trans_ready, rx_pending;
 	u32 handshake_generation_before;
 	bool raw_tx = false;
 	u32 raw_run_id = 0;
+	u32 raw_count = 0;
 	u32 copy_len = 0;
+	u32 xfer_len = SPI_BUF_SIZE;
+	int pack;
+	bool tx_only;
+	bool send_cfg = false;
 	u8 cmd_code = 0;
 	u16 cmd_seq = 0;
 	bool is_cmd = false;
@@ -1338,9 +1687,15 @@ static void esp_spi_work(struct work_struct *work)
 				     handshake_generation_before))
 		return;
 
+	pack = atomic_read(&context->pack_state);
+	if (pack == ESP_SPI_PACK_ON)
+		xfer_len = READ_ONCE(context->xfer_len);
+
 	if (READ_ONCE(context->data_path) &&
 	    atomic_read(&context->adapter->state) >= ESP_CONTEXT_READY) {
-		has_tx = !skb_queue_empty(&context->tx_q[PRIO_Q_HIGH]) ||
+		send_cfg = pack == ESP_SPI_PACK_WANT;
+		has_tx = send_cfg ||
+			 !skb_queue_empty(&context->tx_q[PRIO_Q_HIGH]) ||
 			 !skb_queue_empty(&context->tx_q[PRIO_Q_MID]) ||
 			 !skb_queue_empty(&context->tx_q[PRIO_Q_LOW]);
 	}
@@ -1348,8 +1703,9 @@ static void esp_spi_work(struct work_struct *work)
 	if (!rx_pending && !has_tx)
 		return;
 
-	/* Only advertised RX needs an skb up front; see esp_spi_idle_rx_skb(). */
-	if (rx_pending) {
+	/* Only advertised RX needs an skb up front; see esp_spi_idle_rx_skb().
+	 * A packed transaction always lands in rx_idle; see esp_spi_rx_packed(). */
+	if (rx_pending && pack != ESP_SPI_PACK_ON) {
 		rx_skb = esp_spi_alloc_skb(SPI_BUF_SIZE);
 		if (!rx_skb) {
 			esp_err("Failed to alloc SPI RX skb; pausing for transport recovery\n");
@@ -1358,7 +1714,9 @@ static void esp_spi_work(struct work_struct *work)
 		}
 	}
 
-	if (READ_ONCE(context->data_path) &&
+	__skb_queue_head_init(&packed);
+	/* The config frame takes this transaction; queued frames wait. */
+	if (!send_cfg && READ_ONCE(context->data_path) &&
 	    atomic_read(&context->adapter->state) >= ESP_CONTEXT_READY) {
 		src_skb = esp_priority_dequeue(context->tx_q);
 		if (src_skb) {
@@ -1388,57 +1746,66 @@ static void esp_spi_work(struct work_struct *work)
 		}
 	}
 
-	if (!rx_pending && !src_skb)
+	if (!rx_pending && !src_skb && !send_cfg)
 		return;
 
 	memset(&trans, 0, sizeof(trans));
 	trans.speed_hz = READ_ONCE(context->esp_spi_dev->max_speed_hz);
 
-	if (src_skb) {
-		copy_len = min_t(u32, src_skb->len, (u32)SPI_BUF_SIZE);
+	if (send_cfg) {
+		esp_spi_pack_config_frame(context);
+		trans.tx_buf = context->tx_buf;
+	} else if (src_skb) {
+		copy_len = min_t(u32, src_skb->len, xfer_len);
 		payload_header = (struct esp_payload_header *)src_skb->data;
 		is_cmd = esp_tx_get_cmd_info(src_skb, &cmd_code, &cmd_seq);
 		is_stateful_pkt = esp_tx_is_stateful_packet(src_skb);
 #if TEST_RAW_TP
-		if ((esp_spi_raw_tp_mode(context) & ESP_TEST_RAW_TP_HOST_TO_ESP) &&
-		    payload_header->if_type == ESP_TEST_IF) {
-			u16 offset = esp_wire_le16_to_cpu(payload_header->offset);
-			if (offset + sizeof(struct raw_tp_packet) <= src_skb->len) {
-				struct raw_tp_packet *tp_pkt = (struct raw_tp_packet *)(src_skb->data + offset);
-				raw_run_id = esp_wire_le32_to_cpu(tp_pkt->run_id);
-			}
-			/* The producer owns the wire sequence; do not rewrite it. */
-			if (context->adapter->capabilities & ESP_CHECKSUM_ENABLED) {
-				payload_header->checksum = 0;
-				payload_header->checksum = esp_wire_cpu_to_le16(compute_checksum(
-					src_skb->data,
-					esp_wire_le16_to_cpu(payload_header->len) +
-					esp_wire_le16_to_cpu(payload_header->offset)));
-			}
-			raw_tx = true;
+		if (esp_spi_raw_tx_frame(context, src_skb, &raw_run_id)) {
+			esp_spi_raw_tx_checksum(context, src_skb);
+			raw_count = 1;
 		}
 #endif
 		/* The slave reads header len + offset bytes; the tail is not
-		 * cleared. */
-		if (likely(src_skb->len <= SPI_BUF_SIZE))
+		 * cleared, except for the zero header that ends packed frames. */
+		if (likely(src_skb->len <= xfer_len))
 			esp_tx_copy_frame(context->adapter, context->tx_buf, src_skb);
 		else
 			WARN_ON_ONCE(skb_copy_bits(src_skb, 0, context->tx_buf,
 						   copy_len));
+		if (pack == ESP_SPI_PACK_ON) {
+			if (esp_spi_pack_type(payload_header->if_type))
+				copy_len = esp_spi_pack_tx(context, &packed, copy_len,
+							   xfer_len, &raw_count,
+							   &raw_run_id);
+			esp_spi_pack_end(context, copy_len, xfer_len);
+		}
+		raw_tx = raw_count;
 		/* Retain source skb ownership through the synchronous transfer.
 		 * In particular, the RCP skb destructor must not return its
 		 * userspace TX credit before the physical SPI handoff ends. */
 
 		trans.tx_buf = context->tx_buf;
 		esp_hex_dump_verbose("tx: ", trans.tx_buf, 32);
-	} else {
+	} else if (esp_spi_lend_idle_buf(context)) {
 		trans.tx_buf = context->tx_idle;
 	}
 
+	/*
+	 * With packing, clock what we send or what the firmware may have for
+	 * us, whichever is longer. With DATA_READY low it has nothing.
+	 */
+	tx_only = pack == ESP_SPI_PACK_ON && !rx_pending;
+	if (pack == ESP_SPI_PACK_ON)
+		xfer_len = min_t(u32, xfer_len,
+				 max_t(u32, ALIGN(copy_len, 4),
+				       tx_only ? 0 : context->rx_len));
+
 	/* The controller writes all of rx_buf on success. */
-	rx_buf = rx_skb ? skb_put(rx_skb, SPI_BUF_SIZE) : context->rx_idle;
+	if (!tx_only || esp_spi_lend_idle_buf(context))
+		rx_buf = rx_skb ? skb_put(rx_skb, SPI_BUF_SIZE) : context->rx_idle;
 	trans.rx_buf = rx_buf;
-	trans.len = SPI_BUF_SIZE;
+	trans.len = xfer_len;
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 15, 0))
 	if (READ_ONCE(context->cs_change))
@@ -1453,7 +1820,7 @@ static void esp_spi_work(struct work_struct *work)
 	if (!spi_accepting_work(context)) {
 #if TEST_RAW_TP
 		if (raw_tx)
-			esp_raw_tp_tx_failed_run(context->adapter, raw_run_id, 1);
+			esp_raw_tp_tx_failed_run(context->adapter, raw_run_id, raw_count);
 #endif
 		/*
 		 * The skb has already been consumed from the host queue. Commands
@@ -1465,22 +1832,26 @@ static void esp_spi_work(struct work_struct *work)
 				   -ESHUTDOWN, false);
 		if (src_skb)
 			dev_kfree_skb(src_skb);
+		esp_spi_free_packed(&packed);
 		dev_kfree_skb(rx_skb);
 		return;
 	}
 
-	/* Only this binding's ordered worker consumes its handshake credit. */
+	/* Only the holder of xfer_lock consumes the handshake credit. */
 	WRITE_ONCE(context->consumed_handshake_generation, handshake_generation_before);
+	/* The full size, unless this transaction tells us less. */
+	context->rx_len = SPI_MAX_BUF_SIZE;
 	ret = spi_sync_transfer(context->esp_spi_dev, &trans, 1);
 	if (ret) {
 #if TEST_RAW_TP
 		if (raw_tx)
-			esp_raw_tp_tx_failed_run(context->adapter, raw_run_id, 1);
+			esp_raw_tp_tx_failed_run(context->adapter, raw_run_id, raw_count);
 #endif
 		esp_err("SPI Transaction failed: %d", ret);
 		spi_notify_tx_lost(context, is_cmd, is_stateful_pkt, cmd_code, cmd_seq, ret, true);
 		if (src_skb)
 			dev_kfree_skb(src_skb);
+		esp_spi_free_packed(&packed);
 		dev_kfree_skb(rx_skb);
 	} else {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 3, 0)
@@ -1492,18 +1863,50 @@ static void esp_spi_work(struct work_struct *work)
 				 trans.speed_hz, trans.effective_speed_hz);
 		}
 #endif
+		/* Before this transaction's RX: a boot event in it resets packing. */
+		if (send_cfg)
+			esp_spi_pack_started(context);
 #if TEST_RAW_TP
 		if (raw_tx)
-			esp_raw_tp_tx_complete(context->adapter, raw_run_id, 1);
+			esp_raw_tp_tx_complete(context->adapter, raw_run_id, raw_count);
 #endif
-		if (!rx_skb)
-			rx_skb = esp_spi_idle_rx_skb(context);
-		if (rx_skb && process_rx_buf(context, rx_skb, rx_pending))
-			dev_kfree_skb(rx_skb);
+		if (tx_only) {
+			/* An idle slot, seen only if the controller got a buffer. */
+			if (rx_buf)
+				esp_spi_rx_idle(context, xfer_len);
+		} else if (pack == ESP_SPI_PACK_ON) {
+			esp_spi_rx_packed(context, xfer_len);
+		} else {
+			if (!rx_skb)
+				rx_skb = esp_spi_idle_rx_skb(context);
+			if (rx_skb && process_rx_buf(context, rx_skb, rx_pending))
+				dev_kfree_skb(rx_skb);
+		}
 		if (src_skb)
 			dev_kfree_skb(src_skb);
+		esp_spi_free_packed(&packed);
 		esp_spi_requeue_if_pending(context, handshake_generation_before);
 	}
+}
+
+static void esp_spi_work(struct work_struct *work)
+{
+	struct esp_spi_context *context =
+		container_of(work, struct esp_spi_context, spi_work);
+
+	mutex_lock(&context->xfer_lock);
+	esp_spi_transact(context);
+	mutex_unlock(&context->xfer_lock);
+}
+
+static void esp_spi_tx_work(struct work_struct *work)
+{
+	struct esp_spi_context *context =
+		container_of(work, struct esp_spi_context, tx_work);
+
+	mutex_lock(&context->xfer_lock);
+	esp_spi_transact(context);
+	mutex_unlock(&context->xfer_lock);
 }
 
 static void spi_release_reset_gpio(void *data)
@@ -1533,7 +1936,7 @@ static void esp_spi_release_published_context(struct esp_spi_context *context,
 	cancel_work_sync(&context->reset_work);
 	WRITE_ONCE(context->reset_attempt_id, 0);
 	esp_spi_release_irqs(context, spi);
-	cancel_work_sync(&context->spi_work);
+	esp_spi_cancel_work(context);
 	esp_spi_purge_queues(context);
 	esp_drain_adapter_work(adapter);
 	esp_remove_card(adapter, false);
@@ -1574,9 +1977,10 @@ int esp_spi_fd_probe(struct spi_device *spi)
 	 * kmalloc memory is DMA-safe. tx_buf starts zeroed, so its tail only
 	 * ever holds bytes of earlier outgoing frames.
 	 */
-	context->tx_buf = kzalloc(SPI_BUF_SIZE, GFP_KERNEL);
-	context->tx_idle = kzalloc(SPI_BUF_SIZE, GFP_KERNEL);
-	context->rx_idle = kmalloc(SPI_BUF_SIZE, GFP_KERNEL);
+	context->tx_buf = kzalloc(SPI_MAX_BUF_SIZE, GFP_KERNEL);
+	context->tx_idle = kzalloc(SPI_MAX_BUF_SIZE, GFP_KERNEL);
+	context->rx_idle = kmalloc(SPI_MAX_BUF_SIZE, GFP_KERNEL);
+	esp_spi_pack_reset(context);
 	if (!context->tx_buf || !context->tx_idle || !context->rx_idle) {
 		kfree(context->tx_buf);
 		kfree(context->tx_idle);
@@ -1593,11 +1997,13 @@ int esp_spi_fd_probe(struct spi_device *spi)
 	context->spi_clk_mhz = context->requested_clk_mhz ?
 		context->requested_clk_mhz : SPI_INITIAL_CLK_MHZ;
 	mutex_init(&context->reset_lock);
+	mutex_init(&context->xfer_lock);
 	atomic_set(&context->tx_pending, 0);
 	atomic_set(&context->reboot_cmd_seq, 0);
 	atomic_set(&context->handshake_generation, 0);
 	INIT_WORK(&context->spi_work, esp_spi_work);
 	INIT_WORK(&context->reset_work, esp_spi_reset_work);
+	INIT_WORK(&context->tx_work, esp_spi_tx_work);
 	for (q = 0; q < MAX_PRIORITY_QUEUES; q++) {
 		skb_queue_head_init(&context->tx_q[q]);
 		skb_queue_head_init(&context->rx_q[q]);
@@ -1605,13 +2011,16 @@ int esp_spi_fd_probe(struct spi_device *spi)
 	context->spi_workqueue = alloc_ordered_workqueue("ESP_SPI_WORK_QUEUE_%d",
 					WQ_HIGHPRI | WQ_MEM_RECLAIM,
 					context->adapter->instance_id);
-	if (!context->spi_workqueue) {
+	context->tx_workqueue = alloc_workqueue("ESP_SPI_TX_%d",
+					WQ_MEM_RECLAIM, 0,
+					context->adapter->instance_id);
+	if (!context->spi_workqueue || !context->tx_workqueue) {
 		status = -ENOMEM;
 		goto fail_binding;
 	}
 	/* Publish the complete binding before any recovery/event callback can
 	 * acquire if_context. The acquire load observes both bus and if_ops. */
-	/* esp_spi_work() copies every frame into tx_buf with
+	/* esp_spi_transact() copies every frame into tx_buf with
 	 * esp_tx_copy_frame(): no alignment copy, checksums on the way. */
 	WRITE_ONCE(context->adapter->tx_caps,
 		   ESP_IF_TX_CAP_INPLACE_UNALIGNED | ESP_IF_TX_CAP_COPY_CSUM);
