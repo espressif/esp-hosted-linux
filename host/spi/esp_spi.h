@@ -81,6 +81,8 @@ struct esp_spi_context {
 	u32                         spi_max_hz;
 	u32                         logged_request_hz;
 	u32                         logged_effective_hz;
+	/* Rate last programmed with spi_setup(); see esp_spi_sync_clock(). */
+	u32                         setup_hz;
 	uint8_t                     requested_clk_mhz;
 	uint8_t                     spi_clk_mhz;
 	uint8_t                     reserved;

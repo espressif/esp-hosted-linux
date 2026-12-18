@@ -549,6 +549,49 @@ static void esp_spi_restore_startup_clock(struct esp_spi_context *context)
 			(u32)context->spi_clk_mhz * NUMBER_1M;
 }
 
+/*
+ * Program the controller through spi_setup() when spi->max_speed_hz changed
+ * since the last call.
+ *
+ * Some controllers set SCLK only in their ->setup() callback and ignore
+ * spi_transfer.speed_hz; the SigmaStar SSD20x mspi driver is one. On those,
+ * writing a new rate to max_speed_hz alone leaves the wire at the rate of
+ * the last spi_setup(), the 1 MHz bootstrap clock from probe. Other
+ * controllers already follow speed_hz and only see one extra spi_setup()
+ * per clock change.
+ *
+ * spi_setup() must not run while a transfer for this device is in flight.
+ * Call this only right before this driver's own transfers: under xfer_lock,
+ * or from reset_work while normal traffic is gated.
+ */
+static void esp_spi_sync_clock(struct esp_spi_context *context)
+{
+	struct spi_device *spi = context->esp_spi_dev;
+	u32 hz = READ_ONCE(spi->max_speed_hz);
+	int ret;
+
+	if (!hz || hz == context->setup_hz)
+		return;
+	ret = spi_setup(spi);
+	if (ret) {
+		esp_adapter_err(context->adapter,
+			"spi_setup() at %u Hz failed: %d; staying at %u Hz\n",
+			hz, ret, context->setup_hz);
+		WRITE_ONCE(spi->max_speed_hz, context->setup_hz);
+		WRITE_ONCE(context->spi_clk_mhz,
+			   min_t(u32, context->setup_hz / NUMBER_1M, 255U));
+		if (spi_setup(spi))
+			esp_adapter_err(context->adapter,
+				"spi_setup() back at %u Hz failed\n",
+				context->setup_hz);
+		return;
+	}
+	/* The core or the controller may adjust the rate it was given. */
+	context->setup_hz = READ_ONCE(spi->max_speed_hz);
+	esp_adapter_info(context->adapter,
+		"SPI clock set through spi_setup(): %u Hz\n", context->setup_hz);
+}
+
 static int esp_spi_pulse_reset_gpio_locked(struct esp_spi_context *context,
 					   unsigned int settle_ms,
 					   const char *reason)
@@ -781,6 +824,8 @@ static int esp_spi_bootstrap_check_boot(struct esp_adapter *adapter,
 	context->spi_clk_mhz = SPI_BOOTSTRAP_CLK_MHZ;
 	context->esp_spi_dev->max_speed_hz =
 		SPI_BOOTSTRAP_CLK_MHZ * NUMBER_1M;
+	/* Also on controllers that ignore speed_hz below. */
+	esp_spi_sync_clock(context);
 	deadline = jiffies + msecs_to_jiffies(allow_firmware_reboot ?
 				 SPI_REBOOT_ACK_TIMEOUT_MS : 400);
 	while (time_before(jiffies, deadline)) {
@@ -1805,6 +1850,7 @@ static void esp_spi_transact(struct esp_spi_context *context)
 		return;
 
 	memset(&trans, 0, sizeof(trans));
+	esp_spi_sync_clock(context);
 	trans.speed_hz = READ_ONCE(context->esp_spi_dev->max_speed_hz);
 
 	if (send_cfg) {
@@ -2188,6 +2234,7 @@ int esp_spi_fd_probe(struct spi_device *spi)
 		esp_err("Failed to setup SPI device: %d\n", status);
 		goto err_clear_dev;
 	}
+	context->setup_hz = spi->max_speed_hz;
 	if (spi->mode & ~(SPI_CPHA | SPI_CPOL | SPI_CS_HIGH)) {
 		esp_err("SPI controller restored unsupported mode flags 0x%x after setup\n",
 			spi->mode);

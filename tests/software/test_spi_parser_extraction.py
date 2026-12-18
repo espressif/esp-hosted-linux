@@ -124,6 +124,45 @@ class SpiParserExtractionTests(unittest.TestCase):
         self.assertNotIn(".mode = SPI_MODE_2", fw_source)
         self.assertIn("CONFIG_ESP_SPI_MODE < SPI_MODE_0 || CONFIG_ESP_SPI_MODE > SPI_MODE_3", fw_source)
 
+        # CPHA=1 MISO pull-down option must remain gated to Mode 1/3 and apply after spi_slave_initialize()
+        self.assertIn("config ESP_SPI_MISO_PULLDOWN", spi_menu)
+        miso_pd_block = spi_menu.split("config ESP_SPI_MISO_PULLDOWN", 1)[1].split("config ", 1)[0]
+        self.assertIn("depends on ESP_SPI_MODE = 1 || ESP_SPI_MODE = 3", miso_pd_block)
+        self.assertIn("default y", miso_pd_block)
+
+        spi_init = extract_typed_function(
+            fw_source, "esp_spi_init", "interface_handle_t *"
+        )
+        self.assertIn("CONFIG_ESP_SPI_MISO_PULLDOWN", spi_init)
+        self.assertIn("CONFIG_ESP_SPI_MODE == SPI_MODE_1 || CONFIG_ESP_SPI_MODE == SPI_MODE_3", spi_init)
+        self.assertIn("gpio_set_pull_mode(GPIO_MISO, GPIO_PULLDOWN_ONLY)", spi_init)
+        self.assertLess(
+            spi_init.index("spi_slave_initialize("),
+            spi_init.index("gpio_set_pull_mode(GPIO_MISO, GPIO_PULLDOWN_ONLY)"),
+        )
+
+    def test_fd_spi_clock_changes_reach_setup_only_controllers(self):
+        source = (ROOT / "host/spi/esp_spi.c").read_text()
+        sync = extract_typed_function(source, "esp_spi_sync_clock", "void")
+        self.assertIn("hz == context->setup_hz", sync)
+        self.assertIn("spi_setup(spi)", sync)
+        # spi_setup() runs only right before this driver's own transfers.
+        work = extract_typed_function(source, "esp_spi_transact", "void")
+        self.assertLess(work.index("esp_spi_sync_clock(context);"),
+                        work.index("trans.speed_hz = READ_ONCE("))
+        bootstrap = extract_typed_function(source, "esp_spi_bootstrap_check_boot", "int")
+        for fn in (work, bootstrap):
+            self.assertLess(fn.index("esp_spi_sync_clock(context);"),
+                            fn.index("spi_sync_transfer("))
+        # The boot event and reset paths only record the rate: a transfer
+        # may be in flight when they run.
+        for name in ("adjust_spi_clock", "esp_spi_restore_startup_clock"):
+            with self.subTest(function=name):
+                self.assertNotIn("spi_setup(", extract_typed_function(source, name, "void"))
+        probe = source[source.index("\nint esp_spi_fd_probe("):]
+        self.assertLess(probe.index("status = spi_setup(spi);"),
+                        probe.index("context->setup_hz = spi->max_speed_hz;"))
+
     def test_fd_spi_handshake_credit_is_per_binding(self):
         source = (ROOT / "host/spi/esp_spi.c").read_text()
         work = extract_typed_function(source, "esp_spi_transact", "void")

@@ -158,7 +158,7 @@ The kernel build directory must be prepared for external modules and match the m
 
 Choose the ESP transport under **Example Configuration → Transport layer**.
 
-SPI and SPI-HD/QSPI use the default GPIO assignments shown in menuconfig and [Hardware setup](getting-started/hardware-setup.md). Select custom GPIOs only if required by the board wiring. Match the configured SPI mode on the host.
+SPI and SPI-HD/QSPI use the default GPIO assignments shown in menuconfig and [Hardware setup](getting-started/hardware-setup.md). Select custom GPIOs only if required by the board wiring. Match the configured SPI mode on the host. In `CPHA=1` modes (1 and 3), firmware enables the MISO pull-down `CONFIG_ESP_SPI_MISO_PULLDOWN` by default; disable it only if the board biases MISO externally.
 
 SDIO appears only on targets with SDIO-slave support. Its bus pins are fixed. Configure host wakeup only when required for suspend/resume. The optional firmware-ready GPIO is not required by the standard Linux SDIO driver.
 

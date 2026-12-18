@@ -68,6 +68,17 @@ menu "Example Configuration"
               - Mode 2: CPOL=1, CPHA=0 (spi-cpol, default)
               - Mode 3: CPOL=1, CPHA=1 (spi-cpol and spi-cpha)
 
+    config ESP_SPI_MISO_PULLDOWN
+        bool "Enable internal pull-down on MISO in CPHA=1 modes (Mode 1/3)"
+        depends on ESP_SPI_MODE = 1 || ESP_SPI_MODE = 3
+        default y
+        help
+            In SPI Mode 1 and Mode 3 (CPHA=1), the ESP SPI slave keeps MISO
+            tri-stated from CS assertion until the first driving SCLK edge.
+            Enable the internal pull-down on MISO so the line stays low instead
+            of floating or latching high before bit 7 is driven. Disable this
+            only if the board provides an external MISO bias resistor.
+
     choice ESP_HOSTED_SPI_PIN_PROFILE
         prompt "SPI pin assignment"
         default ESP_HOSTED_SPI_PIN_PROFILE_BOOT_COMPAT

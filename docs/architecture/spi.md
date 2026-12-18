@@ -70,7 +70,7 @@ The driver queries these pins via the standard Linux GPIO descriptor API and req
 
 ## Transfer size, mode, and clock
 
-A transfer is 1600 bytes unless both sides pack frames (see [Frame packing](#frame-packing)). The default is SPI mode 2 (`CONFIG_ESP_SPI_MODE=2` on firmware paired with `spi-cpol` in Device Tree). Modes `0`–`3` are configurable when supported by both controllers and matched identically via Device Tree `spi-cpol`/`spi-cpha` and firmware `CONFIG_ESP_SPI_MODE`; Mode 2 is the default. Hosted frames include the 12-byte common header plus any alignment padding.
+A transfer is 1600 bytes unless both sides pack frames (see [Frame packing](#frame-packing)). The default is SPI mode 2 (`CONFIG_ESP_SPI_MODE=2` on firmware paired with `spi-cpol` in Device Tree). Modes `0`–`3` are configurable when supported by both controllers and matched identically via Device Tree `spi-cpol`/`spi-cpha` and firmware `CONFIG_ESP_SPI_MODE`; Mode 2 is the default. For `CPHA=1` modes (Mode 1 and Mode 3), firmware also enables `CONFIG_ESP_SPI_MISO_PULLDOWN` by default so MISO stays pulled low while tri-stated between `CS` assertion and the first driving clock edge. Hosted frames include the 12-byte common header plus any alignment padding.
 
 Linux clocks the boot-first/recovery exchange at a conservative 1 MHz. After a valid boot event, firmware's optional clock TLV selects the steady-state SPI rate subject to the Device Tree/protocol maximum. Compatible older firmware that omits the TLV falls back to the configured `clockspeed` value or the historical 10 MHz default.
 
