@@ -81,6 +81,7 @@ Every transaction has a fixed cost besides its time on the wire: the ESP must ar
 - `CONFIG_ESP_SPI_BUF_SIZE` (**Example Configuration**, default 1600, up to 8192, a multiple of 4) sets the transaction size. With 1600 packing is off and nothing changes; 3200 bytes hold two full-size frames and 4800 three. The firmware allocates `CONFIG_ESP_SPI_RX_Q_SIZE + 7` buffers of this size from internal RAM, so check the free heap before raising it.
 - Keep `CONFIG_ESP_SPI_RX_Q_SIZE` at 2 or more. With 1, a host that does not pack sends about a third slower.
 - A transaction is only as long as it has to be. When **Data Ready** is low, the host clocks only the bytes it sends. Otherwise it clocks what it sends or what the ESP may have for it, whichever is longer. The ESP announces that limit one transaction ahead, after its last frame: 1600 bytes while frames come one at a time, the full size during a stream. If the host got no announcement, for example after a transfer error, it clocks the full size.
+- An idle slot that the host clocks only because **Data Ready** rose after the slot was armed holds just its header and the announcement, and the host clocks just those bytes. It knows the slot is idle because **Data Ready** was low at that slot's **Handshake** edge.
 - The host module parameter `spi_pack=0` turns packing off.
 
 An older host or an older firmware needs no change: the pair then uses one frame per 1600-byte transaction.

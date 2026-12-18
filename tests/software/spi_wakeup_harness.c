@@ -16,6 +16,7 @@ typedef int irqreturn_t;
 #define smp_mb__after_atomic() do { } while (0)
 #define atomic_read(a) ((a)->v)
 #define atomic_inc(a) ((a)->v = (int)((unsigned int)(a)->v + 1U))
+#define atomic_inc_return(a) atomic_inc(a)
 
 enum { PRIO_Q_HIGH, PRIO_Q_MID, PRIO_Q_LOW, MAX_PRIORITY_QUEUES };
 enum { ESP_SPI_PACK_OFF, ESP_SPI_PACK_WANT, ESP_SPI_PACK_ON };
@@ -34,6 +35,7 @@ struct esp_spi_context {
     struct workqueue_struct *spi_workqueue, *tx_workqueue;
     struct work_struct spi_work, tx_work;
     bool tx_from_task;
+    u32 idle_slot_generation;
 };
 
 static bool softirq, accepting;
@@ -68,6 +70,7 @@ static void reset(bool slot_free)
     dr = (struct gpio_desc){ 0 };
     ctx.data_ready_gpio = &dr;
     ctx.spi_workqueue = &wq;
+    ctx.idle_slot_generation = 7;
     ctx.tx_workqueue = &tx_wq;
     ctx.handshake_generation.v = -1; /* wraps on the next edge */
     ctx.consumed_handshake_generation = slot_free ? UINT32_MAX - 1 : UINT32_MAX;
@@ -100,6 +103,24 @@ static void test_handshake_edge(void)
     reset(false); accepting = false; dr.value = 1; spi_interrupt_handler(0, &spi);
     assert(ctx.handshake_generation.v == 0 && !ctx.spi_work.queued);
     spi.drvdata = NULL; spi_interrupt_handler(0, &spi); spi.drvdata = &ctx;
+
+    /* DATA_READY low at the edge: that slot is idle. */
+    reset(false); spi_interrupt_handler(0, &spi);
+    assert(ctx.idle_slot_generation == 0);
+    spi_interrupt_handler(0, &spi);
+    assert(ctx.idle_slot_generation == 1);
+    /* Any other slot clears the mark, so an old one cannot match after a
+     * wrap. */
+    dr.value = 1; spi_interrupt_handler(0, &spi);
+    assert(ctx.handshake_generation.v == 2 && ctx.idle_slot_generation != 2);
+    reset(false); dr.value = 1; spi_interrupt_handler(0, &spi);
+    assert(ctx.idle_slot_generation == UINT32_MAX);
+    reset(false); dr.value = -5; spi_interrupt_handler(0, &spi);
+    assert(ctx.idle_slot_generation == UINT32_MAX);
+    reset(false); dr.cansleep = true; spi_interrupt_handler(0, &spi);
+    assert(ctx.idle_slot_generation == UINT32_MAX);
+    reset(false); accepting = false; spi_interrupt_handler(0, &spi);
+    assert(ctx.idle_slot_generation == 7);
 }
 
 static void test_tx_kick(void)

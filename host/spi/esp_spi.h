@@ -47,6 +47,11 @@ struct esp_spi_context {
 	atomic_t                     tx_pending;
 	atomic_t                     handshake_generation;
 	u32                          consumed_handshake_generation;
+	/*
+	 * The handshake_generation whose HANDSHAKE edge found DATA_READY low:
+	 * the firmware armed that slot with nothing to send.
+	 */
+	u32                          idle_slot_generation;
 	struct mutex                 reset_lock;
 	atomic_t                     reboot_cmd_seq;
 	struct spi_device           *esp_spi_dev;

@@ -1028,11 +1028,23 @@ static irqreturn_t spi_data_ready_interrupt_handler(int irq, void *dev)
 /*
  * Is there anything to receive in the slot HANDSHAKE just announced? A line
  * that can only be read by sleeping cannot be read here: let the worker look.
+ *
+ * The firmware raises DATA_READY before HANDSHAKE when it arms a slot with a
+ * frame, and lowers it only before it arms an idle one. DATA_READY low here
+ * thus means an idle slot: note its generation for esp_spi_transact(), and
+ * clear the note for any other slot so an old one never matches. A frame
+ * queued later raises DATA_READY only to have this slot clocked out of the
+ * way; the frame comes in the next one.
  */
-static bool esp_spi_rx_wanted(struct esp_spi_context *context)
+static bool esp_spi_rx_wanted(struct esp_spi_context *context, u32 generation)
 {
-	return gpiod_cansleep(context->data_ready_gpio) ||
-	       gpiod_get_value(context->data_ready_gpio);
+	int value = 1;
+
+	if (!gpiod_cansleep(context->data_ready_gpio))
+		value = gpiod_get_value(context->data_ready_gpio);
+	WRITE_ONCE(context->idle_slot_generation,
+		   value ? generation - 1 : generation);
+	return value != 0;
 }
 
 static bool esp_spi_tx_wanted(struct esp_spi_context *context)
@@ -1046,13 +1058,13 @@ static bool esp_spi_tx_wanted(struct esp_spi_context *context)
 static irqreturn_t spi_interrupt_handler(int irq, void *dev)
 {
 	struct esp_spi_context *context = spi_get_drvdata((struct spi_device *)dev);
+	u32 generation;
 	bool rx;
 
 	if (!context)
 		return IRQ_HANDLED;
-	atomic_inc(&context->handshake_generation);
-	/* Pairs with esp_spi_kick_tx(). */
-	smp_mb__after_atomic();
+	/* Fully ordered; pairs with esp_spi_kick_tx(). */
+	generation = (u32)atomic_inc_return(&context->handshake_generation);
 
 	/*
 	 * A transaction with nothing to receive or send returns at once, so
@@ -1062,7 +1074,7 @@ static irqreturn_t spi_interrupt_handler(int irq, void *dev)
 	 */
 	if (!spi_accepting_work(context))
 		return IRQ_HANDLED;
-	rx = esp_spi_rx_wanted(context);
+	rx = esp_spi_rx_wanted(context, generation);
 	if (rx || esp_spi_tx_wanted(context))
 		esp_spi_wake(context, rx);
 	return IRQ_HANDLED;
@@ -1587,12 +1599,34 @@ static bool esp_spi_rx_idle(struct esp_spi_context *context, u32 xfer_len)
 	return true;
 }
 
+/* What an idle slot carries: its header, then the firmware's end marker. */
+#define ESP_SPI_IDLE_SLOT_LEN \
+	(sizeof(struct esp_payload_header) + sizeof(struct esp_spi_pack_end))
+
+/*
+ * The slot was not idle after all. The frames clocked whole are still taken
+ * (see esp_spi_rx_packed()); one cut short the firmware drops and stops
+ * packing, or sends again. Set packing up again, as after a boot, and wake
+ * the worker for it: the next slot may already be armed and idle.
+ */
+static void esp_spi_idle_slot_wrong(struct esp_spi_context *context)
+{
+	esp_adapter_warn(context->adapter,
+			 "SPI slot announced idle carried a frame; renegotiating packing\n");
+	WRITE_ONCE(context->xfer_len, SPI_BUF_SIZE);
+	atomic_set(&context->pack_state, ESP_SPI_PACK_WANT);
+	esp_spi_kick(context);
+}
+
 /*
  * A packed transaction landed in rx_idle: copy each frame into its own skb
  * and pass it to process_rx_buf(), which validates it as before. A header
- * whose span does not fit goes over whole so process_rx_buf() rejects it.
+ * whose span does not fit goes over whole so process_rx_buf() rejects it,
+ * unless whole: then the transaction was clocked as an idle slot, which cut
+ * the frame short, and it stops there.
  */
-static void esp_spi_rx_packed(struct esp_spi_context *context, u32 xfer_len)
+static void esp_spi_rx_packed(struct esp_spi_context *context, u32 xfer_len,
+			      bool whole)
 {
 	const u8 *buf = context->rx_idle;
 	bool more = true;
@@ -1611,8 +1645,11 @@ static void esp_spi_rx_packed(struct esp_spi_context *context, u32 xfer_len)
 			    !memchr_inv(hdr, 0, sizeof(*hdr))))
 			break;
 		more = esp_spi_pack_type(hdr->if_type);
-		if (!len || span > xfer_len - pos)
+		if (!len || span > xfer_len - pos) {
+			if (whole)
+				break;
 			span = xfer_len - pos;
+		}
 		skb = esp_spi_alloc_skb(span);
 		if (!skb) {
 			/* As in esp_spi_idle_rx_skb(), for every frame left. */
@@ -1666,6 +1703,7 @@ static void esp_spi_transact(struct esp_spi_context *context)
 	bool is_cmd = false;
 	bool is_stateful_pkt = false;
 	bool has_tx = false;
+	bool idle_slot;
 
 	if (!spi_accepting_work(context))
 		return;
@@ -1690,6 +1728,10 @@ static void esp_spi_transact(struct esp_spi_context *context)
 	pack = atomic_read(&context->pack_state);
 	if (pack == ESP_SPI_PACK_ON)
 		xfer_len = READ_ONCE(context->xfer_len);
+	/* DATA_READY rose after the firmware armed an idle slot. */
+	idle_slot = pack == ESP_SPI_PACK_ON && rx_pending &&
+		    READ_ONCE(context->idle_slot_generation) ==
+		    handshake_generation_before;
 
 	if (READ_ONCE(context->data_path) &&
 	    atomic_read(&context->adapter->state) >= ESP_CONTEXT_READY) {
@@ -1793,13 +1835,15 @@ static void esp_spi_transact(struct esp_spi_context *context)
 
 	/*
 	 * With packing, clock what we send or what the firmware may have for
-	 * us, whichever is longer. With DATA_READY low it has nothing.
+	 * us, whichever is longer. With DATA_READY low it has nothing; an idle
+	 * slot has only its header and the size it announces for the next one.
 	 */
 	tx_only = pack == ESP_SPI_PACK_ON && !rx_pending;
 	if (pack == ESP_SPI_PACK_ON)
 		xfer_len = min_t(u32, xfer_len,
 				 max_t(u32, ALIGN(copy_len, 4),
-				       tx_only ? 0 : context->rx_len));
+				       tx_only ? 0 : idle_slot ?
+				       ESP_SPI_IDLE_SLOT_LEN : context->rx_len));
 
 	/* The controller writes all of rx_buf on success. */
 	if (!tx_only || esp_spi_lend_idle_buf(context))
@@ -1874,8 +1918,14 @@ static void esp_spi_transact(struct esp_spi_context *context)
 			/* An idle slot, seen only if the controller got a buffer. */
 			if (rx_buf)
 				esp_spi_rx_idle(context, xfer_len);
+		} else if (idle_slot) {
+			if (!esp_spi_rx_idle(context, xfer_len)) {
+				/* First: a boot event in it resets packing. */
+				esp_spi_idle_slot_wrong(context);
+				esp_spi_rx_packed(context, xfer_len, true);
+			}
 		} else if (pack == ESP_SPI_PACK_ON) {
-			esp_spi_rx_packed(context, xfer_len);
+			esp_spi_rx_packed(context, xfer_len, false);
 		} else {
 			if (!rx_skb)
 				rx_skb = esp_spi_idle_rx_skb(context);
@@ -2159,6 +2209,8 @@ int esp_spi_fd_probe(struct spi_device *spi)
 	/* Admit one initial assertion that may precede IRQ registration. */
 	context->consumed_handshake_generation =
 		(u32)atomic_read(&context->handshake_generation) - 1U;
+	/* No edge seen yet: no slot is known to be idle. */
+	context->idle_slot_generation = context->consumed_handshake_generation;
 	status = devm_request_irq(&spi->dev, context->handshake_irq,
 				  spi_interrupt_handler,
 				  esp_spi_gpio_irq_flags(context->handshake_gpio),
