@@ -61,7 +61,12 @@ class SpiPackTests(unittest.TestCase):
         source = (ROOT / "host/spi/esp_spi.c").read_text()
         work = extract_typed_function(source, "esp_spi_transact", "void")
         self.assertIn("max_t(u32, ALIGN(copy_len, 4),\n"
-                      "\t\t\t\t       tx_only ? 0 : context->rx_len));", work)
+                      "\t\t\t\t       tx_only ? 0 : idle_slot ?\n"
+                      "\t\t\t\t       ESP_SPI_IDLE_SLOT_LEN : context->rx_len));", work)
+        # Only a packing host shortens a slot, and only one HANDSHAKE found idle.
+        self.assertIn("idle_slot = pack == ESP_SPI_PACK_ON && rx_pending &&\n"
+                      "\t\t    READ_ONCE(context->idle_slot_generation) ==\n"
+                      "\t\t    handshake_generation_before;", work)
         # Unless the transaction says otherwise, the next limit is unknown.
         self.assertLess(work.index("context->rx_len = SPI_MAX_BUF_SIZE;"),
                         work.index("spi_sync_transfer("))

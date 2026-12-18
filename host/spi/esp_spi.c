@@ -7,6 +7,8 @@
 #include <linux/spi/spi.h>
 #include <linux/gpio/consumer.h>
 #include <linux/delay.h>
+#include <linux/kthread.h>
+#include <linux/sched.h>
 #include <linux/mutex.h>
 #include <linux/module.h>
 #include <linux/property.h>
@@ -125,6 +127,17 @@ module_param(spi_pack, bool, 0644);
 MODULE_PARM_DESC(spi_pack,
 		 "Pack several data frames into one SPI transaction when the firmware can");
 
+/*
+ * At nice -5 the SPI worker gets about three times the CPU share of an
+ * ordinary task, yet does not take a frame at a time: on a busy CPU the
+ * firmware packs what arrives meanwhile, and the tasks that read the data
+ * still get to run.
+ */
+static int spi_worker_nice = -5;
+module_param(spi_worker_nice, int, 0644);
+MODULE_PARM_DESC(spi_worker_nice,
+		 "Nice value of the SPI worker thread, -20..19 (applies from the next probe)");
+
 static void esp_spi_boot_committed(struct esp_adapter *adapter);
 
 /* Only data frames are packed; everything else keeps a transaction to itself. */
@@ -187,15 +200,15 @@ static void esp_spi_release_context(struct esp_spi_context *ctx)
 	if (!ctx)
 		return;
 	adapter = ctx->adapter;
-	/* First: its work queues on spi_workqueue. */
+	/* First: its work queues on spi_worker. */
 	if (ctx->tx_workqueue) {
 		destroy_workqueue(ctx->tx_workqueue);
 		ctx->tx_workqueue = NULL;
 	}
-	if (ctx->spi_workqueue) {
+	if (ctx->spi_worker) {
 		esp_spi_purge_queues(ctx);
-		destroy_workqueue(ctx->spi_workqueue);
-		ctx->spi_workqueue = NULL;
+		kthread_destroy_worker(ctx->spi_worker);
+		ctx->spi_worker = NULL;
 	}
 	esp_free_binding_adapter(adapter);
 	esp_spi_unclaim_binding(ctx);
@@ -250,8 +263,8 @@ static int esp_spi_gpio_asserted(struct gpio_desc *gpio, const char *name,
 
 static void esp_spi_kick(struct esp_spi_context *context)
 {
-	if (spi_accepting_work(context) && context->spi_workqueue)
-		queue_work(context->spi_workqueue, &context->spi_work);
+	if (spi_accepting_work(context) && context->spi_worker)
+		kthread_queue_work(context->spi_worker, &context->spi_work);
 }
 
 /* Nothing to send but data frames, the last of them queued by a task. */
@@ -278,8 +291,8 @@ static void esp_spi_wake(struct esp_spi_context *context, bool rx_pending)
 		return;
 	if (!rx_pending && context->tx_workqueue && esp_spi_task_tx_only(context))
 		queue_work(context->tx_workqueue, &context->tx_work);
-	else if (context->spi_workqueue)
-		queue_work(context->spi_workqueue, &context->spi_work);
+	else if (context->spi_worker)
+		kthread_queue_work(context->spi_worker, &context->spi_work);
 }
 
 /* Wait for the running transaction and drop a queued one. */
@@ -287,8 +300,8 @@ static void esp_spi_cancel_work(struct esp_spi_context *context)
 {
 	if (context->tx_workqueue)
 		cancel_work_sync(&context->tx_work);
-	if (context->spi_workqueue)
-		cancel_work_sync(&context->spi_work);
+	if (context->spi_worker)
+		kthread_cancel_work_sync(&context->spi_work);
 }
 
 /* A frame was queued; data: for a network interface. */
@@ -322,7 +335,7 @@ static void esp_spi_requeue_if_pending(struct esp_spi_context *context,
 	bool data_ready = false;
 	bool has_tx = false;
 
-	if (!spi_accepting_work(context) || !context->spi_workqueue)
+	if (!spi_accepting_work(context) || !context->spi_worker)
 		return;
 
 	if (esp_spi_gpio_asserted(context->handshake_gpio,
@@ -405,8 +418,8 @@ static int esp_spi_quiesce_for_fw_reset(struct esp_adapter *adapter)
 	if (READ_ONCE(context->reset_attempt_id)) {
 		if (!terminal_quarantine)
 			return -EAGAIN;
-		if (context->spi_workqueue)
-			cancel_work_sync(&context->reset_work);
+		if (context->spi_worker)
+			kthread_cancel_work_sync(&context->reset_work);
 		WRITE_ONCE(context->reset_attempt_id, 0);
 	}
 	WRITE_ONCE(context->data_path, CLOSE_DATAPATH);
@@ -860,7 +873,7 @@ out:
 	return ret;
 }
 
-static void esp_spi_reset_work(struct work_struct *work)
+static void esp_spi_reset_work(struct kthread_work *work)
 {
 	struct esp_spi_context *context =
 		container_of(work, struct esp_spi_context, reset_work);
@@ -879,7 +892,7 @@ static void esp_spi_reset_work(struct work_struct *work)
 	spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
 
 	/*
-	 * The workqueue orders this behind spi_work. tx_work has a queue of its
+	 * The worker orders this behind spi_work. tx_work has a queue of its
 	 * own: wait for it here. None of its transactions starts while
 	 * reset_attempt_id is set.
 	 */
@@ -950,7 +963,7 @@ static int esp_spi_reset_target(struct esp_adapter *adapter, u32 attempt_id)
 	if (test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags) ||
 	    test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags))
 		return -ESHUTDOWN;
-	if (!context->spi_workqueue)
+	if (!context->spi_worker)
 		return -ENODEV;
 
 	spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
@@ -968,7 +981,7 @@ static int esp_spi_reset_target(struct esp_adapter *adapter, u32 attempt_id)
 	if (atomic_read(&adapter->state) > ESP_CONTEXT_RX_READY)
 		atomic_set(&adapter->state, ESP_CONTEXT_RX_READY);
 
-	if (!queue_work(context->spi_workqueue, &context->reset_work)) {
+	if (!kthread_queue_work(context->spi_worker, &context->reset_work)) {
 		WRITE_ONCE(context->reset_attempt_id, 0);
 		ret = -EBUSY;
 	}
@@ -1020,19 +1033,31 @@ static irqreturn_t spi_data_ready_interrupt_handler(int irq, void *dev)
 {
 	struct esp_spi_context *context = spi_get_drvdata((struct spi_device *)dev);
 
-	if (context && spi_accepting_work(context) && context->spi_workqueue)
-		queue_work(context->spi_workqueue, &context->spi_work);
+	if (context && spi_accepting_work(context) && context->spi_worker)
+		kthread_queue_work(context->spi_worker, &context->spi_work);
 	return IRQ_HANDLED;
 }
 
 /*
  * Is there anything to receive in the slot HANDSHAKE just announced? A line
  * that can only be read by sleeping cannot be read here: let the worker look.
+ *
+ * The firmware raises DATA_READY before HANDSHAKE when it arms a slot with a
+ * frame, and lowers it only before it arms an idle one. DATA_READY low here
+ * thus means an idle slot: note its generation for esp_spi_transact(), and
+ * clear the note for any other slot so an old one never matches. A frame
+ * queued later raises DATA_READY only to have this slot clocked out of the
+ * way; the frame comes in the next one.
  */
-static bool esp_spi_rx_wanted(struct esp_spi_context *context)
+static bool esp_spi_rx_wanted(struct esp_spi_context *context, u32 generation)
 {
-	return gpiod_cansleep(context->data_ready_gpio) ||
-	       gpiod_get_value(context->data_ready_gpio);
+	int value = 1;
+
+	if (!gpiod_cansleep(context->data_ready_gpio))
+		value = gpiod_get_value(context->data_ready_gpio);
+	WRITE_ONCE(context->idle_slot_generation,
+		   value ? generation - 1 : generation);
+	return value != 0;
 }
 
 static bool esp_spi_tx_wanted(struct esp_spi_context *context)
@@ -1046,13 +1071,13 @@ static bool esp_spi_tx_wanted(struct esp_spi_context *context)
 static irqreturn_t spi_interrupt_handler(int irq, void *dev)
 {
 	struct esp_spi_context *context = spi_get_drvdata((struct spi_device *)dev);
+	u32 generation;
 	bool rx;
 
 	if (!context)
 		return IRQ_HANDLED;
-	atomic_inc(&context->handshake_generation);
-	/* Pairs with esp_spi_kick_tx(). */
-	smp_mb__after_atomic();
+	/* Fully ordered; pairs with esp_spi_kick_tx(). */
+	generation = (u32)atomic_inc_return(&context->handshake_generation);
 
 	/*
 	 * A transaction with nothing to receive or send returns at once, so
@@ -1062,7 +1087,7 @@ static irqreturn_t spi_interrupt_handler(int irq, void *dev)
 	 */
 	if (!spi_accepting_work(context))
 		return IRQ_HANDLED;
-	rx = esp_spi_rx_wanted(context);
+	rx = esp_spi_rx_wanted(context, generation);
 	if (rx || esp_spi_tx_wanted(context))
 		esp_spi_wake(context, rx);
 	return IRQ_HANDLED;
@@ -1128,8 +1153,8 @@ static int write_packet(struct esp_adapter *adapter, struct sk_buff *skb)
 		if (atomic_read(&context->tx_pending) < TX_RESUME_THRESHOLD)
 			esp_raw_tp_queue_resume(context->adapter);
 		dev_kfree_skb(skb);
-		if (spi_accepting_work(context) && context->spi_workqueue)
-			queue_work(context->spi_workqueue, &context->spi_work);
+		if (spi_accepting_work(context) && context->spi_worker)
+			kthread_queue_work(context->spi_worker, &context->spi_work);
 		return -EBUSY;
 	}
 #endif
@@ -1140,8 +1165,8 @@ static int write_packet(struct esp_adapter *adapter, struct sk_buff *skb)
 		esp_tx_pause(cb->priv);
 		dev_kfree_skb(skb);
 		esp_verbose("TX Pause busy");
-		if (spi_accepting_work(context) && context->spi_workqueue)
-			queue_work(context->spi_workqueue, &context->spi_work);
+		if (spi_accepting_work(context) && context->spi_worker)
+			kthread_queue_work(context->spi_worker, &context->spi_work);
 		return -EBUSY;
 	}
 
@@ -1587,12 +1612,34 @@ static bool esp_spi_rx_idle(struct esp_spi_context *context, u32 xfer_len)
 	return true;
 }
 
+/* What an idle slot carries: its header, then the firmware's end marker. */
+#define ESP_SPI_IDLE_SLOT_LEN \
+	(sizeof(struct esp_payload_header) + sizeof(struct esp_spi_pack_end))
+
+/*
+ * The slot was not idle after all. The frames clocked whole are still taken
+ * (see esp_spi_rx_packed()); one cut short the firmware drops and stops
+ * packing, or sends again. Set packing up again, as after a boot, and wake
+ * the worker for it: the next slot may already be armed and idle.
+ */
+static void esp_spi_idle_slot_wrong(struct esp_spi_context *context)
+{
+	esp_adapter_warn(context->adapter,
+			 "SPI slot announced idle carried a frame; renegotiating packing\n");
+	WRITE_ONCE(context->xfer_len, SPI_BUF_SIZE);
+	atomic_set(&context->pack_state, ESP_SPI_PACK_WANT);
+	esp_spi_kick(context);
+}
+
 /*
  * A packed transaction landed in rx_idle: copy each frame into its own skb
  * and pass it to process_rx_buf(), which validates it as before. A header
- * whose span does not fit goes over whole so process_rx_buf() rejects it.
+ * whose span does not fit goes over whole so process_rx_buf() rejects it,
+ * unless whole: then the transaction was clocked as an idle slot, which cut
+ * the frame short, and it stops there.
  */
-static void esp_spi_rx_packed(struct esp_spi_context *context, u32 xfer_len)
+static void esp_spi_rx_packed(struct esp_spi_context *context, u32 xfer_len,
+			      bool whole)
 {
 	const u8 *buf = context->rx_idle;
 	bool more = true;
@@ -1611,8 +1658,11 @@ static void esp_spi_rx_packed(struct esp_spi_context *context, u32 xfer_len)
 			    !memchr_inv(hdr, 0, sizeof(*hdr))))
 			break;
 		more = esp_spi_pack_type(hdr->if_type);
-		if (!len || span > xfer_len - pos)
+		if (!len || span > xfer_len - pos) {
+			if (whole)
+				break;
 			span = xfer_len - pos;
+		}
 		skb = esp_spi_alloc_skb(span);
 		if (!skb) {
 			/* As in esp_spi_idle_rx_skb(), for every frame left. */
@@ -1666,6 +1716,7 @@ static void esp_spi_transact(struct esp_spi_context *context)
 	bool is_cmd = false;
 	bool is_stateful_pkt = false;
 	bool has_tx = false;
+	bool idle_slot;
 
 	if (!spi_accepting_work(context))
 		return;
@@ -1690,6 +1741,10 @@ static void esp_spi_transact(struct esp_spi_context *context)
 	pack = atomic_read(&context->pack_state);
 	if (pack == ESP_SPI_PACK_ON)
 		xfer_len = READ_ONCE(context->xfer_len);
+	/* DATA_READY rose after the firmware armed an idle slot. */
+	idle_slot = pack == ESP_SPI_PACK_ON && rx_pending &&
+		    READ_ONCE(context->idle_slot_generation) ==
+		    handshake_generation_before;
 
 	if (READ_ONCE(context->data_path) &&
 	    atomic_read(&context->adapter->state) >= ESP_CONTEXT_READY) {
@@ -1793,13 +1848,15 @@ static void esp_spi_transact(struct esp_spi_context *context)
 
 	/*
 	 * With packing, clock what we send or what the firmware may have for
-	 * us, whichever is longer. With DATA_READY low it has nothing.
+	 * us, whichever is longer. With DATA_READY low it has nothing; an idle
+	 * slot has only its header and the size it announces for the next one.
 	 */
 	tx_only = pack == ESP_SPI_PACK_ON && !rx_pending;
 	if (pack == ESP_SPI_PACK_ON)
 		xfer_len = min_t(u32, xfer_len,
 				 max_t(u32, ALIGN(copy_len, 4),
-				       tx_only ? 0 : context->rx_len));
+				       tx_only ? 0 : idle_slot ?
+				       ESP_SPI_IDLE_SLOT_LEN : context->rx_len));
 
 	/* The controller writes all of rx_buf on success. */
 	if (!tx_only || esp_spi_lend_idle_buf(context))
@@ -1874,8 +1931,14 @@ static void esp_spi_transact(struct esp_spi_context *context)
 			/* An idle slot, seen only if the controller got a buffer. */
 			if (rx_buf)
 				esp_spi_rx_idle(context, xfer_len);
+		} else if (idle_slot) {
+			if (!esp_spi_rx_idle(context, xfer_len)) {
+				/* First: a boot event in it resets packing. */
+				esp_spi_idle_slot_wrong(context);
+				esp_spi_rx_packed(context, xfer_len, true);
+			}
 		} else if (pack == ESP_SPI_PACK_ON) {
-			esp_spi_rx_packed(context, xfer_len);
+			esp_spi_rx_packed(context, xfer_len, false);
 		} else {
 			if (!rx_skb)
 				rx_skb = esp_spi_idle_rx_skb(context);
@@ -1889,7 +1952,7 @@ static void esp_spi_transact(struct esp_spi_context *context)
 	}
 }
 
-static void esp_spi_work(struct work_struct *work)
+static void esp_spi_work(struct kthread_work *work)
 {
 	struct esp_spi_context *context =
 		container_of(work, struct esp_spi_context, spi_work);
@@ -1907,6 +1970,21 @@ static void esp_spi_tx_work(struct work_struct *work)
 	mutex_lock(&context->xfer_lock);
 	esp_spi_transact(context);
 	mutex_unlock(&context->xfer_lock);
+}
+
+/* The thread that runs spi_work and reset_work, in the order queued. */
+static struct kthread_worker *esp_spi_create_worker(int id)
+{
+	struct kthread_worker *worker;
+
+	worker = kthread_create_worker(0, "esp_spi%d", id);
+	if (IS_ERR(worker))
+		return NULL;
+	set_user_nice(worker->task, clamp(READ_ONCE(spi_worker_nice),
+					  MIN_NICE, MAX_NICE));
+	/* Newer kernels create the worker asleep. */
+	wake_up_process(worker->task);
+	return worker;
 }
 
 static void spi_release_reset_gpio(void *data)
@@ -1933,7 +2011,7 @@ static void esp_spi_release_published_context(struct esp_spi_context *context,
 	esp_mark_transport_removing(adapter);
 	esp_stop_adapter_control_work(adapter);
 	WRITE_ONCE(context->data_path, CLOSE_DATAPATH);
-	cancel_work_sync(&context->reset_work);
+	kthread_cancel_work_sync(&context->reset_work);
 	WRITE_ONCE(context->reset_attempt_id, 0);
 	esp_spi_release_irqs(context, spi);
 	esp_spi_cancel_work(context);
@@ -2001,20 +2079,18 @@ int esp_spi_fd_probe(struct spi_device *spi)
 	atomic_set(&context->tx_pending, 0);
 	atomic_set(&context->reboot_cmd_seq, 0);
 	atomic_set(&context->handshake_generation, 0);
-	INIT_WORK(&context->spi_work, esp_spi_work);
-	INIT_WORK(&context->reset_work, esp_spi_reset_work);
+	kthread_init_work(&context->spi_work, esp_spi_work);
+	kthread_init_work(&context->reset_work, esp_spi_reset_work);
 	INIT_WORK(&context->tx_work, esp_spi_tx_work);
 	for (q = 0; q < MAX_PRIORITY_QUEUES; q++) {
 		skb_queue_head_init(&context->tx_q[q]);
 		skb_queue_head_init(&context->rx_q[q]);
 	}
-	context->spi_workqueue = alloc_ordered_workqueue("ESP_SPI_WORK_QUEUE_%d",
-					WQ_HIGHPRI | WQ_MEM_RECLAIM,
-					context->adapter->instance_id);
+	context->spi_worker = esp_spi_create_worker(context->adapter->instance_id);
 	context->tx_workqueue = alloc_workqueue("ESP_SPI_TX_%d",
 					WQ_MEM_RECLAIM, 0,
 					context->adapter->instance_id);
-	if (!context->spi_workqueue || !context->tx_workqueue) {
+	if (!context->spi_worker || !context->tx_workqueue) {
 		status = -ENOMEM;
 		goto fail_binding;
 	}
@@ -2159,6 +2235,8 @@ int esp_spi_fd_probe(struct spi_device *spi)
 	/* Admit one initial assertion that may precede IRQ registration. */
 	context->consumed_handshake_generation =
 		(u32)atomic_read(&context->handshake_generation) - 1U;
+	/* No edge seen yet: no slot is known to be idle. */
+	context->idle_slot_generation = context->consumed_handshake_generation;
 	status = devm_request_irq(&spi->dev, context->handshake_irq,
 				  spi_interrupt_handler,
 				  esp_spi_gpio_irq_flags(context->handshake_gpio),

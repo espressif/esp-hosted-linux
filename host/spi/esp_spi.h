@@ -9,6 +9,7 @@
 
 #include "esp.h"
 #include <linux/mutex.h>
+#include <linux/kthread.h>
 #include <linux/atomic.h>
 #include <linux/list.h>
 
@@ -47,13 +48,18 @@ struct esp_spi_context {
 	atomic_t                     tx_pending;
 	atomic_t                     handshake_generation;
 	u32                          consumed_handshake_generation;
+	/*
+	 * The handshake_generation whose HANDSHAKE edge found DATA_READY low:
+	 * the firmware armed that slot with nothing to send.
+	 */
+	u32                          idle_slot_generation;
 	struct mutex                 reset_lock;
 	atomic_t                     reboot_cmd_seq;
 	struct spi_device           *esp_spi_dev;
 	struct sk_buff_head         tx_q[MAX_PRIORITY_QUEUES];
 	struct sk_buff_head         rx_q[MAX_PRIORITY_QUEUES];
-	struct workqueue_struct     *spi_workqueue;
-	struct work_struct          spi_work;
+	struct kthread_worker       *spi_worker;
+	struct kthread_work         spi_work;
 	/*
 	 * Runs the same transactions as spi_work, at normal priority; see
 	 * esp_spi_wake(). xfer_lock makes them take turns.
@@ -62,7 +68,7 @@ struct esp_spi_context {
 	struct work_struct          tx_work;
 	struct mutex                xfer_lock;
 	bool                        tx_from_task;
-	struct work_struct          reset_work;
+	struct kthread_work         reset_work;
 	u32                         reset_attempt_id;
 	struct workqueue_struct     *nw_cmd_reinit_workqueue;
 	struct work_struct          nw_cmd_reinit_work;

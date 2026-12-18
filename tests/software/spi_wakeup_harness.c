@@ -16,6 +16,7 @@ typedef int irqreturn_t;
 #define smp_mb__after_atomic() do { } while (0)
 #define atomic_read(a) ((a)->v)
 #define atomic_inc(a) ((a)->v = (int)((unsigned int)(a)->v + 1U))
+#define atomic_inc_return(a) atomic_inc(a)
 
 enum { PRIO_Q_HIGH, PRIO_Q_MID, PRIO_Q_LOW, MAX_PRIORITY_QUEUES };
 enum { ESP_SPI_PACK_OFF, ESP_SPI_PACK_WANT, ESP_SPI_PACK_ON };
@@ -24,6 +25,8 @@ struct sk_buff_head { unsigned int len; };
 struct gpio_desc { int value; bool cansleep; };
 struct work_struct { unsigned int queued; };
 struct workqueue_struct { int unused; };
+struct kthread_work { unsigned int queued; };
+struct kthread_worker { int unused; };
 struct spi_device { void *drvdata; };
 struct esp_spi_context {
     atomic_t handshake_generation;
@@ -31,9 +34,12 @@ struct esp_spi_context {
     atomic_t pack_state;
     struct sk_buff_head tx_q[MAX_PRIORITY_QUEUES];
     struct gpio_desc *data_ready_gpio;
-    struct workqueue_struct *spi_workqueue, *tx_workqueue;
-    struct work_struct spi_work, tx_work;
+    struct kthread_worker *spi_worker;
+    struct workqueue_struct *tx_workqueue;
+    struct kthread_work spi_work;
+    struct work_struct tx_work;
     bool tx_from_task;
+    u32 idle_slot_generation;
 };
 
 static bool softirq, accepting;
@@ -53,11 +59,18 @@ static bool queue_work(struct workqueue_struct *wq, struct work_struct *work)
     work->queued++;
     return true;
 }
+static bool kthread_queue_work(struct kthread_worker *worker, struct kthread_work *work)
+{
+    assert(worker);
+    work->queued++;
+    return true;
+}
 
 /* @PRODUCTION@ */
 
 static struct gpio_desc dr;
-static struct workqueue_struct wq, tx_wq;
+static struct kthread_worker worker;
+static struct workqueue_struct tx_wq;
 static struct esp_spi_context ctx;
 static struct spi_device spi = { .drvdata = &ctx };
 
@@ -67,7 +80,8 @@ static void reset(bool slot_free)
     memset(&ctx, 0, sizeof(ctx));
     dr = (struct gpio_desc){ 0 };
     ctx.data_ready_gpio = &dr;
-    ctx.spi_workqueue = &wq;
+    ctx.spi_worker = &worker;
+    ctx.idle_slot_generation = 7;
     ctx.tx_workqueue = &tx_wq;
     ctx.handshake_generation.v = -1; /* wraps on the next edge */
     ctx.consumed_handshake_generation = slot_free ? UINT32_MAX - 1 : UINT32_MAX;
@@ -100,6 +114,24 @@ static void test_handshake_edge(void)
     reset(false); accepting = false; dr.value = 1; spi_interrupt_handler(0, &spi);
     assert(ctx.handshake_generation.v == 0 && !ctx.spi_work.queued);
     spi.drvdata = NULL; spi_interrupt_handler(0, &spi); spi.drvdata = &ctx;
+
+    /* DATA_READY low at the edge: that slot is idle. */
+    reset(false); spi_interrupt_handler(0, &spi);
+    assert(ctx.idle_slot_generation == 0);
+    spi_interrupt_handler(0, &spi);
+    assert(ctx.idle_slot_generation == 1);
+    /* Any other slot clears the mark, so an old one cannot match after a
+     * wrap. */
+    dr.value = 1; spi_interrupt_handler(0, &spi);
+    assert(ctx.handshake_generation.v == 2 && ctx.idle_slot_generation != 2);
+    reset(false); dr.value = 1; spi_interrupt_handler(0, &spi);
+    assert(ctx.idle_slot_generation == UINT32_MAX);
+    reset(false); dr.value = -5; spi_interrupt_handler(0, &spi);
+    assert(ctx.idle_slot_generation == UINT32_MAX);
+    reset(false); dr.cansleep = true; spi_interrupt_handler(0, &spi);
+    assert(ctx.idle_slot_generation == UINT32_MAX);
+    reset(false); accepting = false; spi_interrupt_handler(0, &spi);
+    assert(ctx.idle_slot_generation == 7);
 }
 
 static void test_tx_kick(void)

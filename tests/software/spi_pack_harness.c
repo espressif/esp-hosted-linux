@@ -214,7 +214,7 @@ static u32 host_clock(u32 own, bool error)
         if (tx_only)
             assert(esp_spi_rx_idle(&ctx, n));
         else
-            esp_spi_rx_packed(&ctx, n);
+            esp_spi_rx_packed(&ctx, n, false);
     }
     slot->in_use = false;
     s_emergency_rx_in_use = false;
@@ -329,12 +329,40 @@ static void test_mark(void)
     assert(!esp_spi_rx_end(&ctx, &end) && ctx.rx_len == 64);
 }
 
+/* A slot clocked as idle that held frames: only the whole ones go up. */
+static void test_cut(void)
+{
+    u32 first = next_rx[prio_of(ESP_STA_IF)], seq = first, before = got, pos;
+    int i;
+
+    memset(wire, 0, sizeof(wire));
+    for (i = 0, pos = 0; i < 2; i++, pos += 112) {
+        struct esp_payload_header *h = (void *)(wire + pos);
+
+        h->if_type = ESP_STA_IF;
+        h->len = 100;
+        h->offset = sizeof(*h);
+        memcpy(h + 1, &seq, sizeof(seq));
+        seq++;
+    }
+    esp_spi_rx_packed(&ctx, 112 + 60, true);    /* the second is cut */
+    assert(got == before + 1);
+    esp_spi_rx_packed(&ctx, 60, true);          /* so is the first */
+    assert(got == before + 1);
+    next_rx[prio_of(ESP_STA_IF)]--;             /* the firmware sends it again */
+    esp_spi_rx_packed(&ctx, 112, true);
+    assert(got == before + 2);
+    next_rx[prio_of(ESP_STA_IF)] = first;       /* the link tests count from here */
+    got = before;
+}
+
 int main(void)
 {
     static const u32 sizes[] = { 1604, 3200, 4800, 7680, 8192 };
     unsigned int i, load;
 
     test_mark();
+    test_cut();
     for (i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
         if (sizes[i] >= 3200)
             test_sizes(sizes[i]);
