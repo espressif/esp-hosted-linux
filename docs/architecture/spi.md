@@ -104,6 +104,8 @@ Linux keeps control traffic, hosted Bluetooth HCI, OpenThread RCP, and normal Wi
 
 Linux registers interrupts for Handshake and Data Ready. Either signal can schedule SPI work, so the driver does not need to poll the bus continuously.
 
+SPI work runs on a kernel thread of its own, `esp_spi<N>`, at nice -5 (host module parameter `spi_worker_nice`, -20 to 19, read at probe). That gives it about three times the CPU share of an ordinary task, so it usually runs as soon as there is work, but on a busy CPU not for every single frame: the ESP packs what arrives meanwhile, and the tasks that read the data keep running. Data frames that tasks send are clocked from a normal-priority workqueue instead.
+
 If the first boot event never arrives, check GPIO assignment, direction, active level, pinmux, physical wiring, and interrupt delivery before debugging higher layers.
 
 ## Chip-select timing

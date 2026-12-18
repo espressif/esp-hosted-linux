@@ -7,6 +7,8 @@
 #include <linux/spi/spi.h>
 #include <linux/gpio/consumer.h>
 #include <linux/delay.h>
+#include <linux/kthread.h>
+#include <linux/sched.h>
 #include <linux/mutex.h>
 #include <linux/module.h>
 #include <linux/property.h>
@@ -125,6 +127,17 @@ module_param(spi_pack, bool, 0644);
 MODULE_PARM_DESC(spi_pack,
 		 "Pack several data frames into one SPI transaction when the firmware can");
 
+/*
+ * At nice -5 the SPI worker gets about three times the CPU share of an
+ * ordinary task, yet does not take a frame at a time: on a busy CPU the
+ * firmware packs what arrives meanwhile, and the tasks that read the data
+ * still get to run.
+ */
+static int spi_worker_nice = -5;
+module_param(spi_worker_nice, int, 0644);
+MODULE_PARM_DESC(spi_worker_nice,
+		 "Nice value of the SPI worker thread, -20..19 (applies from the next probe)");
+
 static void esp_spi_boot_committed(struct esp_adapter *adapter);
 
 /* Only data frames are packed; everything else keeps a transaction to itself. */
@@ -187,15 +200,15 @@ static void esp_spi_release_context(struct esp_spi_context *ctx)
 	if (!ctx)
 		return;
 	adapter = ctx->adapter;
-	/* First: its work queues on spi_workqueue. */
+	/* First: its work queues on spi_worker. */
 	if (ctx->tx_workqueue) {
 		destroy_workqueue(ctx->tx_workqueue);
 		ctx->tx_workqueue = NULL;
 	}
-	if (ctx->spi_workqueue) {
+	if (ctx->spi_worker) {
 		esp_spi_purge_queues(ctx);
-		destroy_workqueue(ctx->spi_workqueue);
-		ctx->spi_workqueue = NULL;
+		kthread_destroy_worker(ctx->spi_worker);
+		ctx->spi_worker = NULL;
 	}
 	esp_free_binding_adapter(adapter);
 	esp_spi_unclaim_binding(ctx);
@@ -250,8 +263,8 @@ static int esp_spi_gpio_asserted(struct gpio_desc *gpio, const char *name,
 
 static void esp_spi_kick(struct esp_spi_context *context)
 {
-	if (spi_accepting_work(context) && context->spi_workqueue)
-		queue_work(context->spi_workqueue, &context->spi_work);
+	if (spi_accepting_work(context) && context->spi_worker)
+		kthread_queue_work(context->spi_worker, &context->spi_work);
 }
 
 /* Nothing to send but data frames, the last of them queued by a task. */
@@ -278,8 +291,8 @@ static void esp_spi_wake(struct esp_spi_context *context, bool rx_pending)
 		return;
 	if (!rx_pending && context->tx_workqueue && esp_spi_task_tx_only(context))
 		queue_work(context->tx_workqueue, &context->tx_work);
-	else if (context->spi_workqueue)
-		queue_work(context->spi_workqueue, &context->spi_work);
+	else if (context->spi_worker)
+		kthread_queue_work(context->spi_worker, &context->spi_work);
 }
 
 /* Wait for the running transaction and drop a queued one. */
@@ -287,8 +300,8 @@ static void esp_spi_cancel_work(struct esp_spi_context *context)
 {
 	if (context->tx_workqueue)
 		cancel_work_sync(&context->tx_work);
-	if (context->spi_workqueue)
-		cancel_work_sync(&context->spi_work);
+	if (context->spi_worker)
+		kthread_cancel_work_sync(&context->spi_work);
 }
 
 /* A frame was queued; data: for a network interface. */
@@ -322,7 +335,7 @@ static void esp_spi_requeue_if_pending(struct esp_spi_context *context,
 	bool data_ready = false;
 	bool has_tx = false;
 
-	if (!spi_accepting_work(context) || !context->spi_workqueue)
+	if (!spi_accepting_work(context) || !context->spi_worker)
 		return;
 
 	if (esp_spi_gpio_asserted(context->handshake_gpio,
@@ -405,8 +418,8 @@ static int esp_spi_quiesce_for_fw_reset(struct esp_adapter *adapter)
 	if (READ_ONCE(context->reset_attempt_id)) {
 		if (!terminal_quarantine)
 			return -EAGAIN;
-		if (context->spi_workqueue)
-			cancel_work_sync(&context->reset_work);
+		if (context->spi_worker)
+			kthread_cancel_work_sync(&context->reset_work);
 		WRITE_ONCE(context->reset_attempt_id, 0);
 	}
 	WRITE_ONCE(context->data_path, CLOSE_DATAPATH);
@@ -860,7 +873,7 @@ out:
 	return ret;
 }
 
-static void esp_spi_reset_work(struct work_struct *work)
+static void esp_spi_reset_work(struct kthread_work *work)
 {
 	struct esp_spi_context *context =
 		container_of(work, struct esp_spi_context, reset_work);
@@ -879,7 +892,7 @@ static void esp_spi_reset_work(struct work_struct *work)
 	spin_unlock_irqrestore(&adapter->fw_recovery_lock, flags);
 
 	/*
-	 * The workqueue orders this behind spi_work. tx_work has a queue of its
+	 * The worker orders this behind spi_work. tx_work has a queue of its
 	 * own: wait for it here. None of its transactions starts while
 	 * reset_attempt_id is set.
 	 */
@@ -950,7 +963,7 @@ static int esp_spi_reset_target(struct esp_adapter *adapter, u32 attempt_id)
 	if (test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags) ||
 	    test_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags))
 		return -ESHUTDOWN;
-	if (!context->spi_workqueue)
+	if (!context->spi_worker)
 		return -ENODEV;
 
 	spin_lock_irqsave(&adapter->fw_recovery_lock, flags);
@@ -968,7 +981,7 @@ static int esp_spi_reset_target(struct esp_adapter *adapter, u32 attempt_id)
 	if (atomic_read(&adapter->state) > ESP_CONTEXT_RX_READY)
 		atomic_set(&adapter->state, ESP_CONTEXT_RX_READY);
 
-	if (!queue_work(context->spi_workqueue, &context->reset_work)) {
+	if (!kthread_queue_work(context->spi_worker, &context->reset_work)) {
 		WRITE_ONCE(context->reset_attempt_id, 0);
 		ret = -EBUSY;
 	}
@@ -1020,8 +1033,8 @@ static irqreturn_t spi_data_ready_interrupt_handler(int irq, void *dev)
 {
 	struct esp_spi_context *context = spi_get_drvdata((struct spi_device *)dev);
 
-	if (context && spi_accepting_work(context) && context->spi_workqueue)
-		queue_work(context->spi_workqueue, &context->spi_work);
+	if (context && spi_accepting_work(context) && context->spi_worker)
+		kthread_queue_work(context->spi_worker, &context->spi_work);
 	return IRQ_HANDLED;
 }
 
@@ -1140,8 +1153,8 @@ static int write_packet(struct esp_adapter *adapter, struct sk_buff *skb)
 		if (atomic_read(&context->tx_pending) < TX_RESUME_THRESHOLD)
 			esp_raw_tp_queue_resume(context->adapter);
 		dev_kfree_skb(skb);
-		if (spi_accepting_work(context) && context->spi_workqueue)
-			queue_work(context->spi_workqueue, &context->spi_work);
+		if (spi_accepting_work(context) && context->spi_worker)
+			kthread_queue_work(context->spi_worker, &context->spi_work);
 		return -EBUSY;
 	}
 #endif
@@ -1152,8 +1165,8 @@ static int write_packet(struct esp_adapter *adapter, struct sk_buff *skb)
 		esp_tx_pause(cb->priv);
 		dev_kfree_skb(skb);
 		esp_verbose("TX Pause busy");
-		if (spi_accepting_work(context) && context->spi_workqueue)
-			queue_work(context->spi_workqueue, &context->spi_work);
+		if (spi_accepting_work(context) && context->spi_worker)
+			kthread_queue_work(context->spi_worker, &context->spi_work);
 		return -EBUSY;
 	}
 
@@ -1939,7 +1952,7 @@ static void esp_spi_transact(struct esp_spi_context *context)
 	}
 }
 
-static void esp_spi_work(struct work_struct *work)
+static void esp_spi_work(struct kthread_work *work)
 {
 	struct esp_spi_context *context =
 		container_of(work, struct esp_spi_context, spi_work);
@@ -1957,6 +1970,21 @@ static void esp_spi_tx_work(struct work_struct *work)
 	mutex_lock(&context->xfer_lock);
 	esp_spi_transact(context);
 	mutex_unlock(&context->xfer_lock);
+}
+
+/* The thread that runs spi_work and reset_work, in the order queued. */
+static struct kthread_worker *esp_spi_create_worker(int id)
+{
+	struct kthread_worker *worker;
+
+	worker = kthread_create_worker(0, "esp_spi%d", id);
+	if (IS_ERR(worker))
+		return NULL;
+	set_user_nice(worker->task, clamp(READ_ONCE(spi_worker_nice),
+					  MIN_NICE, MAX_NICE));
+	/* Newer kernels create the worker asleep. */
+	wake_up_process(worker->task);
+	return worker;
 }
 
 static void spi_release_reset_gpio(void *data)
@@ -1983,7 +2011,7 @@ static void esp_spi_release_published_context(struct esp_spi_context *context,
 	esp_mark_transport_removing(adapter);
 	esp_stop_adapter_control_work(adapter);
 	WRITE_ONCE(context->data_path, CLOSE_DATAPATH);
-	cancel_work_sync(&context->reset_work);
+	kthread_cancel_work_sync(&context->reset_work);
 	WRITE_ONCE(context->reset_attempt_id, 0);
 	esp_spi_release_irqs(context, spi);
 	esp_spi_cancel_work(context);
@@ -2051,20 +2079,18 @@ int esp_spi_fd_probe(struct spi_device *spi)
 	atomic_set(&context->tx_pending, 0);
 	atomic_set(&context->reboot_cmd_seq, 0);
 	atomic_set(&context->handshake_generation, 0);
-	INIT_WORK(&context->spi_work, esp_spi_work);
-	INIT_WORK(&context->reset_work, esp_spi_reset_work);
+	kthread_init_work(&context->spi_work, esp_spi_work);
+	kthread_init_work(&context->reset_work, esp_spi_reset_work);
 	INIT_WORK(&context->tx_work, esp_spi_tx_work);
 	for (q = 0; q < MAX_PRIORITY_QUEUES; q++) {
 		skb_queue_head_init(&context->tx_q[q]);
 		skb_queue_head_init(&context->rx_q[q]);
 	}
-	context->spi_workqueue = alloc_ordered_workqueue("ESP_SPI_WORK_QUEUE_%d",
-					WQ_HIGHPRI | WQ_MEM_RECLAIM,
-					context->adapter->instance_id);
+	context->spi_worker = esp_spi_create_worker(context->adapter->instance_id);
 	context->tx_workqueue = alloc_workqueue("ESP_SPI_TX_%d",
 					WQ_MEM_RECLAIM, 0,
 					context->adapter->instance_id);
-	if (!context->spi_workqueue || !context->tx_workqueue) {
+	if (!context->spi_worker || !context->tx_workqueue) {
 		status = -ENOMEM;
 		goto fail_binding;
 	}
