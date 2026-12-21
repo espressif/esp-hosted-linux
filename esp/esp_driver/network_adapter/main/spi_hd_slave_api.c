@@ -35,6 +35,9 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "hal/spi_types.h"
+#ifdef CONFIG_ESP_SPI_HD_DMA_APPEND
+#include "hal/spi_ll.h"
+#endif
 #include "soc/soc_caps.h"
 #include "interface.h"
 #include "hosted_transport_backend.h"
@@ -287,15 +290,305 @@ static if_ops_t if_ops = {
     .deinit = esp_spi_hd_deinit,
 };
 
-/* Also called from the append TX completion callback, which runs in the
- * cache-safe GDMA ISR, also during flash writes: keep it in IRAM and use the
- * inline LL setter (gpio_set_level() is in flash). The pin was validated by
- * gpio_config() at init.
+#ifdef CONFIG_ESP_SPI_HD_DMA_APPEND
+/*
+ * A Data Ready rising edge can couple into the host's CS line. On an
+ * ESP32-C2 / Raspberry Pi 5 QSPI link an edge raised while the host held CS
+ * low deasserted CS at the slave for an instant: the slave ended the WRDMA
+ * early, dropped the rest of it without an error and parsed the remaining
+ * data as commands. In append mode Data Ready is therefore raised only while
+ * CS is deasserted; a raise wanted during a host transaction completes from
+ * the next CS rising edge. Lowering it is harmless at any time. This narrows
+ * the window rather than closing it: the master can still assert CS between
+ * the CS sample and the Data Ready write.
+ *
+ * GDMA reports an E2H TX EOF once the last byte has left memory for the SPI
+ * TX FIFO, not once the host has clocked it out. A short descriptor (a
+ * 16-byte Wi-Fi event) fits in the FIFO whole, so its EOF can arrive before
+ * the host has read any of it. If the TX slot were freed then, the next
+ * append would take ESP-IDF's idle path, which resets the GDMA channel and
+ * the SPI TX FIFO. On an ESP32-C61 that discarded the unread bytes while
+ * TX_BUF_LEN still counted them; the host read 16 bytes of filler and
+ * rejected the batch.
+ *
+ * Each TX descriptor is therefore tracked until three things have happened:
+ * its length is published in TX_BUF_LEN, GDMA has returned its memory (TX
+ * EOF), and the host's RDDMA of it has ended. Only then is its slot reused.
+ * The slave's RDDMA-done bit is cleared before each append, and the read
+ * counts as ended when that bit is set and CS is high afterwards. The host
+ * reads all published bytes in one RDDMA, so this marks complete
+ * consumption; a host that aborts a read restarts the session instead.
+ * Data Ready is asserted exactly while a published descriptor is unread,
+ * subject to the CS-high rule above. One TX descriptor is in flight at a
+ * time (SPI_HD_TX_INFLIGHT_MAX).
+ *
+ * All of this state, the Data Ready level and the CS interrupt enable
+ * change together under s_data_ready_lock.
+ *
+ * A flash write (NVS, OTA) disables the cache for milliseconds, on an
+ * ESP32-C2 up to about a second. A CS interrupt deferred that long would
+ * keep Data Ready high after the host's read, with nothing pending, and the
+ * host would restart the session. The CS interrupt is therefore cache-safe
+ * (ESP_INTR_FLAG_IRAM): everything it reaches is in IRAM and drives GPIO
+ * through the inline LL, since gpio_get_level() and similar are in flash.
+ */
+#define SPI_HD_HW SPI_LL_GET_HW(SPI_HD_HOST)
+typedef struct {
+    bool active;
+    bool published;
+    bool dma_done;
+    bool host_read;
+} spi_hd_tx_track_t;
+
+static portMUX_TYPE s_data_ready_lock = portMUX_INITIALIZER_UNLOCKED;
+static spi_hd_tx_track_t s_tx_track;
+static bool s_data_ready_level;
+static bool s_cs_watch;
+static bool s_data_ready_gated;
+static bool s_data_ready_stopped = true;
+static bool s_gpio_isr_service_ours;
+static TaskHandle_t s_tx_read_waiter;
+/* Diagnostics: TX EOFs that arrived before the host had read the
+ * descriptor, Data Ready raises deferred to a CS rising edge, and waits
+ * that lasted over 1 s.
+ */
+static uint32_t s_tx_read_waits;
+static uint32_t s_tx_read_raises;
+static uint32_t s_tx_read_long;
+
+/* The next Data Ready level: lower at once, raise only while CS is high. */
+static bool IRAM_ATTR spi_hd_data_ready_next(bool want, bool level, bool cs_high)
+{
+    return want && (level || cs_high);
+}
+
+static void spi_hd_tx_track_start(spi_hd_tx_track_t *t)
+{
+    t->active = true;
+    t->published = false;
+    t->dma_done = false;
+    t->host_read = false;
+}
+
+/* rddma_done must be sampled before cs_high: CS high afterwards means the
+ * RDDMA that set the bit has ended. A read can only be of a published
+ * descriptor, so an earlier set bit is ignored.
+ */
+static bool IRAM_ATTR spi_hd_tx_track_sample(spi_hd_tx_track_t *t,
+                                             bool rddma_done, bool cs_high)
+{
+    if (t->active && t->published && !t->host_read && rddma_done && cs_high)
+        t->host_read = true;
+    return t->host_read;
+}
+
+/* The host has published bytes left to read: Data Ready should be high. */
+static bool IRAM_ATTR spi_hd_tx_track_unread(const spi_hd_tx_track_t *t)
+{
+    return t->active && t->published && !t->host_read;
+}
+
+/* All three events have happened: the slot can be reused. */
+static bool IRAM_ATTR spi_hd_tx_track_done(const spi_hd_tx_track_t *t)
+{
+    return t->active && t->published && t->dma_done && t->host_read;
+}
+
+static bool IRAM_ATTR spi_hd_cs_high(void)
+{
+    return gpio_ll_get_level(&GPIO, GPIO_CS);
+}
+
+/* gpio_intr_disable() for the CS pin, without the driver call. */
+static void IRAM_ATTR spi_hd_cs_intr_disable(void)
+{
+    gpio_ll_intr_disable(&GPIO, GPIO_CS);
+#if GPIO_CS < 32
+    gpio_ll_clear_intr_status(&GPIO, BIT(GPIO_CS));
+#else
+    gpio_ll_clear_intr_status_high(&GPIO, BIT(GPIO_CS - 32));
+#endif
+}
+
+/* Caller holds s_data_ready_lock. Bring the Data Ready level and the CS
+ * interrupt in line with the tracked descriptor. CS is watched while a
+ * published descriptor is unread: its rising edges complete a deferred raise
+ * and end the read. Only tasks make it newly unread, so the CS interrupt is
+ * never enabled from the ISR: gpio_intr_enable(), which is in flash, runs
+ * only in tasks.
+ */
+static void IRAM_ATTR spi_hd_data_ready_apply_locked(void)
+{
+    for (;;) {
+        bool want = s_data_ready_gated && !s_data_ready_stopped &&
+                    spi_hd_tx_track_unread(&s_tx_track);
+        bool level = spi_hd_data_ready_next(want, s_data_ready_level,
+                                            spi_hd_cs_high());
+
+        if (level != s_data_ready_level) {
+            gpio_ll_set_level(&GPIO, GPIO_DATA_READY, level ? 1 : 0);
+            s_data_ready_level = level;
+        }
+        if (want == s_cs_watch)
+            return;
+        s_cs_watch = want;
+        if (!want) {
+            spi_hd_cs_intr_disable();
+            return;
+        }
+        gpio_intr_enable(GPIO_CS);
+        /* CS may have risen before the interrupt was enabled: look again. */
+    }
+}
+
+/* Caller holds s_data_ready_lock. */
+static void IRAM_ATTR spi_hd_tx_poll_locked(void)
+{
+    bool rddma_done, cs_high;
+
+    if (spi_hd_tx_track_unread(&s_tx_track)) {
+        rddma_done = spi_ll_get_intr(SPI_HD_HW, SPI_LL_INTR_RDDMA);
+        cs_high = spi_hd_cs_high();
+        spi_hd_tx_track_sample(&s_tx_track, rddma_done, cs_high);
+    }
+    spi_hd_data_ready_apply_locked();
+}
+
+static void IRAM_ATTR spi_hd_data_ready_cs_isr(void *arg)
+{
+    BaseType_t woken = pdFALSE;
+    bool was_high;
+
+    (void)arg;
+    portENTER_CRITICAL_ISR(&s_data_ready_lock);
+    was_high = s_data_ready_level;
+    spi_hd_tx_poll_locked();
+    if (!was_high && s_data_ready_level)
+        s_tx_read_raises++;
+    /* A wakeup hint only: the waiter re-checks the tracked state. Sent under
+     * the lock so the waiter cannot exit between the check and the send.
+     */
+    if (s_tx_read_waiter && spi_hd_tx_track_done(&s_tx_track))
+        vTaskNotifyGiveFromISR(s_tx_read_waiter, &woken);
+    portEXIT_CRITICAL_ISR(&s_data_ready_lock);
+    if (woken == pdTRUE)
+        portYIELD_FROM_ISR();
+}
+
+/* Before a TX append: no RDDMA can run until this descriptor is published,
+ * because the host has read everything published before.
+ */
+static void spi_hd_tx_track_begin(void)
+{
+    portENTER_CRITICAL(&s_data_ready_lock);
+    spi_ll_clear_intr(SPI_HD_HW, SPI_LL_INTR_RDDMA);
+    spi_hd_tx_track_start(&s_tx_track);
+    spi_hd_data_ready_apply_locked();
+    portEXIT_CRITICAL(&s_data_ready_lock);
+}
+
+/* The append failed: nothing was handed to DMA or published. */
+static void spi_hd_tx_track_abort(void)
+{
+    portENTER_CRITICAL(&s_data_ready_lock);
+    s_tx_track.active = false;
+    spi_hd_data_ready_apply_locked();
+    portEXIT_CRITICAL(&s_data_ready_lock);
+}
+
+/* TX_BUF_LEN now counts the tracked descriptor. */
+static void spi_hd_tx_track_published(void)
+{
+    portENTER_CRITICAL(&s_data_ready_lock);
+    s_tx_track.published = true;
+    spi_hd_data_ready_apply_locked();
+    portEXIT_CRITICAL(&s_data_ready_lock);
+}
+
+/* Force Data Ready low and drop the tracked descriptor; nothing raises it
+ * again until spi_hd_data_ready_gate_init(). Used at init, shutdown and
+ * before a restart.
+ */
+static void spi_hd_data_ready_off(void)
+{
+    portENTER_CRITICAL_SAFE(&s_data_ready_lock);
+    s_data_ready_stopped = true;
+    s_tx_track.active = false;
+    gpio_set_level(GPIO_DATA_READY, 0);
+    s_data_ready_level = false;
+    spi_hd_data_ready_apply_locked();
+    portEXIT_CRITICAL_SAFE(&s_data_ready_lock);
+}
+
+static esp_err_t spi_hd_data_ready_gate_init(void)
+{
+    esp_err_t ret = gpio_install_isr_service(ESP_INTR_FLAG_IRAM);
+
+    if (ret == ESP_OK)
+        s_gpio_isr_service_ours = true;
+    else if (ret != ESP_ERR_INVALID_STATE)
+        return ret;
+    else if (!s_gpio_isr_service_ours)
+        ESP_LOGW(TAG, "GPIO ISR service installed elsewhere: Data Ready may lag during flash writes");
+    gpio_intr_disable(GPIO_CS);
+    ret = gpio_set_intr_type(GPIO_CS, GPIO_INTR_POSEDGE);
+    if (ret == ESP_OK)
+        ret = gpio_isr_handler_add(GPIO_CS, spi_hd_data_ready_cs_isr, NULL);
+    if (ret != ESP_OK) {
+        gpio_set_intr_type(GPIO_CS, GPIO_INTR_DISABLE);
+        return ret;
+    }
+    /* Adding the handler enabled the interrupt; s_cs_watch controls it. */
+    gpio_intr_disable(GPIO_CS);
+    portENTER_CRITICAL(&s_data_ready_lock);
+    s_tx_track.active = false;
+    s_tx_read_waiter = NULL;
+    s_cs_watch = false;
+    s_data_ready_gated = true;
+    s_data_ready_stopped = false;
+    portEXIT_CRITICAL(&s_data_ready_lock);
+    return ESP_OK;
+}
+
+static void spi_hd_data_ready_gate_deinit(void)
+{
+    bool gated;
+
+    spi_hd_data_ready_off();
+    portENTER_CRITICAL(&s_data_ready_lock);
+    gated = s_data_ready_gated;
+    s_data_ready_gated = false;
+    s_tx_read_waiter = NULL;
+    portEXIT_CRITICAL(&s_data_ready_lock);
+    if (!gated)
+        return;
+    gpio_isr_handler_remove(GPIO_CS);
+    gpio_set_intr_type(GPIO_CS, GPIO_INTR_DISABLE);
+}
+#else
+/* Called from tasks and from the CMD9 callback in the Slave HD ISR. Kept in
+ * IRAM with the inline LL setter (gpio_set_level() is in flash); the pin was
+ * validated by gpio_config() at init.
  */
 static void IRAM_ATTR spi_hd_set_data_ready(bool active)
 {
     gpio_ll_set_level(&GPIO, GPIO_DATA_READY, active ? 1 : 0);
 }
+
+static void spi_hd_data_ready_off(void)
+{
+    spi_hd_set_data_ready(false);
+}
+
+static esp_err_t spi_hd_data_ready_gate_init(void)
+{
+    return ESP_OK;
+}
+
+static void spi_hd_data_ready_gate_deinit(void)
+{
+}
+#endif
 
 static void spi_hd_write_reg32(uint32_t addr, uint32_t value)
 {
@@ -320,7 +613,7 @@ static void spi_hd_restart_peer(void)
     portEXIT_CRITICAL(&s_lifecycle_lock);
     if (!restart)
         return;
-    spi_hd_set_data_ready(false);
+    spi_hd_data_ready_off();
     if (s_driver_initialized)
         spi_hd_write_reg32(SPIHD_REG_SLAVE_READY, 0);
     vTaskDelay(pdMS_TO_TICKS(20));
@@ -378,7 +671,11 @@ static bool spi_hd_cb_tx_ready(void *arg, spi_slave_hd_event_t *event,
 #else
     spi_hd_write_reg32(SPIHD_REG_TX_BUF_LEN, s_tx_ready_bytes);
 #endif
+#ifdef CONFIG_ESP_SPI_HD_DMA_APPEND
+    spi_hd_tx_track_published();
+#else
     spi_hd_set_data_ready(true);
+#endif
     return true;
 }
 
@@ -409,28 +706,24 @@ static bool spi_hd_cb_cmd9(void *arg, spi_slave_hd_event_t *event,
 
 #endif
 
-#ifdef CONFIG_ESP_SPI_HD_DMA_APPEND
-/* Runs in the cache-safe GDMA ISR (see main/linker.lf), so it must be in IRAM. */
-static bool IRAM_ATTR spi_hd_cb_append_tx_done(void *arg, spi_slave_hd_event_t *event,
-                                               int *awoken)
-{
-    (void)arg;
-    (void)event;
-    (void)awoken;
-    /* Append mode has GDMA completion callbacks, not CMD9 SPI callbacks. */
-    spi_hd_set_data_ready(false);
-    return true;
-}
-#endif
-
 static esp_err_t spi_hd_queue_dma(spi_slave_chan_t chan,
                                   spi_slave_hd_data_t *trans,
                                   TickType_t timeout)
 {
 #ifdef CONFIG_ESP_SPI_HD_DMA_APPEND
-    esp_err_t ret = spi_slave_hd_append_trans(SPI_HD_HOST, chan, trans, timeout);
+    /* Once appended, *trans belongs to DMA and its completion owner, which
+     * may reuse or free it at once: publish from a copy taken before.
+     */
+    spi_slave_hd_data_t published = *trans;
+    esp_err_t ret;
+
+    if (chan == SPI_SLAVE_CHAN_TX)
+        spi_hd_tx_track_begin();
+    ret = spi_slave_hd_append_trans(SPI_HD_HOST, chan, trans, timeout);
+    if (ret != ESP_OK && chan == SPI_SLAVE_CHAN_TX)
+        spi_hd_tx_track_abort();
     if (ret == ESP_OK) {
-        spi_slave_hd_event_t event = { .trans = trans };
+        spi_slave_hd_event_t event = { .trans = &published };
         int awoken = 0;
         /* Append mode does not invoke *_dma_ready. Publish only after the
          * descriptor has been linked; RX credits now cover the full chain.
@@ -768,6 +1061,66 @@ out:
     spi_hd_task_exit(&spi_hd_rx_task_handle);
 }
 
+#ifdef CONFIG_ESP_SPI_HD_DMA_APPEND
+/* Missed CS interrupts cost at most this much: the wait polls as well. */
+#define SPI_HD_TX_READ_POLL_TICKS \
+    (pdMS_TO_TICKS(10) ? pdMS_TO_TICKS(10) : 1)
+
+/* Called by the TX completion task after the TX EOF of the only in-flight
+ * descriptor. Returns once the host has read it (true), or false when the
+ * driver stops first. CS interrupt notifications only wake this task early:
+ * every wakeup and timeout re-checks the tracked state.
+ */
+static bool spi_hd_wait_tx_consumed(void)
+{
+    TickType_t start = xTaskGetTickCount();
+    TickType_t last_control_check = start;
+    bool first = true, logged = false;
+    bool done, active;
+
+    for (;;) {
+        portENTER_CRITICAL(&s_data_ready_lock);
+        if (first) {
+            s_tx_track.dma_done = true;
+            s_tx_read_waiter = xTaskGetCurrentTaskHandle();
+        }
+        spi_hd_tx_poll_locked();
+        done = spi_hd_tx_track_done(&s_tx_track);
+        active = s_tx_track.active;
+        if (first && !done)
+            s_tx_read_waits++;
+        if (done || !active) {
+            s_tx_track.active = false;
+            s_tx_read_waiter = NULL;
+        }
+        portEXIT_CRITICAL(&s_data_ready_lock);
+        if (done)
+            return true;
+        if (!active || !spi_hd_is_running())
+            break;
+        first = false;
+        ulTaskNotifyTake(pdTRUE, SPI_HD_TX_READ_POLL_TICKS);
+        if ((TickType_t)(xTaskGetTickCount() - last_control_check) >=
+            pdMS_TO_TICKS(100)) {
+            last_control_check = xTaskGetTickCount();
+            /* A host that never reads asks for a new session this way. */
+            spi_hd_check_restart();
+        }
+        if (!logged &&
+            (TickType_t)(xTaskGetTickCount() - start) >= pdMS_TO_TICKS(1000)) {
+            logged = true;
+            s_tx_read_long++;
+            ESP_LOGW(TAG, "SPI-HD E2H: host has not read published data for 1 s (TX_BUF_LEN 0x%06" PRIx32 ")",
+                     s_tx_ready_bytes & SPIHD_TX_BUF_LEN_MASK);
+        }
+    }
+    portENTER_CRITICAL(&s_data_ready_lock);
+    s_tx_read_waiter = NULL;
+    portEXIT_CRITICAL(&s_data_ready_lock);
+    return false;
+}
+#endif
+
 static void spi_hd_tx_done_task(void *arg)
 {
     spi_slave_hd_data_t *ret_trans = NULL;
@@ -800,6 +1153,10 @@ static void spi_hd_tx_done_task(void *arg)
         }
 
         desc = (spi_hd_tx_desc_t *)ret_trans;
+#ifdef CONFIG_ESP_SPI_HD_DMA_APPEND
+        /* Even when stopping, DMA no longer reads the descriptor's memory. */
+        spi_hd_wait_tx_consumed();
+#endif
         if (!spi_hd_release_tx_owner(desc)) {
             spi_hd_transport_fatal("TX DMA returned an unowned descriptor", ESP_FAIL);
             break;
@@ -1085,15 +1442,13 @@ static void spi_hd_slot_cfg(spi_slave_hd_slot_config_t *slot_cfg)
     slot_cfg->dummy_bits = 8;
     slot_cfg->queue_size = SPI_HD_RX_QUEUE_SIZE;
     slot_cfg->dma_chan = SPI_HD_DMA_CHAN;
-    slot_cfg->cb_config = (spi_slave_hd_callback_config_t) {
 #ifndef CONFIG_ESP_SPI_HD_DMA_APPEND
+    slot_cfg->cb_config = (spi_slave_hd_callback_config_t) {
         .cb_send_dma_ready = spi_hd_cb_tx_ready,
         .cb_recv_dma_ready = spi_hd_cb_rx_ready,
         .cb_cmd9 = spi_hd_cb_cmd9,
-#else
-        .cb_sent = spi_hd_cb_append_tx_done,
-#endif
     };
+#endif
 #ifdef CONFIG_ESP_SPI_HD_DMA_APPEND
     slot_cfg->flags |= SPI_SLAVE_HD_APPEND_MODE;
     ESP_LOGI(TAG, "SPI-HD append DMA enabled: preloaded RX descriptors=%u",
@@ -1128,7 +1483,8 @@ static void spi_hd_cleanup_resources(void)
         vTaskDelay(1);
     } while (true);
 
-    spi_hd_set_data_ready(false);
+    spi_hd_data_ready_gate_deinit();
+    spi_hd_data_ready_off();
     if (s_driver_initialized) {
         spi_hd_write_reg32(SPIHD_REG_SLAVE_READY, 0);
         if (spi_slave_hd_deinit(SPI_HD_HOST) != ESP_OK) {
@@ -1252,10 +1608,19 @@ static interface_handle_t *esp_spi_hd_init(void)
     ret = gpio_config(&dr_cfg);
     if (ret != ESP_OK)
         return NULL;
-    spi_hd_set_data_ready(false);
+    spi_hd_data_ready_off();
     ret = gpio_set_pull_mode(GPIO_DATA_READY, GPIO_PULLDOWN_ONLY);
     if (ret != ESP_OK)
         return NULL;
+#ifdef CONFIG_ESP_SPI_HD_DMA_APPEND
+    /* The host only needs an edge for its interrupt; a slow one couples
+     * less into the bus (see the Data Ready comment above). Qualified in
+     * append mode only.
+     */
+    ret = gpio_set_drive_capability(GPIO_DATA_READY, GPIO_DRIVE_CAP_0);
+    if (ret != ESP_OK)
+        return NULL;
+#endif
     ret = gpio_set_pull_mode(GPIO_SCLK, GPIO_PULLUP_ONLY);
     if (ret != ESP_OK)
         return NULL;
@@ -1272,6 +1637,12 @@ static interface_handle_t *esp_spi_hd_init(void)
         return NULL;
     }
     s_driver_initialized = true;
+
+    ret = spi_hd_data_ready_gate_init();
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Data Ready CS gate init failed: %s", esp_err_to_name(ret));
+        goto fail;
+    }
 
     spi_hd_rx_sem = xSemaphoreCreateCounting(
         SPI_HD_RX_QUEUE_SIZE * MAX_PRIORITY_QUEUES, 0);
