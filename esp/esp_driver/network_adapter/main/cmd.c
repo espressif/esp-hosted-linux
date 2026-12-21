@@ -2633,13 +2633,20 @@ int process_set_time(uint8_t if_type, uint8_t *payload, uint16_t payload_len)
 int process_reg_set(uint8_t if_type, uint8_t *payload, uint16_t payload_len)
 {
     struct cmd_reg_domain *cmd;
+    char country_code[3];
     esp_err_t ret;
     uint8_t status;
 
     if (!payload || payload_len < sizeof(*cmd))
         return send_command_resp(if_type, CMD_SET_REG_DOMAIN, CMD_RESPONSE_INVALID, NULL, 0);
     cmd = (struct cmd_reg_domain *)payload;
-    ret = esp_wifi_set_country_code(cmd->country_code, false);
+    country_code[0] = cmd->country_code[0];
+    country_code[1] = cmd->country_code[1];
+    country_code[2] = '\0';
+    /* Linux uses "00" for the world domain. ESP-IDF calls it "01". */
+    if (country_code[0] == '0' && country_code[1] == '0')
+        country_code[1] = '1';
+    ret = esp_wifi_set_country_code(country_code, false);
     status = ret == ESP_OK ? CMD_RESPONSE_SUCCESS : CMD_RESPONSE_FAIL;
     if (ret != ESP_OK)
         ESP_LOGE(TAG, "SET_REG %.2s failed ret=%d", cmd->country_code, ret);
@@ -2830,6 +2837,8 @@ int process_reg_get(uint8_t if_type, uint8_t *payload, uint16_t payload_len)
 
     if (ret != ESP_OK)
         return send_command_resp(if_type, CMD_GET_REG_DOMAIN, CMD_RESPONSE_FAIL, NULL, 0);
+    if (country_code[0] == '0' && country_code[1] == '1')
+        country_code[1] = '0';
     return send_command_resp(if_type, CMD_GET_REG_DOMAIN,
                              CMD_RESPONSE_SUCCESS,
                              (uint8_t *)country_code,
