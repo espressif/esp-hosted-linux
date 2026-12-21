@@ -2953,7 +2953,8 @@ int process_auth_request(uint8_t if_type, uint8_t *payload, uint16_t payload_len
     uint16_t number = DEFAULT_SCAN_LIST_SIZE;
     wifi_ap_record_t ap_info[DEFAULT_SCAN_LIST_SIZE] = {0};
     uint8_t auth_type = 0;
-    uint8_t msg_type = 0, *pos;
+    uint16_t msg_type = 0;
+    uint16_t auth_status = 0;
     uint8_t found_ssid = 0;
     uint8_t cmd_status = CMD_RESPONSE_SUCCESS;
     bool enterprise_cb_created = false;
@@ -2985,11 +2986,13 @@ int process_auth_request(uint8_t if_type, uint8_t *payload, uint16_t payload_len
 #define WLAN_AUTH_FT 2
 #define WLAN_AUTH_SAE 3
 
-    /* Auth data generally present in WPA3 frames. Byte 0 is the 802.11
-     * Authentication transaction sequence: 1 = SAE commit, 2 = SAE confirm. */
+    /* cfg80211 supplies little-endian transaction and status fields before
+     * the authentication body. Preserve the status: an SAE H2E commit uses
+     * 126 rather than success (0), and both ends must use the same PWE. */
     if (cmd_auth->auth_data_len) {
-        pos = (uint8_t *) cmd_auth->auth_data;
-        msg_type = *pos;
+        const uint8_t *pos = cmd_auth->auth_data;
+        msg_type = (uint16_t)pos[0] | ((uint16_t)pos[1] << 8);
+        auth_status = (uint16_t)pos[2] | ((uint16_t)pos[3] << 8);
     }
 
     /* A new connection attempt while another is in flight would overlap two
@@ -3026,7 +3029,7 @@ int process_auth_request(uint8_t if_type, uint8_t *payload, uint16_t payload_len
     if (msg_type == 2) {
         /* WPA3 specific */
         ESP_LOGI(TAG, "AUTH Confirm\n");
-        ret = esp_wifi_send_auth_internal(0, cmd_auth->bssid, cmd_auth->auth_type, 2, 0);
+        ret = esp_wifi_send_auth_internal(0, cmd_auth->bssid, cmd_auth->auth_type, 2, auth_status);
         if (ret != ESP_OK) {
             ESP_LOGE(TAG, "AUTH Confirm submission failed ret=%d", ret);
             s_auth_generation = 0;
@@ -3041,7 +3044,7 @@ int process_auth_request(uint8_t if_type, uint8_t *payload, uint16_t payload_len
         /* Same-BSSID SAE commit retry (anti-clogging token). IEs already
          * refreshed; do not restart esp_wifi_connect(). */
         ESP_LOGI(TAG, "AUTH SAE commit retry");
-        ret = esp_wifi_send_auth_internal(0, cmd_auth->bssid, cmd_auth->auth_type, 1, 0);
+        ret = esp_wifi_send_auth_internal(0, cmd_auth->bssid, cmd_auth->auth_type, 1, auth_status);
         if (ret != ESP_OK) {
             ESP_LOGE(TAG, "AUTH SAE commit retry submission failed ret=%d", ret);
             s_auth_generation = 0;
@@ -3181,6 +3184,17 @@ int process_auth_request(uint8_t if_type, uint8_t *payload, uint16_t payload_len
         wifi_config.sta.bssid_set = 1;
 
         wifi_config.sta.channel = cmd_auth->channel;
+
+        if (cmd_auth->auth_type == WLAN_AUTH_SAE) {
+            /* esp_wifi_connect() builds the initial AUTH header while the
+             * Host supplies its SAE body. Match the Host's selected method;
+             * BOTH could choose a different method based on the AP's IEs. */
+            wifi_config.sta.sae_pwe_h2e =
+                auth_status == WLAN_STATUS_SAE_HASH_TO_ELEMENT ?
+                WPA3_SAE_PWE_HASH_TO_ELEMENT : WPA3_SAE_PWE_HUNT_AND_PECK;
+            ESP_LOGI(TAG, "AUTH SAE transaction=%u status=%u pwe=%u",
+                     msg_type, auth_status, wifi_config.sta.sae_pwe_h2e);
+        }
 
         /* Common handling for rest sec prot */
         ESP_LOGI(TAG, "AUTH Commit");
