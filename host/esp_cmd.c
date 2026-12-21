@@ -1950,6 +1950,9 @@ static struct command_node *prepare_command_request(struct esp_adapter *adapter,
 		u8 cmd_code, size_t len)
 {
 	struct esp_wifi_device *priv;
+	bool found = false;
+	u8 if_type = 0;
+	int i;
 
 	if (!adapter)
 		return ERR_PTR(-EINVAL);
@@ -1957,13 +1960,25 @@ static struct command_node *prepare_command_request(struct esp_adapter *adapter,
 	if (esp_cmd_adapter_owned(cmd_code))
 		return prepare_command_request_for_if(adapter, ESP_STA_IF, cmd_code, len);
 
-	priv = esp_get_control_priv_worker(adapter);
-	if (!priv) {
+	/* Callers include the OTA, radio-service and raw-TP commands, which
+	 * hold no lock and are not workers. Only the role of a live netdev is
+	 * needed, so read it under RCU. */
+	rcu_read_lock();
+	for (i = 0; i < ESP_MAX_INTERFACE; i++) {
+		priv = rcu_dereference(adapter->priv[i]);
+		if (priv) {
+			if_type = priv->if_type;
+			found = true;
+			break;
+		}
+	}
+	rcu_read_unlock();
+	if (!found) {
 		esp_err("No command interface context\n");
 		return ERR_PTR(-ENODEV);
 	}
 
-	return prepare_command_request_for_if(adapter, priv->if_type, cmd_code, len);
+	return prepare_command_request_for_if(adapter, if_type, cmd_code, len);
 }
 
 static int cmd_prepare_err(struct command_node *node)
