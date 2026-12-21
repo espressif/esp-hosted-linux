@@ -30,6 +30,8 @@
 
 #define DEFAULT_SCAN_LIST_SIZE      10
 
+#define WLAN_STATUS_SAE_HASH_TO_ELEMENT 126
+
 #define IE_POS_ASSOC_RESP_STATUS    2
 
 /* Frame Control byte 1 Protected Frame (IEEE80211_FCTL_PROTECTED). */

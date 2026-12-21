@@ -82,3 +82,9 @@ target_include_directories(${COMPONENT_LIB} PRIVATE "${protocomm_dir}/src/common
 target_link_libraries(${COMPONENT_LIB} INTERFACE
     "-Wl,--wrap=esp_supplicant_init"
     "-Wl,--wrap=esp_supplicant_deinit")
+
+# Prevent IDF's SAE-disabled fallback from overriding the Wi-Fi
+# library's weak PWE mapper.
+idf_component_get_property(_hosted_supplicant_lib wpa_supplicant COMPONENT_LIB)
+target_compile_definitions(${_hosted_supplicant_lib} PRIVATE
+    map_wifi_config_sae_pwe_to_supp=hosted_unused_idf_sae_pwe_mapper)
