@@ -26,8 +26,13 @@ class PipelineLayoutTests(unittest.TestCase):
         governance = read(".gitlab/ci/governance.yml")
         self.assertIn("  stage: merge-gate", governance)
         self.assertNotIn("allow_failure:", governance)
+        # MR metadata checks never consume build artifacts, and the release-notes
+        # check reads only the MR description, so it skips the checkout too.
+        self.assertIn("  dependencies: []", governance.split("mr:release-notes:", 1)[0])
+        release_block = governance.split("mr:release-notes:", 1)[1].split("\n\n", 1)[0]
+        self.assertIn("GIT_STRATEGY: none", release_block)
         for job, script in (
-            ("mr:release-notes", "check-mr-release-notes.sh"),
+            ("mr:release-notes", "Release notes decision:"),
             ("mr:vnc-lib", "check-mr-vnc.sh"),
             ("mr:wifi-lib-revision", "check-wifi-lib-revision.sh"),
         ):
