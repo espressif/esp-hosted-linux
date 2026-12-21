@@ -20,6 +20,8 @@
 
 #include "driver/gpio.h"
 #include "driver/spi_slave_hd.h"
+#include "esp_attr.h"
+#include "hal/gpio_ll.h"
 #include "driver/spi_common.h"
 #include "esp.h"
 #include "esp_log.h"
@@ -285,9 +287,14 @@ static if_ops_t if_ops = {
     .deinit = esp_spi_hd_deinit,
 };
 
-static void spi_hd_set_data_ready(bool active)
+/* Also called from the append TX completion callback, which runs in the
+ * cache-safe GDMA ISR, also during flash writes: keep it in IRAM and use the
+ * inline LL setter (gpio_set_level() is in flash). The pin was validated by
+ * gpio_config() at init.
+ */
+static void IRAM_ATTR spi_hd_set_data_ready(bool active)
 {
-    gpio_set_level(GPIO_DATA_READY, active ? 1 : 0);
+    gpio_ll_set_level(&GPIO, GPIO_DATA_READY, active ? 1 : 0);
 }
 
 static void spi_hd_write_reg32(uint32_t addr, uint32_t value)
@@ -403,8 +410,9 @@ static bool spi_hd_cb_cmd9(void *arg, spi_slave_hd_event_t *event,
 #endif
 
 #ifdef CONFIG_ESP_SPI_HD_DMA_APPEND
-static bool spi_hd_cb_append_tx_done(void *arg, spi_slave_hd_event_t *event,
-                                     int *awoken)
+/* Runs in the cache-safe GDMA ISR (see main/linker.lf), so it must be in IRAM. */
+static bool IRAM_ATTR spi_hd_cb_append_tx_done(void *arg, spi_slave_hd_event_t *event,
+                                               int *awoken)
 {
     (void)arg;
     (void)event;
