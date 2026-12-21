@@ -3290,14 +3290,18 @@ static int esp_publish_network_ifaces(struct esp_adapter *adapter)
 
 	if (!adapter)
 		return -EINVAL;
+	/* No wiphy, no WLAN interfaces to publish (radio-only image). Return
+	 * here so that the wiphy lock below is taken unconditionally: sparse
+	 * cannot follow a conditional lock. */
+	if (!adapter->wiphy)
+		return 0;
 
 	rtnl_lock();
 	/* cfg80211_register_netdevice() asserts that the wiphy lock is held;
 	 * nl80211 holds it when it adds an interface, but this path does not
 	 * come from nl80211. */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
-	if (adapter->wiphy)
-		wiphy_lock(adapter->wiphy);
+	wiphy_lock(adapter->wiphy);
 #endif
 	for (iface_idx = 0; iface_idx < ESP_MAX_INTERFACE; iface_idx++) {
 		if (!esp_priv_slot_locked(adapter, iface_idx))
@@ -3307,8 +3311,7 @@ static int esp_publish_network_ifaces(struct esp_adapter *adapter)
 			break;
 	}
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
-	if (adapter->wiphy)
-		wiphy_unlock(adapter->wiphy);
+	wiphy_unlock(adapter->wiphy);
 #endif
 	rtnl_unlock();
 	return ret;
