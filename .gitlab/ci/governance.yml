@@ -15,13 +15,19 @@
     - build
   variables:
     GIT_DEPTH: "0"
+  # These checks read MR metadata and git history, never build artifacts.
+  dependencies: []
   interruptible: true
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
     - when: never
 
+# Reads only $CI_MERGE_REQUEST_DESCRIPTION, so it skips the checkout. Field
+# names follow .gitlab/merge_request_templates/Default.md.
 mr:release-notes:
   extends: .mr_governance
+  variables:
+    GIT_STRATEGY: none
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
       changes:
@@ -29,7 +35,47 @@ mr:release-notes:
         - esp/**/*
     - when: never
   script:
-    - .gitlab/ci/scripts/check-mr-release-notes.sh
+    - |
+      fail() {
+        echo "ERROR: $*" >&2
+        echo "Set exactly one of:" >&2
+        echo "  Release notes decision: added          (and fill in Release notes:)" >&2
+        echo "  Release notes decision: not required   (and fill in Skip reason:)" >&2
+        if [[ "${CI_MERGE_REQUEST_DESCRIPTION_IS_TRUNCATED:-}" == "true" ]]; then
+          echo "NOTE: CI sees only the first 2700 characters of the MR description;" >&2
+          echo "      move the Release notes section higher." >&2
+        fi
+        exit 1
+      }
+      # Drop CRs and <!-- template hints --> so neither counts as content.
+      desc="$(printf '%s\n' "${CI_MERGE_REQUEST_DESCRIPTION:-}" | tr -d '\r' | awk '{
+        s = $0; out = ""
+        while (s != "") {
+          if (c) { i = index(s, "-->"); if (!i) break; s = substr(s, i + 3); c = 0 }
+          else { i = index(s, "<!--"); if (!i) { out = out s; break }
+                 out = out substr(s, 1, i - 1); s = substr(s, i + 4); c = 1 }
+        }
+        print out
+      }')"
+      key='^[[:space:]]*Release notes decision:[[:space:]]*'
+      count="$(printf '%s\n' "$desc" | grep -c -E "$key" || true)"
+      [[ "$count" -eq 1 ]] || fail "found $count 'Release notes decision:' lines, expected 1."
+      decision="$(printf '%s\n' "$desc" | sed -n -E "s/$key//p" | sed -E 's/[[:space:]]+$//')"
+      case "$(printf '%s' "$decision" | tr '[:upper:]' '[:lower:]')" in
+        "added") field="Release notes"; min=10 ;;
+        "not required") field="Skip reason"; min=5 ;;
+        *) fail "invalid Release notes decision: '$decision'." ;;
+      esac
+      # Text after "<field>:" up to the next template field or "##" heading.
+      text="$(printf '%s\n' "$desc" | awk -v f="$field" '
+        /^[[:space:]]*(##[[:space:]]|(Release notes decision|Release notes|Skip reason|VNC MR):)/ {
+          on = sub("^[[:space:]]*" f ":[[:space:]]*", "")
+        }
+        on && (NF || seen) { seen = 1; print }')"
+      compact="${text//[[:space:]]/}"
+      [[ "${#compact}" -ge "$min" ]] ||
+        fail "decision is '$decision', but '$field:' is empty or under $min characters."
+      printf 'Release notes decision: %s\n%s:\n%s\n' "$decision" "$field" "$text"
 
 mr:vnc-lib:
   extends: .mr_governance
