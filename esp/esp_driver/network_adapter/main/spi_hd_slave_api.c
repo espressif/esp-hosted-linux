@@ -324,6 +324,13 @@ static if_ops_t if_ops = {
  *
  * All of this state, the Data Ready level and the CS interrupt enable
  * change together under s_data_ready_lock.
+ *
+ * A flash write (NVS, OTA) disables the cache for milliseconds, on an
+ * ESP32-C2 up to about a second. A CS interrupt deferred that long would
+ * keep Data Ready high after the host's read, with nothing pending, and the
+ * host would restart the session. The CS interrupt is therefore cache-safe
+ * (ESP_INTR_FLAG_IRAM): everything it reaches is in IRAM and drives GPIO
+ * through the inline LL, since gpio_get_level() and similar are in flash.
  */
 #define SPI_HD_HW SPI_LL_GET_HW(SPI_HD_HOST)
 typedef struct {
@@ -339,6 +346,7 @@ static bool s_data_ready_level;
 static bool s_cs_watch;
 static bool s_data_ready_gated;
 static bool s_data_ready_stopped = true;
+static bool s_gpio_isr_service_ours;
 static TaskHandle_t s_tx_read_waiter;
 /* Diagnostics: TX EOFs that arrived before the host had read the
  * descriptor, Data Ready raises deferred to a CS rising edge, and waits
@@ -349,7 +357,7 @@ static uint32_t s_tx_read_raises;
 static uint32_t s_tx_read_long;
 
 /* The next Data Ready level: lower at once, raise only while CS is high. */
-static bool spi_hd_data_ready_next(bool want, bool level, bool cs_high)
+static bool IRAM_ATTR spi_hd_data_ready_next(bool want, bool level, bool cs_high)
 {
     return want && (level || cs_high);
 }
@@ -366,8 +374,8 @@ static void spi_hd_tx_track_start(spi_hd_tx_track_t *t)
  * RDDMA that set the bit has ended. A read can only be of a published
  * descriptor, so an earlier set bit is ignored.
  */
-static bool spi_hd_tx_track_sample(spi_hd_tx_track_t *t, bool rddma_done,
-                                   bool cs_high)
+static bool IRAM_ATTR spi_hd_tx_track_sample(spi_hd_tx_track_t *t,
+                                             bool rddma_done, bool cs_high)
 {
     if (t->active && t->published && !t->host_read && rddma_done && cs_high)
         t->host_read = true;
@@ -375,40 +383,57 @@ static bool spi_hd_tx_track_sample(spi_hd_tx_track_t *t, bool rddma_done,
 }
 
 /* The host has published bytes left to read: Data Ready should be high. */
-static bool spi_hd_tx_track_unread(const spi_hd_tx_track_t *t)
+static bool IRAM_ATTR spi_hd_tx_track_unread(const spi_hd_tx_track_t *t)
 {
     return t->active && t->published && !t->host_read;
 }
 
 /* All three events have happened: the slot can be reused. */
-static bool spi_hd_tx_track_done(const spi_hd_tx_track_t *t)
+static bool IRAM_ATTR spi_hd_tx_track_done(const spi_hd_tx_track_t *t)
 {
     return t->active && t->published && t->dma_done && t->host_read;
+}
+
+static bool IRAM_ATTR spi_hd_cs_high(void)
+{
+    return gpio_ll_get_level(&GPIO, GPIO_CS);
+}
+
+/* gpio_intr_disable() for the CS pin, without the driver call. */
+static void IRAM_ATTR spi_hd_cs_intr_disable(void)
+{
+    gpio_ll_intr_disable(&GPIO, GPIO_CS);
+#if GPIO_CS < 32
+    gpio_ll_clear_intr_status(&GPIO, BIT(GPIO_CS));
+#else
+    gpio_ll_clear_intr_status_high(&GPIO, BIT(GPIO_CS - 32));
+#endif
 }
 
 /* Caller holds s_data_ready_lock. Bring the Data Ready level and the CS
  * interrupt in line with the tracked descriptor. CS is watched while a
  * published descriptor is unread: its rising edges complete a deferred raise
  * and end the read. Only tasks make it newly unread, so the CS interrupt is
- * never enabled from the ISR.
+ * never enabled from the ISR: gpio_intr_enable(), which is in flash, runs
+ * only in tasks.
  */
-static void spi_hd_data_ready_apply_locked(void)
+static void IRAM_ATTR spi_hd_data_ready_apply_locked(void)
 {
     for (;;) {
         bool want = s_data_ready_gated && !s_data_ready_stopped &&
                     spi_hd_tx_track_unread(&s_tx_track);
         bool level = spi_hd_data_ready_next(want, s_data_ready_level,
-                                            gpio_get_level(GPIO_CS));
+                                            spi_hd_cs_high());
 
         if (level != s_data_ready_level) {
-            gpio_set_level(GPIO_DATA_READY, level ? 1 : 0);
+            gpio_ll_set_level(&GPIO, GPIO_DATA_READY, level ? 1 : 0);
             s_data_ready_level = level;
         }
         if (want == s_cs_watch)
             return;
         s_cs_watch = want;
         if (!want) {
-            gpio_intr_disable(GPIO_CS);
+            spi_hd_cs_intr_disable();
             return;
         }
         gpio_intr_enable(GPIO_CS);
@@ -417,19 +442,19 @@ static void spi_hd_data_ready_apply_locked(void)
 }
 
 /* Caller holds s_data_ready_lock. */
-static void spi_hd_tx_poll_locked(void)
+static void IRAM_ATTR spi_hd_tx_poll_locked(void)
 {
     bool rddma_done, cs_high;
 
     if (spi_hd_tx_track_unread(&s_tx_track)) {
         rddma_done = spi_ll_get_intr(SPI_HD_HW, SPI_LL_INTR_RDDMA);
-        cs_high = gpio_get_level(GPIO_CS);
+        cs_high = spi_hd_cs_high();
         spi_hd_tx_track_sample(&s_tx_track, rddma_done, cs_high);
     }
     spi_hd_data_ready_apply_locked();
 }
 
-static void spi_hd_data_ready_cs_isr(void *arg)
+static void IRAM_ATTR spi_hd_data_ready_cs_isr(void *arg)
 {
     BaseType_t woken = pdFALSE;
     bool was_high;
@@ -497,10 +522,14 @@ static void spi_hd_data_ready_off(void)
 
 static esp_err_t spi_hd_data_ready_gate_init(void)
 {
-    esp_err_t ret = gpio_install_isr_service(0);
+    esp_err_t ret = gpio_install_isr_service(ESP_INTR_FLAG_IRAM);
 
-    if (ret != ESP_OK && ret != ESP_ERR_INVALID_STATE)
+    if (ret == ESP_OK)
+        s_gpio_isr_service_ours = true;
+    else if (ret != ESP_ERR_INVALID_STATE)
         return ret;
+    else if (!s_gpio_isr_service_ours)
+        ESP_LOGW(TAG, "GPIO ISR service installed elsewhere: Data Ready may lag during flash writes");
     gpio_intr_disable(GPIO_CS);
     ret = gpio_set_intr_type(GPIO_CS, GPIO_INTR_POSEDGE);
     if (ret == ESP_OK)

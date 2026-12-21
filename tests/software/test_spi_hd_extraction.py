@@ -95,7 +95,7 @@ class SpiHdExtractionTests(unittest.TestCase):
         done = extract_typed_function(fw, "spi_hd_tx_done_task", "void")
         queue = extract_typed_function(fw, "spi_hd_queue_dma", "esp_err_t")
         wait = extract_typed_function(fw, "spi_hd_wait_tx_consumed", "bool")
-        isr = extract_typed_function(fw, "spi_hd_data_ready_cs_isr", "void")
+        isr = extract_typed_function(fw, "spi_hd_data_ready_cs_isr", "void IRAM_ATTR")
         # The slot and descriptor are released only after the host's read.
         self.assertLess(done.index("spi_hd_wait_tx_consumed()"),
                         done.index("spi_hd_release_tx_owner(desc)"))
@@ -119,6 +119,27 @@ class SpiHdExtractionTests(unittest.TestCase):
         guard = fw.rindex("#if", 0, drive)
         self.assertTrue(fw.startswith("#ifdef CONFIG_ESP_SPI_HD_DMA_APPEND", guard))
         self.assertNotIn("#endif", fw[guard:drive])
+
+    def test_firmware_cs_isr_path_is_cache_safe(self):
+        fw = (ROOT / "esp/esp_driver/network_adapter/main/spi_hd_slave_api.c").read_text()
+        # The CS interrupt also runs during flash writes, which disable the
+        # cache: it and everything it calls stay in IRAM and use the inline
+        # GPIO LL. gpio_intr_enable() is task-only (the harness checks it).
+        self.assertIn("ret = gpio_install_isr_service(ESP_INTR_FLAG_IRAM);", fw)
+        self.assertNotIn("gpio_install_isr_service(0)", fw)
+        for name, rtype in (("spi_hd_data_ready_cs_isr", "void"),
+                            ("spi_hd_tx_poll_locked", "void"),
+                            ("spi_hd_data_ready_apply_locked", "void"),
+                            ("spi_hd_tx_track_sample", "bool"),
+                            ("spi_hd_tx_track_unread", "bool"),
+                            ("spi_hd_tx_track_done", "bool"),
+                            ("spi_hd_data_ready_next", "bool"),
+                            ("spi_hd_cs_high", "bool"),
+                            ("spi_hd_cs_intr_disable", "void")):
+            with self.subTest(name=name):
+                body = extract_typed_function(fw, name, rtype + " IRAM_ATTR")
+                for call in ("gpio_get_level(", "gpio_set_level(", "gpio_intr_disable(", "ESP_LOG"):
+                    self.assertNotIn(call, body)
 
     def test_missing_ack_fails_extractor(self):
         with self.assertRaises(ValueError):

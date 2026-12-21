@@ -14,6 +14,14 @@
 #define GPIO_DATA_READY 2
 #define SPI_HD_HW NULL
 #define SPI_LL_INTR_RDDMA 8
+#define IRAM_ATTR
+#define BIT(n) (1UL << (n))
+
+typedef struct {
+    int unused;
+} gpio_dev_t;
+
+static gpio_dev_t GPIO;
 
 static struct {
     bool cs_high;
@@ -26,18 +34,21 @@ static struct {
     unsigned int isr_calls;
 } sim;
 
-static int gpio_get_level(int pin)
-{
-    assert(pin == GPIO_CS);
-    return sim.cs_high;
-}
-
-static void gpio_set_level(int pin, int level)
+static void dr_set(int pin, int level)
 {
     assert(pin == GPIO_DATA_READY);
     if (level && !sim.dr_pin && !sim.cs_high)
         sim.dr_rises_cs_low++;
     sim.dr_pin = level != 0;
+}
+
+/* GPIO driver calls are in flash: the CS interrupt path must not make them
+ * (it runs during flash writes). Only tasks do.
+ */
+static void gpio_set_level(int pin, int level)
+{
+    assert(!sim.in_isr);
+    dr_set(pin, level);
 }
 
 static void gpio_intr_enable(int pin)
@@ -48,10 +59,28 @@ static void gpio_intr_enable(int pin)
     sim.intr_enabled = true;
 }
 
-static void gpio_intr_disable(int pin)
+/* The inline GPIO LL, which the CS interrupt path uses. */
+static int gpio_ll_get_level(gpio_dev_t *hw, int pin)
 {
-    assert(pin == GPIO_CS);
+    assert(hw == &GPIO && pin == GPIO_CS);
+    return sim.cs_high;
+}
+
+static void gpio_ll_set_level(gpio_dev_t *hw, int pin, int level)
+{
+    assert(hw == &GPIO);
+    dr_set(pin, level);
+}
+
+static void gpio_ll_intr_disable(gpio_dev_t *hw, int pin)
+{
+    assert(hw == &GPIO && pin == GPIO_CS);
     sim.intr_enabled = false;
+}
+
+static void gpio_ll_clear_intr_status(gpio_dev_t *hw, unsigned long mask)
+{
+    assert(hw == &GPIO && mask == BIT(GPIO_CS));
 }
 
 static bool spi_ll_get_intr(void *hw, int intr)

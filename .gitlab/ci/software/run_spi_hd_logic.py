@@ -16,13 +16,15 @@ HARNESS = ROOT / "tests/software/spi_hd_batch_harness.c"
 FW_SOURCE = ROOT / "esp/esp_driver/network_adapter/main/spi_hd_slave_api.c"
 FW_HARNESS = ROOT / "tests/software/spi_hd_fw_tx_track_harness.c"
 FW_FUNCTIONS = (
-    ("spi_hd_data_ready_next", "bool"),
+    ("spi_hd_data_ready_next", "bool IRAM_ATTR"),
     ("spi_hd_tx_track_start", "void"),
-    ("spi_hd_tx_track_sample", "bool"),
-    ("spi_hd_tx_track_unread", "bool"),
-    ("spi_hd_tx_track_done", "bool"),
-    ("spi_hd_data_ready_apply_locked", "void"),
-    ("spi_hd_tx_poll_locked", "void"),
+    ("spi_hd_tx_track_sample", "bool IRAM_ATTR"),
+    ("spi_hd_tx_track_unread", "bool IRAM_ATTR"),
+    ("spi_hd_tx_track_done", "bool IRAM_ATTR"),
+    ("spi_hd_cs_high", "bool IRAM_ATTR"),
+    ("spi_hd_cs_intr_disable", "void IRAM_ATTR"),
+    ("spi_hd_data_ready_apply_locked", "void IRAM_ATTR"),
+    ("spi_hd_tx_poll_locked", "void IRAM_ATTR"),
 )
 
 
