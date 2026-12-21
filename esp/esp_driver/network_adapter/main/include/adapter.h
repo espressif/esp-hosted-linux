@@ -296,10 +296,6 @@ enum COMMAND_CODE {
 	/* Station modem-sleep. cmd_set_get_val.value is ESP_PS_OFF or ESP_PS_MIN.
 	 * Not light sleep, and not WIFI_PS_MAX_MODEM. */
 	CMD_SET_POWER_SAVE = 39,
-	/* Append-only: the channel the radio operates on (the home channel, not
-	 * where a scan has hopped to). Valid while the station is connected or
-	 * the SoftAP runs. Reply payload: one little-endian u32. */
-	CMD_GET_HOME_CHANNEL = 40,
 	CMD_MAX,
 };
 

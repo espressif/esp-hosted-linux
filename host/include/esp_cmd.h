@@ -77,7 +77,6 @@ int cmd_set_tx_power(struct esp_wifi_device *priv, int power);
 int cmd_set_power_save(struct esp_wifi_device *priv, bool enabled);
 int cmd_set_wow_config(struct esp_wifi_device *priv, struct cfg80211_wowlan *wowlan);
 int cmd_get_tx_power(struct esp_wifi_device *priv);
-int cmd_get_home_channel(struct esp_wifi_device *priv, u8 *channel);
 int cmd_set_reg_domain(struct esp_wifi_device *priv, const char *country_code);
 int cmd_get_reg_domain(struct esp_wifi_device *priv);
 int cmd_init_raw_tp_task_timer(struct esp_adapter *adapter);

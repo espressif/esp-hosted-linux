@@ -1622,18 +1622,18 @@ static IRAM_ATTR void esp_wifi_tx_done_cb(uint8_t ifidx, uint8_t *data,
 #define CSA_EVENT_ALLOC_TRIES    5
 #define CSA_EVENT_ALLOC_RETRY_MS 10
 
-/* critical: the host has no other way to learn the SoftAP switch state, so a lost
- * event restarts the firmware. A station's channel is also readable with
- * CMD_GET_HOME_CHANNEL, so its event is dropped instead. */
+/* The host learns the channel of the SoftAP and of a connected station only
+ * from this event, so a lost event restarts the firmware, like a lost
+ * disconnect event. */
 static int send_channel_switch_event(uint8_t if_type, uint8_t old_chan, uint8_t new_chan,
-                                     uint8_t count, uint8_t is_started, bool critical)
+                                     uint8_t count, uint8_t is_started)
 {
     struct esp_event_channel_switch *event;
     interface_buffer_handle_t buf_handle = {0};
     esp_err_t ret = ESP_OK;
 
-    /* Allocation can fail briefly when the DMA heap is busy: retry, and for a
-     * critical event restart like the disconnect path if it never succeeds. */
+    /* Allocation can fail briefly when the DMA heap is busy: retry, and
+     * restart like the disconnect path if it never succeeds. */
     for (int try = 0; try < CSA_EVENT_ALLOC_TRIES; try++) {
         ret = prepare_event(if_type, &buf_handle, sizeof(struct esp_event_channel_switch));
         if (!ret)
@@ -1641,10 +1641,6 @@ static int send_channel_switch_event(uint8_t if_type, uint8_t old_chan, uint8_t 
         vTaskDelay(pdMS_TO_TICKS(CSA_EVENT_ALLOC_RETRY_MS));
     }
     if (ret) {
-        if (!critical) {
-            ESP_LOGW(TAG, "%s: no event buffer, channel event dropped", __func__);
-            return ESP_FAIL;
-        }
         ESP_LOGE(TAG, "%s: Failed to prepare event buffer, forcing restart", __func__);
         esp_restart();
         return ESP_FAIL;
@@ -1662,10 +1658,6 @@ static int send_channel_switch_event(uint8_t if_type, uint8_t old_chan, uint8_t 
     ret = send_command_event(&buf_handle);
     if (ret != pdTRUE) {
         free(buf_handle.payload);
-        if (!critical) {
-            ESP_LOGW(TAG, "%s: channel event not sent, dropped", __func__);
-            return ESP_FAIL;
-        }
         ESP_LOGE(TAG, "%s: Failed to send channel switch event, forcing restart", __func__);
         esp_restart();
         return ESP_FAIL;
@@ -1686,7 +1678,7 @@ static void softap_channel_changed(uint8_t old_chan, uint8_t new_chan)
     if (!old_chan)
         old_chan = s_ap_reported_chan;
     s_ap_reported_chan = new_chan;
-    send_channel_switch_event(ESP_AP_IF, old_chan, new_chan, 0, ESP_CSA_EVENT_COMPLETE, true);
+    send_channel_switch_event(ESP_AP_IF, old_chan, new_chan, 0, ESP_CSA_EVENT_COMPLETE);
 }
 
 /* Tell the host when the home channel moves under a connected station, which
@@ -1699,7 +1691,7 @@ static void sta_channel_changed(uint8_t old_chan, uint8_t new_chan)
     if (!old_chan)
         old_chan = s_sta_reported_chan;
     s_sta_reported_chan = new_chan;
-    send_channel_switch_event(ESP_STA_IF, old_chan, new_chan, 0, ESP_CSA_EVENT_COMPLETE, false);
+    send_channel_switch_event(ESP_STA_IF, old_chan, new_chan, 0, ESP_CSA_EVENT_COMPLETE);
 }
 
 /* Map an esp_wifi_softap_csa_start() error to the command status: a bad channel
@@ -1962,7 +1954,7 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
             uint8_t new_chan = evt ? evt->new_chan : 0;
             uint8_t count = evt ? evt->csa_count : 0;
             ESP_LOGD(TAG, "WIFI_EVENT_AP_CSA_START: old=%u -> new=%u, count=%u", old_chan, new_chan, count);
-            send_channel_switch_event(ESP_AP_IF, old_chan, new_chan, count, ESP_CSA_EVENT_STARTED, true);
+            send_channel_switch_event(ESP_AP_IF, old_chan, new_chan, count, ESP_CSA_EVENT_STARTED);
         }
         break;
 
@@ -1982,7 +1974,7 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
             uint8_t target_chan = evt ? evt->target_chan : 0;
             ESP_LOGD(TAG, "WIFI_EVENT_AP_CSA_CANCEL: stayed=%u, target was %u", stay_chan, target_chan);
             if (stay_chan && target_chan)
-                send_channel_switch_event(ESP_AP_IF, target_chan, stay_chan, 0, ESP_CSA_EVENT_CANCELLED, true);
+                send_channel_switch_event(ESP_AP_IF, target_chan, stay_chan, 0, ESP_CSA_EVENT_CANCELLED);
         }
         break;
 
@@ -2778,23 +2770,6 @@ static uint8_t softap_home_channel(void)
     if (esp_wifi_get_home_channel(&primary, &second) != ESP_OK)
         return 0;
     return primary;
-}
-
-/* The radio's home channel, for the station and the SoftAP alike. Unlike
- * esp_wifi_get_channel() it does not follow a scan to the channel being scanned. */
-int process_get_home_channel(uint8_t if_type, uint8_t *payload, uint16_t payload_len)
-{
-    uint8_t channel = 0;
-    uint32_t wire_value;
-
-    if (station_connected || softap_started)
-        channel = softap_home_channel();
-    if (!channel)
-        return send_command_resp(if_type, CMD_GET_HOME_CHANNEL, CMD_RESPONSE_FAIL, NULL, 0);
-
-    wire_value = htole32((uint32_t)channel);
-    return send_command_resp(if_type, CMD_GET_HOME_CHANNEL, CMD_RESPONSE_SUCCESS,
-                             (uint8_t *)&wire_value, sizeof(wire_value));
 }
 
 int process_set_tx_power(uint8_t if_type, uint8_t *payload, uint16_t payload_len)
@@ -5292,7 +5267,6 @@ static const struct esp_cmd_entry s_cmd_table[] = {
     { CMD_SET_IP_ADDR,         sizeof(struct cmd_set_ip_addr),         process_set_ip,             "SET_IP" },
     { CMD_SET_MCAST_MAC_ADDR,  sizeof(struct cmd_set_mcast_mac_addr),  process_set_mcast_mac_list, "SET_MCAST" },
     { CMD_GET_TXPOWER,         0,                                      process_get_tx_power,       "GET_TXPOWER" },
-    { CMD_GET_HOME_CHANNEL,    0,                                      process_get_home_channel,   "GET_HOME_CHAN" },
     { CMD_SET_TXPOWER,         sizeof(struct cmd_set_get_val),         process_set_tx_power,       "SET_TXPOWER" },
     { CMD_SET_POWER_SAVE,      sizeof(struct cmd_set_get_val),         process_set_power_save,     "SET_POWER_SAVE" },
     { CMD_GET_REG_DOMAIN,      0,                                      process_reg_get,            "GET_REG" },

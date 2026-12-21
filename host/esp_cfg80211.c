@@ -1703,18 +1703,6 @@ static int esp_cfg80211_channel_switch(struct wiphy *wiphy,
 }
 #endif
 
-/* The channel the firmware says a running role operates on, or 0 if it cannot
- * say (older firmware, no link, shutdown). Read only: the channel events own
- * priv->channel, and updating it here would make a later event look redundant. */
-static u8 esp_fw_home_channel(struct esp_wifi_device *priv)
-{
-	u8 channel = 0;
-
-	if (cmd_get_home_channel(priv, &channel))
-		return 0;
-	return channel;
-}
-
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0))
 static int esp_cfg80211_get_channel(struct wiphy *wiphy,
 				    struct wireless_dev *wdev,
@@ -1744,18 +1732,17 @@ static int esp_cfg80211_get_channel(struct wiphy *wiphy,
 
 	priv = netdev_priv(wdev->netdev);
 
+	/* nl80211 calls this with RTNL and the wiphy lock held, for every
+	 * interface dump and notification: no firmware round trip here. The
+	 * firmware reports every move of the SoftAP or of a connected station
+	 * with EVENT_CHANNEL_SWITCH, which keeps priv->channel current. */
 	if (priv->if_type == ESP_AP_IF) {
-		if (test_bit(ESP_NETWORK_UP, &priv->priv_flags) && priv->channel) {
-			channel = esp_fw_home_channel(priv);
-			if (!channel)
-				channel = priv->channel;
-		}
+		if (test_bit(ESP_NETWORK_UP, &priv->priv_flags))
+			channel = priv->channel;
 	} else if (priv->if_type == ESP_STA_IF) {
 		if (wireless_dev_current_bss_exists(wdev)) {
-			channel = esp_fw_home_channel(priv);
-			if (!channel)
-				channel = priv->channel;
 			spin_lock_bh(&priv->bss_lock);
+			channel = priv->channel;
 			if (priv->bss) {
 				const struct cfg80211_bss_ies *ies;
 

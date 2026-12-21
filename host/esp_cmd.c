@@ -1285,27 +1285,6 @@ static int decode_errno_resp(struct command_node *cmd_node)
 	}
 }
 
-static int decode_home_channel(struct esp_wifi_device *priv,
-			       struct command_node *cmd_node)
-{
-	struct cmd_set_get_val *resp;
-	int ret;
-
-	ret = decode_common_resp(cmd_node);
-	if (ret)
-		return ret;
-
-	if (!priv || !cmd_node->resp_skb ||
-	    cmd_node->resp_skb->len < sizeof(*resp)) {
-		esp_err("Invalid home channel response\n");
-		return -EINVAL;
-	}
-
-	resp = (struct cmd_set_get_val *)cmd_node->resp_skb->data;
-	WRITE_ONCE(priv->fw_home_channel, (u8)esp_wire_le32_to_cpu(resp->value));
-	return 0;
-}
-
 static void recycle_cmd_node(struct esp_adapter *adapter,
 		struct command_node *cmd_node)
 {
@@ -1645,10 +1624,6 @@ static int wait_and_decode_cmd_resp(struct esp_wifi_device *priv,
 	case CMD_SET_TXPOWER:
 		if (ret == 0)
 			ret = decode_tx_power(priv, cmd_node);
-		break;
-	case CMD_GET_HOME_CHANNEL:
-		if (ret == 0)
-			ret = decode_home_channel(priv, cmd_node);
 		break;
         case CMD_STA_RSSI:
 		if (ret == 0)
@@ -4688,36 +4663,6 @@ int cmd_get_tx_power(struct esp_wifi_device *priv)
 	RET_ON_FAIL(wait_and_decode_cmd_resp(priv, cmd_node));
 
 	return 0;
-}
-
-/* Ask the firmware which channel the radio operates on while the station is
- * connected or the SoftAP runs. This is the home channel: it does not follow a
- * scan to the channel being scanned. Fails with -EOPNOTSUPP on a firmware
- * without the command and with -EIO if the firmware has no channel to report. */
-int cmd_get_home_channel(struct esp_wifi_device *priv, u8 *channel)
-{
-	struct command_node *cmd_node;
-	int ret;
-
-	if (!priv || !priv->adapter || !channel)
-		return -EINVAL;
-
-	if (test_bit(ESP_CLEANUP_IN_PROGRESS, &priv->adapter->state_flags))
-		return -ESHUTDOWN;
-
-	cmd_node = prepare_command_request_for_if(priv->adapter, priv->if_type,
-			CMD_GET_HOME_CHANNEL, sizeof(struct command_header));
-	if (IS_ERR_OR_NULL(cmd_node))
-		return cmd_prepare_err(cmd_node);
-
-	queue_cmd_node(priv->adapter, cmd_node, ESP_CMD_DFLT_PRIO);
-
-	ret = wait_and_decode_cmd_resp(priv, cmd_node);
-	if (ret)
-		return ret;
-
-	*channel = READ_ONCE(priv->fw_home_channel);
-	return *channel ? 0 : -EIO;
 }
 
 int cmd_get_reg_domain(struct esp_wifi_device *priv)
