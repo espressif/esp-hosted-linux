@@ -1862,8 +1862,11 @@ static void esp_fc_set_queues(struct esp_adapter *adapter, bool stop)
 {
 	int i;
 
+	/* Runs in the data paths, under fc_lock: priv[] is unpublished
+	 * before a netdev is freed. */
+	rcu_read_lock();
 	for (i = 0; i < ESP_MAX_INTERFACE; i++) {
-		struct esp_wifi_device *priv = adapter->priv[i];
+		struct esp_wifi_device *priv = rcu_dereference(adapter->priv[i]);
 
 		if (!priv || !priv->ndev)
 			continue;
@@ -1872,6 +1875,7 @@ static void esp_fc_set_queues(struct esp_adapter *adapter, bool stop)
 		else
 			netif_wake_queue(priv->ndev);
 	}
+	rcu_read_unlock();
 }
 
 static inline u8 esp_fc_outstanding(struct esp_adapter *adapter)

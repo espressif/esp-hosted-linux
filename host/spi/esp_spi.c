@@ -1596,13 +1596,13 @@ static u32 esp_spi_pack_tx(struct esp_spi_context *context,
 	       (skb = esp_spi_pack_next(context, at, limit, *raw_count,
 					*raw_run_id, &raw, &run_id))) {
 		struct esp_payload_header *hdr = (void *)skb->data;
-		struct esp_skb_cb *cb = (struct esp_skb_cb *)skb->cb;
 
 		if (atomic_read(&context->tx_pending))
 			atomic_dec(&context->tx_pending);
+		/* The pending count is shared between the interfaces of this adapter. */
 		if ((hdr->if_type == ESP_STA_IF || hdr->if_type == ESP_AP_IF) &&
-		    cb->priv && atomic_read(&context->tx_pending) < TX_RESUME_THRESHOLD)
-			esp_tx_resume(cb->priv);
+		    atomic_read(&context->tx_pending) < TX_RESUME_THRESHOLD)
+			esp_tx_resume_all(context->adapter);
 #if TEST_RAW_TP
 		if (raw) {
 			esp_spi_raw_tx_checksum(context, skb);
