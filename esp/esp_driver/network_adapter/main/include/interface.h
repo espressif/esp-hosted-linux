@@ -156,6 +156,8 @@ int32_t sdio_write_aggr(interface_handle_t *handle, uint8_t *payload,
                         uint16_t payload_len);
 #endif
 esp_err_t send_to_host(uint8_t prio_q_idx, interface_buffer_handle_t *buf_handle);
+/* Fill the Wi-Fi TX credit report into an E2H header about to go on the wire. */
+void hosted_fc_stamp(struct esp_payload_header *header);
 esp_err_t send_to_host_timeout(uint8_t prio_q_idx, interface_buffer_handle_t *buf_handle, TickType_t wait_ticks);
 esp_err_t send_bootup_event_to_host(uint32_t cap, uint32_t ext_cap);
 void esp_hosted_add_boot_mac_tlv(uint8_t **pos, uint16_t *len);

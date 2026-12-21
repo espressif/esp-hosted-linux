@@ -1325,6 +1325,7 @@ static int32_t esp_spi_write(interface_handle_t *handle, interface_buffer_handle
     header->offset = htole16(wire_offset);
     header->flags = buf_handle->flag;
     header->packet_type = buf_handle->pkt_type;
+    hosted_fc_stamp(header);
     if (header->if_type == ESP_TEST_IF) {
         debug_raw_tp_set_seq(header, buf_handle->raw_tp_seq);
     }

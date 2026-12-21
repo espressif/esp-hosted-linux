@@ -184,6 +184,14 @@ struct esp_adapter {
 	atomic_t                state;
 	uint32_t                capabilities;
 	uint32_t                ext_capabilities;
+	/* Wi-Fi TX credits (ESP_EXT_CAP_TX_CREDIT), protected by fc_lock. */
+	spinlock_t              fc_lock;
+	u8                      fc_window;	/* 0 until firmware reports it */
+	u8                      fc_tx_seq;	/* last sequence number sent */
+	u8                      fc_fw_seq;	/* last one firmware took */
+	u8                      fc_fw_out;	/* frames firmware holds for Wi-Fi TX */
+	bool                    fc_blocked;
+	u32                     fc_block_count;
 	u64                     rcp_session_nonce;
 	u8                      radio_service_active;
 	u8                      radio_service_desired;
