@@ -3240,7 +3240,9 @@ static int esp_add_network_ifaces(struct esp_adapter *adapter)
 {
 	struct wireless_dev *wdev = NULL;
 	enum nl80211_iftype type;
-	bool restored = false;
+	unsigned char name_type;
+	const char *name;
+	int restored = 0;
 	int i;
 
 	if (!adapter) {
@@ -3256,26 +3258,35 @@ static int esp_add_network_ifaces(struct esp_adapter *adapter)
 	for (i = 0; i < ESP_MAX_INTERFACE; i++) {
 		if (!adapter->saved_ifaces[i].used)
 			continue;
-		restored = true;
+		adapter->saved_ifaces[i].used = false;
 		type = adapter->saved_ifaces[i].if_type == ESP_AP_IF ?
 		       NL80211_IFTYPE_AP : NL80211_IFTYPE_STATION;
-		wdev = esp_cfg80211_add_iface(adapter->wiphy, adapter->saved_ifaces[i].name,
-					      NET_NAME_USER, type, NULL);
-		/* The saved name may be taken by now: take any free one. */
-		if (!wdev || IS_ERR(wdev))
-			wdev = esp_cfg80211_add_iface(adapter->wiphy, "wlan%d", NET_NAME_ENUM,
-						      type, NULL);
-		if (!wdev || IS_ERR(wdev)) {
+		/* The netdevs are registered later, by esp_publish_network_ifaces(),
+		 * where a taken name would fail the whole restart. If another
+		 * netdev took the saved name meanwhile, take any free one. */
+		name = adapter->saved_ifaces[i].name;
+		name_type = NET_NAME_USER;
+		if (__dev_get_by_name(wiphy_net(adapter->wiphy), name)) {
+			name = "wlan%d";
+			name_type = NET_NAME_ENUM;
+		}
+		wdev = esp_cfg80211_add_iface(adapter->wiphy, name, name_type, type, NULL);
+		if (IS_ERR_OR_NULL(wdev)) {
 			esp_warn("cannot restore %s after the firmware restart\n",
 				 adapter->saved_ifaces[i].name);
-			wdev = NULL;
+			continue;
 		}
-		adapter->saved_ifaces[i].used = false;
+		restored++;
 	}
+	/* Nothing saved, or nothing could be restored: the default station. */
+	wdev = NULL;
 	if (!restored)
-		wdev = esp_cfg80211_add_iface(adapter->wiphy, "wlan%d", 1, NL80211_IFTYPE_STATION, NULL);
+		wdev = esp_cfg80211_add_iface(adapter->wiphy, "wlan%d", NET_NAME_ENUM,
+					      NL80211_IFTYPE_STATION, NULL);
 	rtnl_unlock();
 
+	if (restored)
+		return 0;
 	if (IS_ERR(wdev))
 		return PTR_ERR(wdev);
 	if (!wdev)
