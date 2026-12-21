@@ -1691,6 +1691,13 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
         }
         ESP_LOGI(TAG, "softap started");
         softap_started = 1;
+        /* SoftAP frames are counted as in flight too, and only TX completions
+         * lower the count. Without the callback a SoftAP with no station
+         * connection never gets its TX credits back. */
+        result = esp_wifi_set_tx_done_cb(esp_wifi_tx_done_cb);
+        if (result) {
+            ESP_LOGE(TAG, "Failed to set tx done cb\n");
+        }
         break;
 
     case WIFI_EVENT_AP_STOP:
