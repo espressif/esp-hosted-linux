@@ -19,6 +19,7 @@ FUNCTIONS = (
     "spihd_sio_frame_fits",
     "spihd_wide_payload_fits",
     "spihd_tx_has_room",
+    "spihd_cancel_is_expected",
 )
 
 

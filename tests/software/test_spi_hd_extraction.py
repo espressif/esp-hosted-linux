@@ -63,6 +63,33 @@ class SpiHdExtractionTests(unittest.TestCase):
         self.assertLess(cleanup.index("vQueueDelete(s_rx_free_frames)"),
                         cleanup.index("heap_caps_free(s_rx_frame_pool[n])"))
 
+    def test_local_cancellation_does_not_mask_controller_failure(self):
+        source = (ROOT / "host/spi_hd/esp_spi_hd.c").read_text()
+        worker = extract_typed_function(source, "spihd_work", "void")
+        credit = extract_typed_function(source, "spihd_wait_tx_credit", "int")
+        send = extract_typed_function(source, "spihd_send_frame", "int")
+        self.assertEqual(credit.count("*cancelled = true;"), 3)
+        self.assertIn("cancelled = false;", worker)
+        self.assertIn("spihd_wait_tx_credit(ctx, cancelled)", send)
+        self.assertIn("ctx->tx_inflight = true;", send)
+        self.assertLess(worker.index("esp_cmd_transport_failed("),
+                        worker.index("if (spihd_cancel_is_expected(ctx, cancelled))"))
+        self.assertLess(worker.index("if (spihd_cancel_is_expected(ctx, cancelled))"),
+                        worker.index("SPI-HD transmit failed"))
+        policy = extract_typed_function(source, "spihd_cancel_is_expected", "bool")
+        self.assertIn("!ctx->tx_inflight && !ctx->rx_inflight", policy)
+        self.assertIn("return -ETIMEDOUT;", credit)
+
+    def test_short_spi_message_is_not_success(self):
+        source = (ROOT / "host/spi_hd/esp_spi_hd.c").read_text()
+        sync = extract_typed_function(source, "spihd_sync_transfer", "int")
+        self.assertIn("msg.actual_length != total", sync)
+        self.assertLess(sync.index("ret = -EIO;"), sync.index("if (!ret)"))
+        firmware = (ROOT / "esp/esp_driver/network_adapter/main/spi_hd_slave_api.c").read_text()
+        consume = extract_typed_function(firmware, "spi_hd_consume_segment", "void")
+        self.assertIn('spi_hd_transport_fatal("unaligned RX DMA segment"', consume)
+        self.assertLess(consume.index("unaligned RX DMA segment"), consume.index("while (data && len)"))
+
     def test_missing_ack_fails_extractor(self):
         with self.assertRaises(ValueError):
             extract_function("static bool spihd_other(void) { return true; }",

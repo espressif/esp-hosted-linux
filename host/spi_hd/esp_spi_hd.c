@@ -309,6 +309,7 @@ static int spihd_sync_transfer(struct esp_spi_hd_context *ctx,
 			       struct spi_transfer *xfer, unsigned int n)
 {
 	struct spi_device *spi = ctx->spi;
+	struct spi_message msg;
 	const void *original_tx[SPIHD_MAX_PHASES] = {};
 	void *original_rx[SPIHD_MAX_PHASES] = {};
 	size_t total = 0, stride = spihd_control_stride();
@@ -382,7 +383,14 @@ static int spihd_sync_transfer(struct esp_spi_hd_context *ctx,
 				xfer[i].bits_per_word, xfer[i].speed_hz,
 				SPIHD_IS_DUMMY(&xfer[i]), xfer[i].cs_change);
 	}
-	ret = spi_sync_transfer(spi, xfer, n);
+	spi_message_init_with_transfers(&msg, xfer, n);
+	ret = spi_sync(spi, &msg);
+	if (!ret && msg.actual_length != total) {
+		dev_err_ratelimited(&spi->dev,
+			"SPI-HD short message: actual=%u expected=%zu\n",
+			msg.actual_length, total);
+		ret = -EIO;
+	}
 	for (i = 0; i < n; i++) {
 		if (original_tx[i])
 			xfer[i].tx_buf = original_tx[i];
@@ -1164,22 +1172,26 @@ static u32 spihd_credit_delta(u32 published, u32 consumed, u32 window)
 	return delta && delta <= window ? delta : 0;
 }
 
-static int spihd_wait_tx_credit(struct esp_spi_hd_context *ctx)
+static int spihd_wait_tx_credit(struct esp_spi_hd_context *ctx, bool *cancelled)
 {
 	u8 raw[sizeof(u32)];
 	u32 published = 0, free_slots = 0;
 	unsigned long deadline;
 	int ret, rx_ret, ready;
 
-	if (!spihd_tx_allowed(ctx))
+	if (!spihd_tx_allowed(ctx)) {
+		*cancelled = true;
 		return -ESHUTDOWN;
+	}
 	if (spihd_credit_delta(ctx->rx_credit_limit, ctx->tx_segment_count,
 			       ctx->rx_credit_window))
 		return 0;
 	deadline = jiffies + msecs_to_jiffies(SPIHD_CREDIT_TIMEOUT_MS);
 	do {
-		if (!spihd_tx_allowed(ctx))
+		if (!spihd_tx_allowed(ctx)) {
+			*cancelled = true;
 			return -ESHUTDOWN;
+		}
 		ret = spihd_read_reg_lines(ctx, SPIHD_REG_RX_BUF_LEN, raw,
 					   sizeof(raw), 1);
 		if (!ret) {
@@ -1191,8 +1203,10 @@ static int spihd_wait_tx_credit(struct esp_spi_hd_context *ctx)
 				return 0;
 			}
 		}
-		if (!spihd_tx_allowed(ctx))
+		if (!spihd_tx_allowed(ctx)) {
+			*cancelled = true;
 			return -ESHUTDOWN;
+		}
 		/* The same worker owns both directions. Drain at most one RX
 		 * descriptor between credit reads so a stalled TX cannot block
 		 * the peer's traffic. Keep the original TX recovery deadline. */
@@ -1212,7 +1226,8 @@ static int spihd_wait_tx_credit(struct esp_spi_hd_context *ctx)
 	return -ETIMEDOUT;
 }
 
-static int spihd_send_frame(struct esp_spi_hd_context *ctx, struct sk_buff *skb)
+static int spihd_send_frame(struct esp_spi_hd_context *ctx, struct sk_buff *skb,
+			    bool *cancelled)
 {
 	const struct esp_payload_header *header;
 	const u8 *data;
@@ -1243,9 +1258,11 @@ static int spihd_send_frame(struct esp_spi_hd_context *ctx, struct sk_buff *skb)
 	while (offset < wire_len) {
 		size_t chunk = min(segment, wire_len - offset);
 
-		ret = spihd_wait_tx_credit(ctx);
-		if (!ret && !spihd_tx_allowed(ctx))
+		ret = spihd_wait_tx_credit(ctx, cancelled);
+		if (!ret && !spihd_tx_allowed(ctx)) {
+			*cancelled = true;
 			ret = -ESHUTDOWN;
+		}
 		if (ret) {
 			if (offset)
 				ctx->tx_inflight = true;
@@ -1545,7 +1562,9 @@ static void spihd_tx_dequeued(struct esp_spi_hd_context *ctx)
 	spihd_resume_tx(ctx);
 }
 
-static int spihd_send_queued_frame(struct esp_spi_hd_context *ctx, struct sk_buff *first, u32 *frame_count)
+static int spihd_send_queued_frame(struct esp_spi_hd_context *ctx,
+				   struct sk_buff *first, u32 *frame_count,
+				   bool *cancelled)
 {
 	struct sk_buff *next;
 	struct sk_buff aggregate = {};
@@ -1556,12 +1575,12 @@ static int spihd_send_queued_frame(struct esp_spi_hd_context *ctx, struct sk_buf
 	*frame_count = 1;
 	if (!ctx->tx_batch_buf ||
 	    READ_ONCE(ctx->tx_segment_max) < SPI_HD_TX_BATCH_MAX)
-		return spihd_send_frame(ctx, first);
+		return spihd_send_frame(ctx, first, cancelled);
 	spin_lock_irqsave(&queue->lock, flags);
 	next = skb_peek(queue);
 	if (!spihd_tx_pair_compatible(first, next)) {
 		spin_unlock_irqrestore(&queue->lock, flags);
-		return spihd_send_frame(ctx, first);
+		return spihd_send_frame(ctx, first, cancelled);
 	}
 	next = __skb_dequeue(queue);
 	spin_unlock_irqrestore(&queue->lock, flags);
@@ -1587,11 +1606,23 @@ static int spihd_send_queued_frame(struct esp_spi_hd_context *ctx, struct sk_buf
 	memset(aggregate.data + SPIHD_WIRE_SPAN(first->len) + next->len, 0,
 	       SPIHD_WIRE_SPAN(next->len) - next->len);
 	*frame_count = 2;
-	ret = spihd_send_frame(ctx, &aggregate);
+	ret = spihd_send_frame(ctx, &aggregate, cancelled);
 	dev_kfree_skb_any(next);
 	if (!ret)
 		pr_info_once("SPI-HD TX batch: frames=2 bytes=%u\n", aggregate.len);
 	return ret;
+}
+
+static bool spihd_cancel_is_expected(struct esp_spi_hd_context *ctx,
+				    bool cancelled)
+{
+	return cancelled &&
+	       (READ_ONCE(ctx->reset_attempt_id) ||
+		READ_ONCE(ctx->state) == SPIHD_STOPPED ||
+		test_bit(ESP_FW_RESET_EXPECTED, &ctx->adapter->state_flags) ||
+		test_bit(ESP_TRANSPORT_REMOVING, &ctx->adapter->state_flags) ||
+		(test_bit(ESP_DRIVER_UNLOADING, &ctx->adapter->state_flags) &&
+		 !ctx->tx_inflight && !ctx->rx_inflight));
 }
 
 static void spihd_work(struct work_struct *work)
@@ -1607,7 +1638,7 @@ static void spihd_work(struct work_struct *work)
 	u32 frame_count;
 	u8 cmd_code;
 	u16 cmd_seq;
-	bool is_cmd, is_stateful;
+	bool is_cmd, is_stateful, cancelled;
 	bool progressed;
 	unsigned int rx_batch, tx_batch;
 	int ret, ready;
@@ -1707,10 +1738,14 @@ static void spihd_work(struct work_struct *work)
 #endif
 
 		frame_count = 1;
-		if (!spihd_tx_allowed(ctx))
+		cancelled = false;
+		if (!spihd_tx_allowed(ctx)) {
+			cancelled = true;
 			ret = -ESHUTDOWN;
-		else
-			ret = spihd_send_queued_frame(ctx, skb, &frame_count);
+		} else {
+			ret = spihd_send_queued_frame(ctx, skb, &frame_count,
+						      &cancelled);
+		}
 		dev_kfree_skb_any(skb);
 		if (ret) {
 #if TEST_RAW_TP
@@ -1720,6 +1755,13 @@ static void spihd_work(struct work_struct *work)
 			if (is_cmd)
 				esp_cmd_transport_failed(ctx->adapter,
 							 cmd_code, cmd_seq, ret);
+			/* A local admission cancellation is not a bus failure. A
+			 * reset or terminal teardown already owns the old session.
+			 * Live recovery must still see an ambiguous partial frame.
+			 * Never suppress an errno returned by the SPI controller.
+			 */
+			if (spihd_cancel_is_expected(ctx, cancelled))
+				return;
 			esp_adapter_err(ctx->adapter, "SPI-HD transmit failed: %d\n", ret);
 			if (is_stateful) {
 				esp_restart_firmware(ctx->adapter);

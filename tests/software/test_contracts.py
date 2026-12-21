@@ -196,7 +196,7 @@ class SourceContractTests(unittest.TestCase):
             "sdio": ("sdio_claim_host(", "sdio_release_host(", "ESP_SLAVE_CMD53_END_ADDR"),
             "spi": ("spi_sync_transfer(", "handshake_gpio", "data_ready_gpio"),
             "usb": ("usb_submit_urb(", "usb_kill_urb(", "esp_usb_parse_stream_locked("),
-            "spi_hd": ("spi_sync_transfer(", "spi_max_transfer_size(", "SPIHD_CMD_RDDMA"),
+            "spi_hd": ("spi_sync(", "spi_message_init_with_transfers(", "spi_max_transfer_size(", "SPIHD_CMD_RDDMA"),
         }
         plan = json.loads(read(".gitlab/ci/software/coverage-plan.json"))
         for target, symbols in needles.items():
