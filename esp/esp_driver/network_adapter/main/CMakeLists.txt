@@ -33,6 +33,8 @@ elseif(CONFIG_ESP_SPI_HOST_INTERFACE)
 elseif(CONFIG_ESP_SPI_HD_HOST_INTERFACE)
     list(APPEND COMPONENT_SRCS spi_hd_slave_api.c hosted_spi_common.c)
     list(APPEND COMPONENT_REQUIRES esp_hw_support)
+    # IRAM placement for the IDF Slave HD HAL used by the append ISR.
+    set(COMPONENT_ADD_LDFRAGMENTS "linker.lf")
 elseif(CONFIG_ESP_USB_HOST_INTERFACE)
     list(APPEND COMPONENT_SRCS usb/esp_usb_device.c)
 endif()

@@ -1,0 +1,21 @@
+# SPI-HD append mode: the IDF Slave HD ISR (CONFIG_SPI_SLAVE_ISR_IN_IRAM) runs
+# from a cache-safe GDMA interrupt, so it also runs while a flash write has the
+# cache disabled (OTA, NVS). The pinned ESP-IDF keeps the Slave HD HAL functions
+# it calls (spi_slave_hd_hal_get_rx/tx_finished_trans and helpers) in flash,
+# which panics with a cache error. Place the object in IRAM so that any
+# out-of-line LL helpers follow, except the functions only tasks call, which
+# upstream also leaves in flash.
+#
+# Upstream fix: esp-idf "fix(spi_slave_hd): place HAL functions used by the ISR
+# in IRAM" (352e7fc406 on master, fa14adb304 on release/v6.1) moves them to
+# spi_slave_hd_hal_iram.c. Drop this mapping once the pinned IDF contains it.
+[mapping:hosted_spi_slave_hd_hal]
+archive: libesp_hal_gpspi.a
+entries:
+    if ESP_SPI_HD_HOST_INTERFACE = y && SPI_SLAVE_ISR_IN_IRAM = y:
+        spi_slave_hd_hal (noflash)
+        spi_slave_hd_hal:spi_slave_hd_hal_init (default)
+        spi_slave_hd_hal:spi_slave_hd_hal_read_buffer (default)
+        spi_slave_hd_hal:spi_slave_hd_hal_write_buffer (default)
+        spi_slave_hd_hal:spi_slave_hd_hal_get_last_addr (default)
+        spi_slave_hd_hal:spi_slave_hd_hal_get_rxlen (default)
