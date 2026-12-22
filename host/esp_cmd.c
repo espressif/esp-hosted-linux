@@ -1158,7 +1158,7 @@ static int decode_common_resp(struct command_node *cmd_node)
 	return ret;
 }
 
-static int decode_monitor_resp(struct command_node *cmd_node)
+static int decode_command_status(struct command_node *cmd_node)
 {
 	struct command_header *cmd;
 
@@ -1167,6 +1167,11 @@ static int decode_monitor_resp(struct command_node *cmd_node)
 		return -EIO;
 
 	cmd = (struct command_header *)cmd_node->resp_skb->data;
+	if (cmd->cmd_status != CMD_RESPONSE_SUCCESS &&
+	    (cmd_node->cmd_code == CMD_SCAN_REQUEST || cmd_node->cmd_code == CMD_STA_AUTH))
+		esp_info("[0x%x] Command failed (status=%u)\n",
+			 cmd_node->cmd_code, cmd->cmd_status);
+
 	switch (cmd->cmd_status) {
 	case CMD_RESPONSE_SUCCESS:
 		return 0;
@@ -1450,7 +1455,7 @@ static int wait_and_decode_cmd_resp(struct esp_wifi_device *priv,
 
 	case CMD_SCAN_REQUEST:
 		if (ret == 0)
-			ret = decode_common_resp(cmd_node);
+			ret = decode_command_status(cmd_node);
 
 		if (ret) {
 			priv->waiting_for_scan_done = false;
@@ -1464,7 +1469,6 @@ static int wait_and_decode_cmd_resp(struct esp_wifi_device *priv,
 
 	case CMD_INIT_INTERFACE:
 	case CMD_DEINIT_INTERFACE:
-	case CMD_STA_AUTH:
 	case CMD_STA_ASSOC:
 	case CMD_STA_SET_AUTHORIZED:
 	case CMD_STA_CONNECT:
@@ -1492,9 +1496,10 @@ static int wait_and_decode_cmd_resp(struct esp_wifi_device *priv,
 		if (ret == 0)
 			ret = decode_common_resp(cmd_node);
 		break;
+	case CMD_STA_AUTH:
 	case CMD_MONITOR_CONFIG:
 		if (ret == 0)
-			ret = decode_monitor_resp(cmd_node);
+			ret = decode_command_status(cmd_node);
 		break;
 
 	case CMD_SET_RADIO_SERVICE:
