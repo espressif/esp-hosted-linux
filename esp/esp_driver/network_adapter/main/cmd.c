@@ -49,6 +49,7 @@ ESP_EVENT_DEFINE_BASE(HOSTED_SCAN_LIFECYCLE_EVENT);
 #define HOSTED_WIFI_COMMAND_BUDGET_MS 3500U
 #define HOSTED_WIFI_EVENT_ACK_WARN_MS 750U
 #define HOSTED_WIFI_FENCE_POST_WAIT_MS 200U
+#define HOSTED_AUTH_SCAN_ABORT_BUDGET_MS 1000U
 
 static bool verify_ota = false;
 static uint8_t broadcast_mac[ETH_ALEN] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
@@ -102,6 +103,7 @@ static bool s_hosted_mgmt_draining;
 static int prepare_event(uint8_t if_type,
                          interface_buffer_handle_t *buf_handle,
                          uint16_t event_len);
+static void handle_scan_event(bool aborted);
 static void mgmt_txcb(void *eb);
 static void mgmt_txcb_unmarked(void *eb);
 
@@ -179,6 +181,8 @@ static volatile bool s_scan_drain_pending;
 static portMUX_TYPE s_scan_lock = portMUX_INITIALIZER_UNLOCKED;
 static esp_event_handler_instance_t s_scan_fence_instance;
 static SemaphoreHandle_t s_wifi_stop_ack;
+static SemaphoreHandle_t s_auth_scan_ack;
+static bool s_auth_fence_outstanding;
 static uint32_t s_wifi_slow_ack_count;
 /* Command handlers may perform configuration and restart after stopping.
  * Reserve time in the host's 5s command timeout for those operations. */
@@ -242,16 +246,15 @@ static void hosted_scan_fence_handler(void *arg, esp_event_base_t base,
     portENTER_CRITICAL(&s_scan_lock);
     s_scan_drain_pending = false;
     portEXIT_CRITICAL(&s_scan_lock);
-    if (s_wifi_stop_ack)
-        xSemaphoreGive(s_wifi_stop_ack);
-    ESP_LOGD(TAG, "Wi-Fi stop event-loop fence processed");
+    /* A late AUTH fence must never acknowledge a subsequent Wi-Fi stop. */
+    xSemaphoreGive(data ? s_auth_scan_ack : s_wifi_stop_ack);
 }
 
-/* An aborted scan can post SCAN_DONE after stop returns. Either consume
- * that completion or pass the event-loop stop fence before a new scan. */
-static void hosted_scan_abort(void)
+/* Return 1 if an active scan was stopped, 0 if none remains, or < 0 on stop failure. */
+static int hosted_scan_abort(bool restore_on_fail)
 {
     bool had_scan;
+    esp_err_t ret;
 
     portENTER_CRITICAL(&s_scan_lock);
     had_scan = s_scan_in_progress;
@@ -260,17 +263,84 @@ static void hosted_scan_abort(void)
         s_scan_drain_pending = true;
     }
     portEXIT_CRITICAL(&s_scan_lock);
-    if (had_scan) {
-        esp_err_t ret = esp_wifi_scan_stop();
-        if (ret != ESP_OK)
-            ESP_LOGW(TAG, "scan abort ret=%d; waiting for any outstanding completion", ret);
+    if (!had_scan)
+        return 0;
 
-        /* Scan cancellation need not deliver SCAN_DONE. Clear probe IEs
-         * while Wi-Fi is still running, before hosted_wifi_stop(). */
-        ret = esp_wifi_unset_appie_internal(WIFI_APPIE_PROBEREQ);
-        if (ret != ESP_OK)
-            ESP_LOGW(TAG, "scan abort probe-request IE cleanup returned %d", ret);
+    ret = esp_wifi_scan_stop();
+    /* A stopped scan may never post SCAN_DONE. A failed preemption,
+     * however, leaves the running scan in charge of its probe IEs. */
+    if (ret == ESP_OK || !restore_on_fail) {
+        esp_err_t clear = esp_wifi_unset_appie_internal(WIFI_APPIE_PROBEREQ);
+        if (clear != ESP_OK)
+            ESP_LOGW(TAG, "scan abort probe-request IE cleanup returned %d", clear);
     }
+    if (ret == ESP_OK)
+        return 1;
+    ESP_LOGW(TAG, "scan abort ret=%d; waiting for any outstanding completion", ret);
+    if (!restore_on_fail)
+        return 0;
+
+    portENTER_CRITICAL(&s_scan_lock);
+    bool completed = !s_scan_drain_pending;
+    s_scan_in_progress = !completed;
+    s_scan_drain_pending = false;
+    portEXIT_CRITICAL(&s_scan_lock);
+    if (completed) {
+        handle_scan_event(false);
+        return 0;
+    }
+    return -1;
+}
+
+static esp_err_t hosted_post_scan_fence(TickType_t remaining, bool auth)
+{
+    TickType_t wait = pdMS_TO_TICKS(HOSTED_WIFI_FENCE_POST_WAIT_MS);
+
+    if (!remaining)
+        return ESP_ERR_TIMEOUT;
+    return esp_event_post(HOSTED_SCAN_LIFECYCLE_EVENT, HOSTED_SCAN_EVENT_FENCE,
+                          auth ? &auth : NULL, auth ? sizeof(auth) : 0,
+                          wait < remaining ? wait : remaining);
+}
+
+/* The command task serializes scan and AUTH requests. Do not reuse a
+ * timed-out marker or let it retire a subsequent scan. */
+static bool hosted_auth_fence_ready(void)
+{
+    if (s_auth_fence_outstanding)
+        s_auth_fence_outstanding = xSemaphoreTake(s_auth_scan_ack, 0) != pdTRUE;
+    return !s_auth_fence_outstanding;
+}
+
+/* Preempt any active scan and retire queued SCAN_DONE events before AUTH. */
+static bool hosted_preempt_scan_for_auth(uint8_t flags)
+{
+    bool drained = true;
+    int rc;
+
+    /* Older hosts treat any nonzero status as a probe response. */
+    if (!(flags & ESP_AUTH_CAN_ABORT_SCAN) || !hosted_auth_fence_ready())
+        return false;
+
+    rc = hosted_scan_abort(true);
+
+    if (rc < 0)
+        return false;
+    if (s_scan_drain_pending) {
+        drained = hosted_post_scan_fence(portMAX_DELAY, true) == ESP_OK;
+        if (drained) {
+            drained = xSemaphoreTake(s_auth_scan_ack,
+                                     pdMS_TO_TICKS(HOSTED_AUTH_SCAN_ABORT_BUDGET_MS)) == pdTRUE;
+            s_auth_fence_outstanding = !drained;
+        }
+        if (drained)
+            (void)esp_wifi_clear_ap_list();
+    }
+    if (rc > 0)
+        handle_scan_event(true);
+    if (!drained)
+        ESP_LOGW(TAG, "AUTH scan fence failed or timed out");
+    return drained;
 }
 
 bool esp_hosted_wifi_channel_transition_active(void)
@@ -822,7 +892,7 @@ static esp_err_t hosted_wifi_stop(void)
     s_wifi_stop_in_progress = true;
     /* Capture the operating channel before Wi-Fi stop retires STA/AP. */
     esp_hosted_monitor_snapshot_channel();
-    hosted_scan_abort();
+    (void)hosted_scan_abort(false);
     ret = esp_wifi_stop();
 
     if (ret == ESP_OK || ret == ESP_ERR_WIFI_NOT_STARTED ||
@@ -876,27 +946,12 @@ static esp_err_t hosted_wifi_stop(void)
     /* No STA_STOP event is expected if stopping failed or mode was AP-only. */
     s_sta_stop_ack_pending = false;
     (void)xSemaphoreTake(s_wifi_stop_ack, 0);
-    TickType_t post_wait = pdMS_TO_TICKS(HOSTED_WIFI_FENCE_POST_WAIT_MS);
-    TickType_t remaining = hosted_wifi_stop_remaining(stop_started);
-    esp_err_t fence_ret;
-
-    if (post_wait > remaining)
-        post_wait = remaining;
-    fence_ret = remaining ? esp_event_post(HOSTED_SCAN_LIFECYCLE_EVENT,
-                                          HOSTED_SCAN_EVENT_FENCE,
-                                          NULL, 0, post_wait) : ESP_ERR_TIMEOUT;
+    esp_err_t fence_ret = hosted_post_scan_fence(hosted_wifi_stop_remaining(stop_started), false);
     if (fence_ret != ESP_OK) {
         /* Retry only when no marker was queued. Never enqueue a duplicate
          * fence after a successful post. Share the same stop deadline. */
         ESP_LOGW(TAG, "Wi-Fi event fence enqueue delayed (%d); retrying", fence_ret);
-        remaining = hosted_wifi_stop_remaining(stop_started);
-        post_wait = pdMS_TO_TICKS(HOSTED_WIFI_FENCE_POST_WAIT_MS);
-        if (post_wait > remaining)
-            post_wait = remaining;
-        if (remaining)
-            fence_ret = esp_event_post(HOSTED_SCAN_LIFECYCLE_EVENT,
-                                       HOSTED_SCAN_EVENT_FENCE,
-                                       NULL, 0, post_wait);
+        fence_ret = hosted_post_scan_fence(hosted_wifi_stop_remaining(stop_started), false);
     }
     if (fence_ret != ESP_OK ||
         !hosted_wait_wifi_event_ack("fence", stop_started)) {
@@ -1259,13 +1314,13 @@ int wpa3_hostap_handle_auth(uint8_t *buf, size_t len, uint32_t type, uint16_t st
     return 0;
 }
 
-static void handle_scan_event(void)
+static void handle_scan_event(bool aborted)
 {
     interface_buffer_handle_t buf_handle = {0};
     struct event_header *header;
     esp_err_t ret = ESP_OK;
 
-    ret = prepare_event(ESP_STA_IF, &buf_handle, sizeof(struct event_header));
+    ret = prepare_event(ESP_STA_IF, &buf_handle, sizeof(*header));
     if (ret) {
         ESP_LOGE(TAG, "%s: Failed to prepare event buffer\n", __func__);
         return;
@@ -1275,7 +1330,7 @@ static void handle_scan_event(void)
 
     header->event_code = EVENT_SCAN_RESULT;
     header->len = 0;
-    header->status = 0;
+    header->status = aborted ? ESP_SCAN_EVENT_ABORTED : ESP_SCAN_EVENT_DONE;
 
     ret = send_command_event(&buf_handle);
     if (ret != pdTRUE) {
@@ -1675,7 +1730,7 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
             portEXIT_CRITICAL(&s_scan_lock);
             if (complete_active) {
                 ESP_LOGI(TAG, "wifi scanning done");
-                handle_scan_event();
+                handle_scan_event(false);
             } else if (drained_old) {
                 ESP_LOGI(TAG, "retired scan completion drained");
             } else {
@@ -1742,8 +1797,9 @@ void esp_create_wifi_event_loop(void)
 {
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     s_wifi_stop_ack = xSemaphoreCreateBinary();
-    if (!s_wifi_stop_ack) {
-        ESP_LOGE(TAG, "unable to allocate Wi-Fi stop fence semaphore");
+    s_auth_scan_ack = xSemaphoreCreateBinary();
+    if (!s_wifi_stop_ack || !s_auth_scan_ack) {
+        ESP_LOGE(TAG, "unable to allocate Wi-Fi fence semaphores");
         esp_restart();
         return;
     }
@@ -1905,7 +1961,7 @@ static int sta_rx_probe(uint8_t type, uint8_t *frame, size_t len, uint8_t *sende
     /* Populate event header */
     event->header.event_code = EVENT_SCAN_RESULT;
     event->header.len = htole16(buf_handle.payload_len - sizeof(struct event_header));
-    event->header.status = 1;
+    event->header.status = ESP_SCAN_EVENT_FRAME;
 
     /* Populate event body */
     event->frame_type = type;
@@ -2252,7 +2308,7 @@ int process_start_scan(uint8_t if_type, uint8_t *payload, uint16_t payload_len)
 
     /* Keep one explicit scan owner. A second scan can abort the first
      * and deliver its completion asynchronously. */
-    if (s_scan_in_progress || s_scan_drain_pending)
+    if (s_scan_in_progress || s_scan_drain_pending || !hosted_auth_fence_ready())
         return send_command_resp(if_type, CMD_SCAN_REQUEST,
                                  CMD_RESPONSE_BUSY, NULL, 0);
 
@@ -3056,8 +3112,8 @@ int process_auth_request(uint8_t if_type, uint8_t *payload, uint16_t payload_len
     } else {
         wifi_scan_config_t params = {0};
 
-        if (s_scan_in_progress || s_scan_drain_pending) {
-            ESP_LOGW(TAG, "AUTH lookup blocked by explicit scan ownership");
+        if ((s_scan_in_progress || s_scan_drain_pending) &&
+            !hosted_preempt_scan_for_auth(cmd_auth->header.reserved1)) {
             cmd_status = CMD_RESPONSE_BUSY;
             goto send_resp;
         }

@@ -2103,7 +2103,7 @@ static void process_scan_result_event(struct esp_wifi_device *priv,
 		esp_err("Invalid arguments\n");
 		return;
 	}
-	/* Scan-done is only struct event_header (status=0). Probe/beacon
+	/* Normal and aborted scans end with a header only. Probe/beacon
 	 * results are a full scan_event. Require the short header first. */
 	if (skb->len < sizeof(struct event_header)) {
 		esp_err("SCAN_EVENT truncated skb_len=%u\n", skb->len);
@@ -2113,7 +2113,10 @@ static void process_scan_result_event(struct esp_wifi_device *priv,
 	scan_evt = (struct scan_event *)skb->data;
 
 	/* End of scan; notify cfg80211 */
-	if (scan_evt->header.status == 0) {
+	if (scan_evt->header.status == ESP_SCAN_EVENT_DONE ||
+	    scan_evt->header.status == ESP_SCAN_EVENT_ABORTED) {
+		bool aborted = scan_evt->header.status == ESP_SCAN_EVENT_ABORTED;
+
 		if (!priv->scan_in_progress && !priv->request &&
 				!priv->waiting_for_scan_done) {
 			esp_warn("SCAN_DONE_UNEXPECTED ignored\n");
@@ -2123,13 +2126,15 @@ static void process_scan_result_event(struct esp_wifi_device *priv,
 		esp_dbg("SCAN_DONE_RX request=%p blocking=%u\n",
 				priv->request, priv->waiting_for_scan_done);
 		cancel_delayed_work(&priv->scan_timeout_work);
-		ESP_MARK_SCAN_DONE(priv, false);
+		ESP_MARK_SCAN_DONE(priv, aborted);
 		if (priv->waiting_for_scan_done) {
 			priv->waiting_for_scan_done = false;
 			wake_up_interruptible(&priv->wait_for_scan_completion);
 		}
 		return;
 	}
+	if (scan_evt->header.status != ESP_SCAN_EVENT_FRAME)
+		return;
 	if (skb->len < offsetof(struct scan_event, frame)) {
 		esp_err("SCAN_EVENT truncated skb_len=%u prefix=%zu\n",
 			skb->len, offsetof(struct scan_event, frame));
@@ -2942,6 +2947,8 @@ int cmd_auth_request(struct esp_wifi_device *priv,
 	if (IS_ERR_OR_NULL(cmd_node))
 		return cmd_prepare_err(cmd_node);
 	cmd = (struct cmd_sta_auth *) (cmd_node->cmd_skb->data + sizeof(struct esp_payload_header));
+
+	cmd->header.reserved1 = ESP_AUTH_CAN_ABORT_SCAN;
 
 #define WLAN_AUTH_OPEN 0
 #define WLAN_AUTH_FT 2
