@@ -28,6 +28,7 @@ int esp_commands_teardown(struct esp_adapter *adapter);
 void esp_cmd_abort_waiters(struct esp_adapter *adapter);
 void esp_mlme_init(struct esp_wifi_device *priv);
 void esp_mlme_cancel(struct esp_wifi_device *priv);
+void esp_wifi_clear_assoc_pending(struct esp_wifi_device *priv, bool timeout, bool wdev_locked);
 void esp_deliver_disconnect_from_skb(struct esp_wifi_device *priv,
 				    struct sk_buff *skb);
 int esp_cfg_cleanup(struct esp_adapter *adapter);

@@ -93,6 +93,10 @@ void esp_wifi_put_bss(struct esp_wifi_device *priv)
 		return;
 
 	spin_lock_bh(&priv->bss_lock);
+	if (priv->assoc_bss_held) {
+		spin_unlock_bh(&priv->bss_lock);
+		return;
+	}
 	bss = priv->bss;
 	priv->bss = NULL;
 	wiphy = (priv->adapter) ? priv->adapter->wiphy : NULL;
@@ -139,6 +143,9 @@ static void esp_wifi_take_assoc_bss(struct esp_wifi_device *priv,
 
 	wiphy = priv->adapter->wiphy;
 	spin_lock_bh(&priv->bss_lock);
+	/* Track the cfg80211 hold separately from our .auth reference.
+	 * A response delivered during the command wait already consumed it. */
+	priv->assoc_bss_held = priv->assoc_awaiting_mlme;
 	old = priv->bss;
 	if (!old) {
 		/* Reassoc without a new .auth has no stored BSS. Keep the
@@ -179,8 +186,10 @@ static void esp_wifi_clear_auth_pending(struct esp_wifi_device *priv)
 	spin_unlock_bh(&priv->bss_lock);
 }
 
-static void esp_wifi_clear_assoc_pending(struct esp_wifi_device *priv)
+void esp_wifi_clear_assoc_pending(struct esp_wifi_device *priv,
+				  bool timeout, bool wdev_locked)
 {
+	struct cfg80211_bss *bss = NULL;
 	u8 *ie;
 	struct sk_buff *staged;
 
@@ -188,6 +197,11 @@ static void esp_wifi_clear_assoc_pending(struct esp_wifi_device *priv)
 		return;
 
 	spin_lock_bh(&priv->bss_lock);
+	if (priv->assoc_bss_held) {
+		bss = priv->bss;
+		priv->bss = NULL;
+		priv->assoc_bss_held = false;
+	}
 	priv->assoc_cmd_pending = false;
 	priv->assoc_cmd_seq = 0;
 	priv->assoc_control_port = false;
@@ -203,6 +217,13 @@ static void esp_wifi_clear_assoc_pending(struct esp_wifi_device *priv)
 	spin_unlock_bh(&priv->bss_lock);
 	kfree(ie);
 	kfree_skb(staged);
+	if (bss && priv->ndev) {
+		if (!wdev_locked)
+			esp_wdev_lock(&priv->wdev);
+		CFG80211_ASSOC_FAILURE(priv->ndev, bss, timeout);
+		if (!wdev_locked)
+			esp_wdev_unlock(&priv->wdev);
+	}
 }
 
 enum esp_mlme_op {
@@ -294,6 +315,7 @@ static void esp_deliver_assoc_from_skb(struct esp_wifi_device *priv,
 	memset(priv->assoc_bssid, 0, MAC_ADDR_LEN);
 	bss = priv->bss;
 	priv->bss = NULL;
+	priv->assoc_bss_held = false;
 	assoc_ie = priv->assoc_req_ie;
 	priv->assoc_req_ie = NULL;
 	assoc_ie_len = priv->assoc_req_ie_len;
@@ -413,7 +435,7 @@ void esp_deliver_disconnect_from_skb(struct esp_wifi_device *priv,
 			ssid, event->reason);
 
 	esp_wifi_put_bss(priv);
-	esp_wifi_clear_assoc_pending(priv);
+	esp_wifi_clear_assoc_pending(priv, false, true);
 	esp_wifi_clear_auth_pending(priv);
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0))
@@ -554,7 +576,7 @@ static void esp_mlme_timeout_work(struct work_struct *work)
 
 	if (assoc_timed_out) {
 		esp_err("MLME ASSOC timeout awaiting terminal event from firmware\n");
-		esp_wifi_clear_assoc_pending(priv);
+		esp_wifi_clear_assoc_pending(priv, true, false);
 		if (priv->adapter) {
 			esp_restart_firmware(priv->adapter);
 		}
@@ -562,7 +584,7 @@ static void esp_mlme_timeout_work(struct work_struct *work)
 	if (disc_timed_out) {
 		esp_err("MLME DISCONNECT timeout awaiting terminal event from firmware\n");
 		esp_wifi_put_bss(priv);
-		esp_wifi_clear_assoc_pending(priv);
+		esp_wifi_clear_assoc_pending(priv, false, false);
 		esp_wifi_clear_auth_pending(priv);
 		esp_port_close(priv);
 		if (priv->ndev)
@@ -802,7 +824,7 @@ void esp_mlme_cancel(struct esp_wifi_device *priv)
 	kfree_skb(assoc_skb);
 	kfree_skb(disc_skb);
 
-	esp_wifi_clear_assoc_pending(priv);
+	esp_wifi_clear_assoc_pending(priv, false, false);
 	esp_wifi_clear_auth_pending(priv);
 	if (priv->scan_in_progress || priv->request)
 		ESP_MARK_SCAN_DONE(priv, true);
@@ -2563,7 +2585,7 @@ int cmd_disconnect_request(struct esp_wifi_device *priv, u16 reason_code,
 	if (IS_ERR_OR_NULL(cmd_node))
 		return cmd_prepare_err(cmd_node);
 
-	esp_wifi_clear_assoc_pending(priv);
+	esp_wifi_clear_assoc_pending(priv, false, true);
 	esp_wifi_clear_auth_pending(priv);
 
 	cmd = (struct cmd_disconnect *)(cmd_node->cmd_skb->data +
@@ -2624,7 +2646,7 @@ int cmd_disconnect_request(struct esp_wifi_device *priv, u16 reason_code,
 		spin_unlock_bh(&priv->bss_lock);
 
 		esp_wifi_put_bss(priv);
-		esp_wifi_clear_assoc_pending(priv);
+		esp_wifi_clear_assoc_pending(priv, false, true);
 		esp_wifi_clear_auth_pending(priv);
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0))
 		if (priv->adapter)
@@ -2823,7 +2845,7 @@ int cmd_assoc_request(struct esp_wifi_device *priv,
 	ret = wait_and_decode_cmd_resp(priv, cmd_node);
 	if (ret) {
 		esp_mlme_end(priv, ESP_MLME_ASSOC, false);
-		esp_wifi_clear_assoc_pending(priv);
+		esp_wifi_clear_assoc_pending(priv, false, true);
 		if (need_bss_ref)
 			esp_wifi_put_bss(priv);
 		return ret;

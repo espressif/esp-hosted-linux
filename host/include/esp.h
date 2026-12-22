@@ -445,6 +445,7 @@ struct esp_wifi_device {
 	bool                    auth_cmd_pending;
 	bool                    disconnect_cmd_pending;
 	bool                    assoc_awaiting_mlme;
+	bool                    assoc_bss_held;
 	bool                    auth_awaiting_mlme;
 	bool                    disconnect_awaiting_mlme;
 	bool                    assoc_mlme_notified;

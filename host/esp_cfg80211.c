@@ -1381,7 +1381,7 @@ static int esp_cfg80211_disconnect(struct wiphy *wiphy,
 
 static void esp_retire_stale_disconnect_generation(struct esp_wifi_device *priv)
 {
-	struct sk_buff *staged_assoc = NULL;
+	bool retire_assoc;
 	struct sk_buff *staged_disc = NULL;
 
 	if (!priv)
@@ -1398,13 +1398,10 @@ static void esp_retire_stale_disconnect_generation(struct esp_wifi_device *priv)
 		staged_disc = priv->staged_disconnect_skb;
 		priv->staged_disconnect_skb = NULL;
 	}
-	if (!priv->assoc_cmd_pending) {
-		priv->staged_assoc_seq = 0;
-		priv->assoc_awaiting_mlme = false;
-		staged_assoc = priv->staged_assoc_skb;
-		priv->staged_assoc_skb = NULL;
-	}
+	retire_assoc = !priv->assoc_cmd_pending;
 	spin_unlock_bh(&priv->bss_lock);
+	if (retire_assoc)
+		esp_wifi_clear_assoc_pending(priv, false, true);
 
 	if (staged_disc) {
 		esp_deliver_disconnect_from_skb(priv, staged_disc);
@@ -1421,8 +1418,6 @@ static void esp_retire_stale_disconnect_generation(struct esp_wifi_device *priv)
 		memset(priv->disconnect_bssid, 0, MAC_ADDR_LEN);
 	}
 	spin_unlock_bh(&priv->bss_lock);
-
-	kfree_skb(staged_assoc);
 }
 
 static int esp_cfg80211_authenticate(struct wiphy *wiphy, struct net_device *dev,

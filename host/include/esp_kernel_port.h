@@ -320,6 +320,22 @@ void CFG80211_RX_ASSOC_RESP(struct net_device *dev,
 #endif
 }
 
+static inline void CFG80211_ASSOC_FAILURE(struct net_device *dev,
+				     struct cfg80211_bss *bss, bool timeout)
+{
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0))
+	struct cfg80211_assoc_failure data = { .bss[0] = bss, .timeout = timeout };
+	cfg80211_assoc_failure(dev, &data);
+#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 10, 0))
+	if (timeout)
+		cfg80211_assoc_timeout(dev, bss);
+	else
+		cfg80211_abandon_assoc(dev, bss);
+#else
+	cfg80211_assoc_timeout(dev, bss);
+#endif
+}
+
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0))
 static inline bool wireless_dev_current_bss_exists(struct wireless_dev *wdev)
