@@ -1462,6 +1462,11 @@ void handle_sta_disconnected_event(wifi_event_sta_disconnected_t *disconnected, 
     event->reason = disconnected->reason;
     {
         uint16_t disc_seq = s_disconnect_generation ? s_disconnect_generation : s_conn_generation;
+        /* Before association there is no connection generation. A failed
+         * AUTH must still terminate the matching host request. */
+        if (!disc_seq && s_auth_generation &&
+            !memcmp(disconnected->bssid, s_auth_bssid, MAC_ADDR_LEN))
+            disc_seq = s_auth_generation;
         event->disconnect_seq = htole16(disc_seq);
     }
     s_conn_generation = 0;

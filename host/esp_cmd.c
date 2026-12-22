@@ -332,6 +332,16 @@ static void process_deauth_event(struct esp_wifi_device *priv,
 	cfg80211_rx_mlme_mgmt(priv->ndev, frame_buf, IEEE80211_DEAUTH_FRAME_LEN);
 }
 
+/* Called under bss_lock, both on receipt and after staging. */
+static bool esp_disconnect_matches_auth(struct esp_wifi_device *priv,
+					const struct disconnect_event *event)
+{
+	return (priv->auth_cmd_pending || priv->auth_awaiting_mlme) &&
+	       priv->auth_cmd_seq &&
+	       esp_wire_le16_to_cpu(event->disconnect_seq) == priv->auth_cmd_seq &&
+	       !memcmp(event->bssid, priv->auth_bssid, MAC_ADDR_LEN);
+}
+
 void esp_deliver_disconnect_from_skb(struct esp_wifi_device *priv,
 				    struct sk_buff *skb)
 {
@@ -349,6 +359,17 @@ void esp_deliver_disconnect_from_skb(struct esp_wifi_device *priv,
 	disc_seq = esp_wire_le16_to_cpu(event->disconnect_seq);
 
 	spin_lock_bh(&priv->bss_lock);
+	if (priv->auth_awaiting_mlme && esp_disconnect_matches_auth(priv, event)) {
+		priv->auth_awaiting_mlme = false;
+		priv->auth_cmd_seq = 0;
+		memset(priv->auth_bssid, 0, MAC_ADDR_LEN);
+		spin_unlock_bh(&priv->bss_lock);
+
+		esp_info("AUTH failed (seq=%u reason=%u)\n", disc_seq, event->reason);
+		esp_wifi_put_bss(priv);
+		cfg80211_auth_timeout(priv->ndev, event->bssid);
+		return;
+	}
 	if ((priv->disconnect_cmd_pending || priv->disconnect_awaiting_mlme) &&
 	    priv->disconnect_cmd_seq && disc_seq == priv->disconnect_cmd_seq) {
 		match = true;
@@ -451,8 +472,12 @@ static void esp_mlme_flush_staged(struct esp_wifi_device *priv)
 	esp_auth_splice_guard(&priv->staged_auth_q, &auth_q, priv);
 	assoc = priv->staged_assoc_skb;
 	priv->staged_assoc_skb = NULL;
-	disc = priv->staged_disconnect_skb;
-	priv->staged_disconnect_skb = NULL;
+	/* An AUTH failure can arrive before the command reply, just like AUTH_RX. */
+	disc = NULL;
+	if (!priv->auth_cmd_pending) {
+		disc = priv->staged_disconnect_skb;
+		priv->staged_disconnect_skb = NULL;
+	}
 	spin_unlock_bh(&priv->bss_lock);
 
 	while ((auth = skb_dequeue(&auth_q))) {
@@ -2287,7 +2312,6 @@ static void process_disconnect_event(struct esp_wifi_device *priv,
 		struct sk_buff *skb)
 {
 	struct disconnect_event *event;
-	bool busy;
 	bool match = false;
 	u16 disc_seq;
 
@@ -2307,7 +2331,8 @@ static void process_disconnect_event(struct esp_wifi_device *priv,
 	if ((priv->disconnect_cmd_pending || priv->disconnect_awaiting_mlme) &&
 	    priv->disconnect_cmd_seq && disc_seq == priv->disconnect_cmd_seq) {
 		match = true;
-	} else if ((priv->conn_generation && disc_seq == priv->conn_generation) ||
+	} else if (esp_disconnect_matches_auth(priv, event) ||
+		   (priv->conn_generation && disc_seq == priv->conn_generation) ||
 		   (priv->staged_assoc_seq && disc_seq == priv->staged_assoc_seq)) {
 		match = true;
 	} else if (priv->local_disconnect_req &&
@@ -2315,7 +2340,6 @@ static void process_disconnect_event(struct esp_wifi_device *priv,
 		   !priv->disconnect_cmd_seq) {
 		match = true;
 	}
-	busy = esp_mlme_busy(priv);
 	spin_unlock_bh(&priv->bss_lock);
 
 	if (!match) {
@@ -2325,7 +2349,7 @@ static void process_disconnect_event(struct esp_wifi_device *priv,
 	}
 
 	esp_mlme_stage_event(priv, skb, EVENT_STA_DISCONNECT);
-	if (!busy && priv->adapter && priv->adapter->events_wq)
+	if (priv->adapter && priv->adapter->events_wq)
 		queue_work(priv->adapter->events_wq, &priv->mlme_work);
 }
 
