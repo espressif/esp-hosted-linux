@@ -3852,7 +3852,7 @@ int esp_mark_scan_done_and_disconnect(struct esp_wifi_device *priv, uint8_t loca
 		int i;
 
 		for (i = 0; i < ESP_MAX_INTERFACE; i++) {
-			struct esp_wifi_device *other = esp_priv_slot_worker(priv->adapter, i);
+			struct esp_wifi_device *other = esp_priv_slot_locked(priv->adapter, i);
 
 			if (other && other != priv)
 				esp_mark_scan_done_for_wdev(other, &priv->wdev, true);
