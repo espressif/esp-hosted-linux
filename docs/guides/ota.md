@@ -39,11 +39,50 @@ standalone transport may bind multiple devices. For exactly one ready device,
 the legacy write-only runtime module parameter is retained, but explicit sysfs
 targeting is recommended. Never select an OTA target by probe order.
 
+## Build for a board from an older release
+
+Start with the sdkconfig with which the installed firmware was built. The pin
+layout has changed since release 1.0.6, and firmware with other pins than the
+board has no link to the host. OTA cannot repair that.
+
+**The pins of the sdkconfig match the current layout:** the build uses it.
+SDIO bus pins have not changed.
+
+**They do not match:** the build stops with `THE PIN LAYOUT HAS CHANGED` and
+lists each pin. It stops until this sdkconfig is removed:
+
+1. Make a copy of the sdkconfig. Remove the sdkconfig and the build directory,
+   then run `idf.py set-target <target>`.
+2. Run `idf.py menuconfig`. Select the transport and your other options again.
+3. If the board keeps its wiring, select **Custom GPIOs** and enter the pins of
+   the board. The message lists them. For Bluetooth on its own UART, enter the
+   UART pins as well.
+4. Build. The build warns about each pin which differs from the default. Compare
+   this list with the board before you send the image.
+
+Release 1.0.6 had the SPI bus pins, and the Bluetooth UART pins of ESP32, C3 and
+S3, in its source, not in the sdkconfig. The build assumes the original values.
+If you changed them in the source, use your own values in step 3.
+
+With an old sdkconfig, the build also optimizes ESP32 firmware for size and
+moves Wi-Fi code out of IRAM, because it does not fit otherwise. It turns off
+the USB console if the board uses its pins, for example ESP32-C5 over SDIO.
+
+The update keeps the partition table and the bootloader which are on the board.
+
 ## Before updating
 
 - Use an image for the exact ESP target and expected partition layout.
-- Ensure host and firmware releases match, including after OTA; plan any host
-  driver upgrade with the firmware upgrade.
+- Ensure host and firmware releases match, including after OTA. The driver
+  refuses firmware of another release. Send the new firmware with the driver
+  which is installed today, then load the new driver. The driver of release
+  1.0.6 takes the image as `ota_file=/absolute/path` when it is loaded.
+- After the restart of the ESP, the old driver reports an incompatible release
+  with the new firmware version. This is expected and shows that the update
+  worked.
+- For SPI, prepare the Device Tree before you load the new driver. Release 1.0.6
+  had the host GPIOs in `esp_spi.h`; the driver now takes them from the
+  [Device Tree](../porting.md).
 - Keep host dmesg and ESP serial logs open; use stable power.
 - Do not interrupt transfer or flash write.
 
