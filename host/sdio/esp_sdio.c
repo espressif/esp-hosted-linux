@@ -1914,9 +1914,9 @@ static int write_packet(struct esp_adapter *adapter, struct sk_buff *skb)
 		return -EBUSY;
 	}
 
-	prio = esp_tx_priority(payload_header->if_type);
-
 	is_cmd = esp_tx_get_cmd_info(skb, &cmd_code, &cmd_seq);
+	/* STA and AP commands share their interface ID with bulk traffic. */
+	prio = is_cmd ? PRIO_Q_HIGH : esp_tx_priority(payload_header->if_type);
 
 	/* Serialize publication against queue purge and recheck lifecycle after
 	 * quiesce has published DISABLED/CLEANUP. If purge already won, this skb

@@ -449,6 +449,9 @@ struct cmd_ap_add_sta_config {
 	struct cmd_ap_sta_param sta_param;
 } __packed;
 
+/* CMD_STA_AUTH reserved1: host understands ESP_SCAN_EVENT_ABORTED. */
+#define ESP_AUTH_CAN_ABORT_SCAN 1
+
 struct cmd_sta_auth {
 	struct     command_header header;
 	uint8_t    bssid[MAC_ADDR_LEN];
@@ -592,6 +595,12 @@ struct event_header {
 	uint8_t    status;
 	uint16_t   len;
 } __packed;
+
+enum esp_scan_event_status {
+	ESP_SCAN_EVENT_DONE = 0,
+	ESP_SCAN_EVENT_FRAME = 1,
+	ESP_SCAN_EVENT_ABORTED = 2,
+};
 
 struct scan_event {
 	struct     event_header header;
