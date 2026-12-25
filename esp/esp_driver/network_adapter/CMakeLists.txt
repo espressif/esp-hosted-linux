@@ -26,18 +26,20 @@ endif()
 
 set(PROJECT_VER "${PROJECT_VER}")
 
-# Must run before project(), which regenerates sdkconfig and would discard
-# saved pins that are now hidden behind the pin assignment choice.
+# Before ESP-IDF, which rewrites the sdkconfig.
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/legacy_pin_config.cmake)
 if(DEFINED SDKCONFIG)
-    esp_hosted_check_legacy_pin_config("${SDKCONFIG}")
+    set(ESP_HOSTED_SDKCONFIG "${SDKCONFIG}")
 else()
-    esp_hosted_check_legacy_pin_config("${CMAKE_CURRENT_LIST_DIR}/sdkconfig")
+    set(ESP_HOSTED_SDKCONFIG "${CMAKE_CURRENT_LIST_DIR}/sdkconfig")
 endif()
+esp_hosted_check_pins("${ESP_HOSTED_SDKCONFIG}")
+esp_hosted_update_old_sdkconfig("${ESP_HOSTED_SDKCONFIG}")
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 set(EXCLUDE_COMPONENTS wpa_supplicant)
 project(network_adapter)
+esp_hosted_warn_custom_pins("${ESP_HOSTED_SDKCONFIG}")
 idf_build_set_property(COMPILE_OPTIONS "-fdiagnostics-color=always" APPEND)
 
 # TinyUSB defaults to one OUT packet per transfer even with a larger DMA
