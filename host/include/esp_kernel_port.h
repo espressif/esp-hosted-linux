@@ -137,6 +137,20 @@ enum ieee80211_privacy {
 #endif
 
 
+static inline void esp_complete_scan_req(struct cfg80211_scan_request *req,
+					 bool abort)
+{
+#if (LINUX_VERSION_CODE < KERNEL_VERSION(4, 8, 0))
+	cfg80211_scan_done(req, abort);
+#else
+	struct cfg80211_scan_info info = {
+		.aborted = abort,
+	};
+
+	cfg80211_scan_done(req, &info);
+#endif
+}
+
 static inline struct cfg80211_scan_request *
 esp_mark_scan_done(struct esp_wifi_device *priv, bool abort)
 {
@@ -145,22 +159,48 @@ esp_mark_scan_done(struct esp_wifi_device *priv, bool abort)
 	if (!priv)
 		return NULL;
 
+	/* Drop a watchdog armed for this scan, including one left pending
+	 * after an earlier completion. Safe from the timeout handler itself. */
+	cancel_delayed_work(&priv->scan_timeout_work);
 	req = xchg(&priv->request, NULL);
 	priv->scan_in_progress = false;
-	if (req) {
-#if (LINUX_VERSION_CODE < KERNEL_VERSION(4, 8, 0))
-		cfg80211_scan_done(req, abort);
-#else
-		struct cfg80211_scan_info info = {
-			.aborted = abort,
-		};
-		cfg80211_scan_done(req, &info);
-#endif
-	}
+	if (req)
+		esp_complete_scan_req(req, abort);
 	return req;
 }
 
+/* Finish the scan on @priv only if cfg80211 filed it under @wdev. */
+static inline void esp_mark_scan_done_for_wdev(struct esp_wifi_device *priv,
+					       struct wireless_dev *wdev,
+					       bool abort)
+{
+	struct cfg80211_scan_request *req;
+
+	if (!priv || !wdev)
+		return;
+
+	req = READ_ONCE(priv->request);
+	if (!req || req->wdev != wdev)
+		return;
+	/* Lose the race against the scan-done event, never complete twice. */
+	if (cmpxchg(&priv->request, req, NULL) != req)
+		return;
+
+	cancel_delayed_work(&priv->scan_timeout_work);
+	priv->scan_in_progress = false;
+	esp_complete_scan_req(req, abort);
+}
+
 #define ESP_MARK_SCAN_DONE(PrIv, abort) esp_mark_scan_done(PrIv, abort)
+
+/* Abort a scan that is still pending, otherwise just disarm its timeout. */
+static inline void esp_scan_abort_or_disarm(struct esp_wifi_device *priv)
+{
+	if (priv->scan_in_progress || priv->request)
+		ESP_MARK_SCAN_DONE(priv, true);
+	else
+		cancel_delayed_work(&priv->scan_timeout_work);
+}
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 13, 0)
 static inline void *skb_put_data(struct sk_buff *skb, const void *data,
@@ -276,6 +316,15 @@ static inline void esp_wdev_unlock(struct wireless_dev *wdev)
 {
 	wiphy_unlock(wdev->wiphy);
 }
+
+/* A macro so that sparse sees the lock taken when the trylock succeeds
+ * (a function would leave the later unlock looking unbalanced). */
+#ifdef __cond_lock
+#define esp_wdev_trylock(wdev) \
+	__cond_lock(&(wdev)->wiphy->mtx, mutex_trylock(&(wdev)->wiphy->mtx))
+#else	/* newer kernels dropped the sparse helper */
+#define esp_wdev_trylock(wdev)	mutex_trylock(&(wdev)->wiphy->mtx)
+#endif
 #else
 static inline void esp_wdev_lock(struct wireless_dev *wdev)
 {
@@ -286,7 +335,153 @@ static inline void esp_wdev_unlock(struct wireless_dev *wdev)
 {
 	mutex_unlock(&wdev->mtx);
 }
+
+#ifdef __cond_lock
+#define esp_wdev_trylock(wdev) \
+	__cond_lock(&(wdev)->mtx, mutex_trylock(&(wdev)->mtx))
+#else
+#define esp_wdev_trylock(wdev)	mutex_trylock(&(wdev)->mtx)
 #endif
+#endif
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
+static inline bool esp_wiphy_trylock(struct wiphy *wiphy)
+{
+	return mutex_trylock(&wiphy->mtx);
+}
+
+/* For sparse, after a successful trylock: wiphy_unlock() is annotated as a
+ * release, mutex_trylock() is not annotated. */
+#define esp_wiphy_trylock_acquired(wiphy)	__acquire(&(wiphy)->mtx)
+
+static inline void esp_wiphy_lock(struct wiphy *wiphy)
+{
+	wiphy_lock(wiphy);
+}
+
+static inline void esp_wiphy_unlock(struct wiphy *wiphy)
+{
+	wiphy_unlock(wiphy);
+}
+#else
+#define esp_wiphy_trylock_acquired(wiphy)	do { } while (0)
+
+static inline bool esp_wiphy_trylock(struct wiphy *wiphy)
+{
+	return rtnl_trylock();
+}
+
+static inline void esp_wiphy_lock(struct wiphy *wiphy)
+{
+	rtnl_lock();
+}
+
+static inline void esp_wiphy_unlock(struct wiphy *wiphy)
+{
+	rtnl_unlock();
+}
+#endif
+
+#ifdef ESP_CSA_WIPHY_WORK
+/* The CSA work runs under the wiphy lock, so nothing here can race it. */
+static inline void esp_csa_work_init(struct esp_wifi_device *priv)
+{
+	wiphy_work_init(&priv->csa_work, esp_csa_work_handler);
+}
+
+/* Any context. */
+static inline void esp_csa_work_queue(struct esp_wifi_device *priv)
+{
+	wiphy_work_queue(priv->wdev.wiphy, &priv->csa_work);
+}
+
+/* Anywhere: a stray run finds an empty event queue. */
+static inline void esp_csa_work_stop(struct esp_wifi_device *priv)
+{
+}
+
+/* Before the netdev is freed. Caller holds the wiphy lock. */
+static inline void esp_csa_work_cancel_locked(struct esp_wifi_device *priv)
+{
+	wiphy_work_cancel(priv->wdev.wiphy, &priv->csa_work);
+}
+
+/* Before the netdev is freed, wiphy lock not held. */
+static inline void esp_csa_work_cancel_unlocked(struct esp_wifi_device *priv,
+						struct wiphy *wiphy)
+{
+	wiphy_lock(wiphy);
+	wiphy_work_cancel(wiphy, &priv->csa_work);
+	wiphy_unlock(wiphy);
+}
+#else
+/*
+ * Below 6.7 the cfg80211_ch_switch_*notify() calls assert wdev->mtx as well.
+ * Lock order as in cfg80211 (wiphy, then wdev), trylock only: stop_ap and
+ * del_iface hold the wiphy lock across cancel_delayed_work_sync().
+ */
+static inline bool esp_wiphy_wdev_trylock(struct wireless_dev *wdev)
+{
+	if (!esp_wiphy_trylock(wdev->wiphy))
+		return false;
+	if (!mutex_trylock(&wdev->mtx)) {
+		esp_wiphy_unlock(wdev->wiphy);
+		return false;
+	}
+	return true;
+}
+
+static inline void esp_wiphy_wdev_unlock(struct wireless_dev *wdev)
+{
+	mutex_unlock(&wdev->mtx);
+	esp_wiphy_unlock(wdev->wiphy);
+}
+
+static inline void esp_csa_work_init(struct esp_wifi_device *priv)
+{
+	INIT_DELAYED_WORK(&priv->csa_work, esp_csa_work_handler);
+}
+
+static inline void esp_csa_work_queue(struct esp_wifi_device *priv)
+{
+	mod_delayed_work(system_wq, &priv->csa_work, 0);
+}
+
+/* The worker only trylocks, so this sync cancel cannot deadlock with a
+ * caller that holds the wiphy lock. */
+static inline void esp_csa_work_stop(struct esp_wifi_device *priv)
+{
+	cancel_delayed_work_sync(&priv->csa_work);
+}
+
+static inline void esp_csa_work_cancel_locked(struct esp_wifi_device *priv)
+{
+	cancel_delayed_work_sync(&priv->csa_work);
+}
+
+static inline void esp_csa_work_cancel_unlocked(struct esp_wifi_device *priv,
+						struct wiphy *wiphy)
+{
+	cancel_delayed_work_sync(&priv->csa_work);
+}
+#endif
+
+/* Give cfg80211 back the BSS it held for an association request that will get
+ * no response (consumes the caller's reference). Without this the hold stays
+ * and the BSS warns when the wiphy is freed. */
+static inline
+void CFG80211_ASSOC_ABANDON(struct net_device *dev, struct cfg80211_bss *bss)
+{
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0))
+	struct cfg80211_assoc_failure data = {0};
+
+	data.bss[0] = bss;
+	data.timeout = false;
+	cfg80211_assoc_failure(dev, &data);
+#else
+	cfg80211_assoc_timeout(dev, bss);
+#endif
+}
 
 static inline
 void CFG80211_RX_ASSOC_RESP(struct net_device *dev,
@@ -321,6 +516,48 @@ void CFG80211_RX_ASSOC_RESP(struct net_device *dev,
 }
 
 
+/* The CSA notify calls changed with MLO (link_id; the completion in stable
+ * 5.19.2, the start in 6.1). punct_bitmap existed from 6.3 to 6.8. */
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 16, 0))
+static inline void esp_ch_switch_notify(struct net_device *dev,
+					const struct cfg80211_chan_def *chandef_in)
+{
+	/* cfg80211 takes a non-const chandef although it only reads it. */
+	struct cfg80211_chan_def *chandef = (struct cfg80211_chan_def *)chandef_in;
+
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 9, 0))
+	cfg80211_ch_switch_notify(dev, chandef, 0);
+#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0))
+	cfg80211_ch_switch_notify(dev, chandef, 0, 0);
+#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 19, 2))
+	cfg80211_ch_switch_notify(dev, chandef, 0);
+#else
+	cfg80211_ch_switch_notify(dev, chandef);
+#endif
+}
+
+static inline void esp_ch_switch_started_notify(struct net_device *dev,
+						const struct cfg80211_chan_def *chandef,
+						u8 count, bool quiet)
+{
+	/* Older cfg80211 takes a non-const chandef but does not modify it. */
+	struct cfg80211_chan_def *cd = (struct cfg80211_chan_def *)chandef;
+
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 9, 0))
+	cfg80211_ch_switch_started_notify(dev, cd, 0, count, quiet);
+#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0))
+	cfg80211_ch_switch_started_notify(dev, cd, 0, count, quiet, 0);
+#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0))
+	cfg80211_ch_switch_started_notify(dev, cd, 0, count, quiet);
+#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0))
+	cfg80211_ch_switch_started_notify(dev, cd, count, quiet);
+#else
+	(void)quiet;
+	cfg80211_ch_switch_started_notify(dev, cd, count);
+#endif
+}
+#endif
+
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0))
 static inline bool wireless_dev_current_bss_exists(struct wireless_dev *wdev)
 {
@@ -340,6 +577,49 @@ static inline bool wireless_dev_current_bss_exists(struct wireless_dev *wdev)
 #define INT_LINK_ID
 #define ZERO_LINK_ID
 #endif
+
+/* Interfaces are looked up by role, not by slot: after a legacy
+ * `iw dev wlan0 set type __ap` the first netdev carries the AP role.
+ * The plain versions are for callers holding RTNL or the wiphy lock (or
+ * card removal); the _worker versions are for the RX, event and control
+ * workers. See esp_priv_slot_locked() and esp_priv_slot_worker(). */
+#define ESP_DEFINE_PRIV_LOOKUPS(sfx, SLOT)				\
+static inline struct esp_wifi_device *					\
+esp_get_priv_by_type##sfx(struct esp_adapter *adapter, u8 if_type)	\
+{									\
+	int i;								\
+									\
+	if (!adapter)							\
+		return NULL;						\
+	for (i = 0; i < ESP_MAX_INTERFACE; i++) {			\
+		struct esp_wifi_device *p = SLOT(adapter, i);		\
+									\
+		if (p && p->if_type == if_type)				\
+			return p;					\
+	}								\
+	return NULL;							\
+}									\
+/* Context used for adapter-wide commands (OTA, regulatory, monitor	\
+ * radio lifetime ...). Roles are not tied to slots, so use any live	\
+ * netdev. */								\
+static inline struct esp_wifi_device *					\
+esp_get_control_priv##sfx(struct esp_adapter *adapter)			\
+{									\
+	int i;								\
+									\
+	if (!adapter)							\
+		return NULL;						\
+	for (i = 0; i < ESP_MAX_INTERFACE; i++) {			\
+		struct esp_wifi_device *p = SLOT(adapter, i);		\
+									\
+		if (p)							\
+			return p;					\
+	}								\
+	return NULL;							\
+}
+
+ESP_DEFINE_PRIV_LOOKUPS(, esp_priv_slot_locked)
+ESP_DEFINE_PRIV_LOOKUPS(_worker, esp_priv_slot_worker)
 
 /* In kernel version 5.15 and later, eth_hw_addr_set() is provided by the kernel.
  * However, in LTS kernels, this function has been backported in later releases.

@@ -17,6 +17,10 @@
 #include <net/ieee80211_radiotap.h>
 #include <linux/if_arp.h>
 
+/* Beacon interval range the Wi-Fi library accepts (wifi_ap_config_t), in TU. */
+#define ESP_AP_BEACON_INT_MIN	100
+#define ESP_AP_BEACON_INT_MAX	60000
+
 #ifndef U16_MAX
 #define U16_MAX			((u16)~0U)
 #endif
@@ -292,7 +296,7 @@ static int esp_monitor_open(struct net_device *ndev)
 	 * but monitor commands themselves stay explicitly addressed to
 	 * ESP_MONITOR_IF on the wire.
 	 */
-	control_priv = adapter->priv[ESP_STA_NW_IF];
+	control_priv = esp_get_control_priv(adapter);
 	if (!control_priv)
 		return -ENODEV;
 	if (!test_bit(ESP_INTERFACE_INITIALIZED, &control_priv->priv_flags)) {
@@ -327,7 +331,7 @@ static bool esp_monitor_has_active_wlan_user(struct esp_adapter *adapter)
 	int i;
 
 	for (i = 0; i < ESP_MAX_INTERFACE; i++) {
-		priv = adapter->priv[i];
+		priv = esp_priv_slot_locked(adapter, i);
 		if (priv && priv->ndev &&
 		    (priv->if_type == ESP_STA_IF || priv->if_type == ESP_AP_IF) &&
 		    netif_running(priv->ndev))
@@ -380,7 +384,7 @@ static int esp_monitor_stop(struct net_device *ndev)
 	 * If wlan0 was closed while monitor mode kept the firmware Wi-Fi
 	 * engine alive, stop it now that the last radio user is gone.
 	 */
-	control_priv = adapter->priv[ESP_STA_NW_IF];
+	control_priv = esp_get_control_priv(adapter);
 	if (!esp_monitor_has_active_wlan_user(adapter) && control_priv &&
 	    !test_bit(ESP_DRIVER_UNLOADING, &adapter->state_flags)) {
 		/* Also handles wlan0 closed while monitor kept the radio alive:
@@ -705,14 +709,93 @@ static struct wireless_dev *esp_cfg80211_add_monitor_iface(struct wiphy *wiphy,
 	return &mon->wdev;
 }
 
+static void esp_free_cached_ap_ies(struct esp_wifi_device *priv)
+{
+	int i;
+
+	for (i = 0; i < 5; i++) {
+		if (priv->ap_ie_buf[i]) {
+			kfree(priv->ap_ie_buf[i]);
+			priv->ap_ie_buf[i] = NULL;
+		}
+		priv->ap_ie_len[i] = 0;
+	}
+}
+
 static int esp_cfg80211_del_iface(struct wiphy *wiphy,
 				  struct wireless_dev *wdev)
 {
 	struct esp_device *esp_dev;
 	struct esp_adapter *adapter;
 	struct net_device *ndev;
+	struct esp_wifi_device *priv = NULL;
 
-	if (!wiphy || !wdev || wdev->iftype != NL80211_IFTYPE_MONITOR)
+	/* WLAN netdevs (either role) are deletable. The role is decided by
+	 * the netdev's own if_type, which is fixed at creation, not by the
+	 * cfg80211 iftype. */
+	if (wdev->netdev && wdev->iftype != NL80211_IFTYPE_MONITOR)
+		priv = netdev_priv(wdev->netdev);
+	if (priv && (priv->if_type == ESP_STA_IF || priv->if_type == ESP_AP_IF)) {
+		u8 slot;
+
+		esp_dev = wiphy_priv(wiphy);
+		adapter = esp_dev->adapter;
+		ndev = wdev->netdev;
+		slot = priv->if_num;
+
+		/* esp_remove_card() frees every slot itself. cfg80211 calls
+		 * this under RTNL, which the removal fences with, so once the
+		 * flag is set no delete is in flight and none can start. */
+		if (test_bit(ESP_IFACES_REMOVING, &adapter->state_flags))
+			return -ENODEV;
+
+		if (priv->if_type == ESP_AP_IF) {
+			/* From 5.12 nl80211 has already closed the netdev, which
+			 * released the firmware role. If that was the last role the
+			 * firmware stopped Wi-Fi, and the SET_MODE below would start
+			 * it again with nothing to stop it. Deinit sets the mode
+			 * itself, so stop the SoftAP only while the role is held. */
+			if (test_bit(ESP_INTERFACE_INITIALIZED, &priv->priv_flags))
+				cmd_stop_ap(priv);
+			esp_free_cached_ap_ies(priv);
+		}
+		/* Release the firmware role exactly once: clear the bit first so
+		 * ndo_stop, run by the unregister below, does not repeat it. */
+		if (test_and_clear_bit(ESP_INTERFACE_INITIALIZED, &priv->priv_flags))
+			cmd_deinit_interface(priv);
+		if (priv->nb.notifier_call)
+			unregister_inetaddr_notifier(&priv->nb);
+		clear_bit(ESP_NETWORK_UP, &priv->priv_flags);
+		/* Unpublish, wait for lockless readers (TX wake), then drain RX
+		 * readers that already fetched priv. */
+		if (slot < ESP_MAX_INTERFACE && esp_priv_slot_locked(adapter, slot) == priv)
+			rcu_assign_pointer(adapter->priv[slot], NULL);
+		synchronize_rcu();
+		if (adapter->if_rx_workqueue)
+			flush_workqueue(adapter->if_rx_workqueue);
+		/* The regulatory and multicast-filter workers keep priv across
+		 * a firmware command, which neither wait above covers. The slot
+		 * is unpublished, so a worker that starts now finds the other
+		 * interface or none. Flush, not cancel: that interface may
+		 * still need the pending work. */
+		flush_work(&adapter->reg_apply_work);
+		flush_work(&adapter->mac_filter_work);
+		/* Last: with the slot unpublished and the readers drained, no
+		 * event can queue new MLME or CSA work for this interface. */
+		esp_wifi_put_bss(priv);
+		esp_mlme_cancel(priv);
+		esp_csa_work_cancel_locked(priv);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
+		ndev->needs_free_netdev = true;
+		cfg80211_unregister_wdev(wdev);
+#else
+		unregister_netdevice(ndev);
+		free_netdev(ndev);
+#endif
+		return 0;
+	}
+
+	if (wdev->iftype != NL80211_IFTYPE_MONITOR)
 		return -EOPNOTSUPP;
 
 	esp_dev = wiphy_priv(wiphy);
@@ -931,16 +1014,18 @@ static struct wireless_dev *esp_cfg80211_add_virtual_iface(struct wiphy *wiphy,
 		const char *name, unsigned char name_assign_type,
 		enum nl80211_iftype type, struct vif_params *params)
 {
-	/*
-	 * Userspace virtual-interface creation is a new capability only for
-	 * monitor mode. STA/AP lifecycle remains owned by the existing Hosted
-	 * control path; exposing those internal helpers through cfg80211 would
-	 * create interfaces that esp_cfg80211_del_iface() cannot tear down.
-	 */
-	if (type != NL80211_IFTYPE_MONITOR)
-		return ERR_PTR(-EOPNOTSUPP);
+	if (type == NL80211_IFTYPE_MONITOR)
+		return esp_cfg80211_add_monitor_iface(wiphy, name, name_assign_type);
 
-	return esp_cfg80211_add_monitor_iface(wiphy, name, name_assign_type);
+	if (type == NL80211_IFTYPE_AP || type == NL80211_IFTYPE_STATION) {
+		struct wireless_dev *wdev;
+
+		wdev = esp_cfg80211_add_iface(wiphy, name, name_assign_type, type, params);
+		/* cfg80211 dereferences the result unless it is an ERR_PTR. */
+		return wdev ? wdev : ERR_PTR(-EIO);
+	}
+
+	return ERR_PTR(-EOPNOTSUPP);
 }
 
 /* Pre-4.12 cfg80211 supplies a separate monitor-flags argument. The
@@ -954,6 +1039,25 @@ static struct wireless_dev *esp_cfg80211_add_virtual_iface_with_flags(
 	(void)flags;
 	return esp_cfg80211_add_virtual_iface(wiphy, name, name_assign_type,
 					     type, params);
+}
+
+/* An existing netdev already owning this if_type would make if_type based
+ * packet routing ambiguous. */
+static bool esp_iface_type_in_use(struct esp_adapter *adapter,
+				  enum ESP_INTERFACE_TYPE want)
+{
+	int k;
+
+	for (k = 0; k < ESP_MAX_INTERFACE; k++) {
+		struct esp_wifi_device *o = esp_priv_slot_locked(adapter, k);
+
+		if (o && o->if_type == want) {
+			esp_err("interface type %d already present on %s\n",
+				want, o->ndev ? o->ndev->name : "?");
+			return true;
+		}
+	}
+	return false;
 }
 
 struct wireless_dev *esp_cfg80211_add_iface(struct wiphy *wiphy,
@@ -984,14 +1088,27 @@ struct wireless_dev *esp_cfg80211_add_iface(struct wiphy *wiphy,
 	if (type == NL80211_IFTYPE_MONITOR)
 		return esp_cfg80211_add_monitor_iface(wiphy, name, name_assign_type);
 
-	if (type == NL80211_IFTYPE_STATION) {
-		esp_nw_if_num = ESP_STA_NW_IF;
-	} else if (type == NL80211_IFTYPE_AP) {
-		esp_nw_if_num = ESP_AP_NW_IF;
-	} else {
+	/* Card removal owns priv[]; see esp_remove_card(). */
+	if (test_bit(ESP_IFACES_REMOVING, &esp_dev->adapter->state_flags))
+		return ERR_PTR(-ENODEV);
+
+	if (type != NL80211_IFTYPE_STATION && type != NL80211_IFTYPE_AP) {
 		esp_info("%u network type[%u] is not supported\n",
 				 __LINE__, type);
 		return NULL;
+	}
+
+	if (esp_iface_type_in_use(esp_dev->adapter,
+				  type == NL80211_IFTYPE_AP ? ESP_AP_IF : ESP_STA_IF))
+		return ERR_PTR(-EBUSY);
+
+	/* Roles are not tied to slots: use the first free one. */
+	for (esp_nw_if_num = 0; esp_nw_if_num < ESP_MAX_INTERFACE; esp_nw_if_num++)
+		if (!rcu_access_pointer(esp_dev->adapter->priv[esp_nw_if_num]))
+			break;
+	if (esp_nw_if_num >= ESP_MAX_INTERFACE) {
+		esp_err("no free interface slot\n");
+		return ERR_PTR(-EBUSY);
 	}
 
 	ndev = ALLOC_NETDEV(sizeof(struct esp_wifi_device), name, name_assign_type,
@@ -1007,10 +1124,9 @@ struct wireless_dev *esp_cfg80211_add_iface(struct wiphy *wiphy,
 	esp_wdev->esp_dev = esp_dev;
 	esp_wdev->ndev = ndev;
 	esp_wdev->adapter = esp_dev->adapter;
-	esp_wdev->adapter->priv[esp_nw_if_num] = esp_wdev;
+	esp_wdev->if_type = (type == NL80211_IFTYPE_AP) ? ESP_AP_IF : ESP_STA_IF;
+	esp_wdev->if_num = esp_nw_if_num;
 	esp_wdev->tx_pwr = mbm_to_esp_pwr(MAX_TX_POWER_MBM);
-	esp_verbose("Updated priv[%u] to %px\n",
-                esp_nw_if_num, esp_wdev->adapter->priv[esp_nw_if_num]);
 	dev_net_set(ndev, wiphy_net(wiphy));
 	SET_NETDEV_DEV(ndev, wiphy_dev(esp_wdev->wdev.wiphy));
 	esp_wdev->wdev.netdev = ndev;
@@ -1021,6 +1137,13 @@ struct wireless_dev *esp_cfg80211_add_iface(struct wiphy *wiphy,
 	esp_mlme_init(esp_wdev);
 	esp_wdev->stop_data = 1;
 	esp_wdev->port_open = 0;
+
+	/* Publish only now: a reader that finds the slot sees the role, the
+	 * locks and the MLME state already set up (rcu_assign_pointer() orders
+	 * the stores above before the pointer). */
+	rcu_assign_pointer(esp_wdev->adapter->priv[esp_nw_if_num], esp_wdev);
+	esp_verbose("Updated priv[%u] to %px\n",
+		    esp_nw_if_num, esp_priv_slot_locked(esp_wdev->adapter, esp_nw_if_num));
 
 #ifdef TODO
 	if (cmd_update_fw_time(esp_wdev))
@@ -1036,6 +1159,20 @@ struct wireless_dev *esp_cfg80211_add_iface(struct wiphy *wiphy,
 		goto free_and_return;
 
 	ETH_HW_ADDR_SET(ndev, esp_wdev->mac_address);
+	esp_dbg("Configured %s (if_type=%d, if_num=%d) with MAC " MACSTR "\n",
+		 ndev->name, esp_wdev->if_type, esp_nw_if_num, MAC2STR(esp_wdev->mac_address));
+
+	/* Send the netdev's MAC: CMD_GET_MAC returns the factory MAC, not the one the library holds. */
+	if (esp_wdev->if_type == ESP_AP_IF) {
+		u8 mac[ETH_ALEN];
+		int mac_ret;
+
+		ether_addr_copy(mac, esp_wdev->mac_address);
+		mac_ret = cmd_set_mac(esp_wdev, mac);
+		if (mac_ret)
+			esp_warn("%s: cannot set the SoftAP MAC " MACSTR " in the firmware: %d\n",
+				 ndev->name, MAC2STR(mac), mac_ret);
+	}
 
 	esp_init_priv(ndev);
 
@@ -1051,8 +1188,9 @@ struct wireless_dev *esp_cfg80211_add_iface(struct wiphy *wiphy,
 free_and_return:
 	if (fw_initialized)
 		cmd_deinit_interface(esp_wdev);
-	if (esp_wdev->adapter->priv[esp_nw_if_num] == esp_wdev)
-		esp_wdev->adapter->priv[esp_nw_if_num] = NULL;
+	if (esp_priv_slot_locked(esp_wdev->adapter, esp_nw_if_num) == esp_wdev)
+		rcu_assign_pointer(esp_wdev->adapter->priv[esp_nw_if_num], NULL);
+	synchronize_rcu();
 	esp_mlme_cancel(esp_wdev);
 	esp_rx_gro_destroy(esp_wdev);
 	dev_net_set(ndev, NULL);
@@ -1063,7 +1201,7 @@ free_and_return:
 int esp_cfg80211_register_iface(struct esp_wifi_device *priv)
 {
 	struct net_device *ndev;
-	int ret;
+	int ret = 0;
 
 	if (!priv || !priv->ndev)
 		return -EINVAL;
@@ -1078,7 +1216,14 @@ int esp_cfg80211_register_iface(struct esp_wifi_device *priv)
 	ret = register_inetaddr_notifier(&priv->nb);
 	if (ret)
 		return ret;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
+	if (priv->wdev.wiphy && priv->wdev.wiphy->registered)
+		ret = cfg80211_register_netdevice(ndev);
+	else
+		ret = register_netdevice(ndev);
+#else
 	ret = register_netdevice(ndev);
+#endif
 	if (ret) {
 		unregister_inetaddr_notifier(&priv->nb);
 		return ret;
@@ -1115,6 +1260,63 @@ static bool esp_cfg80211_is_monitor_dev(const struct net_device *ndev)
 		ndev->ieee80211_ptr->iftype == NL80211_IFTYPE_MONITOR;
 }
 
+/* Move the firmware role of a netdev. Returns 0 with the new role held,
+ * or an error with the old role restored. */
+static int esp_convert_fw_role(struct esp_wifi_device *priv,
+			       enum ESP_INTERFACE_TYPE esp_if_type)
+{
+	struct esp_adapter *adapter = priv->adapter;
+	struct net_device *dev = priv->ndev;
+	u8 old_if_type = priv->if_type;
+	int ret;
+
+	/* Converting a role tears down and rebuilds firmware state. With
+	 * monitor capture active the firmware would rebuild the shared
+	 * radio mid-conversion, so keep the two operations apart. */
+	if (adapter && adapter->monitor_up) {
+		esp_info("%s: cannot change mode while a monitor interface is up\n",
+			 dev->name);
+		return -EBUSY;
+	}
+
+	/* The firmware only holds a role for this netdev while it is
+	 * initialised (up). When it is down there is nothing to move:
+	 * ndo_open will initialise the new role. */
+	if (!test_bit(ESP_INTERFACE_INITIALIZED, &priv->priv_flags))
+		return 0;
+
+	/* New role first so one role is always held and Wi-Fi is
+	 * never stopped mid-conversion. */
+	ret = cmd_init_interface_role(priv, esp_if_type);
+	if (ret) {
+		esp_err("%s: conversion init (role %d) failed: %d\n",
+			dev->name, esp_if_type, ret);
+		return ret;
+	}
+	ret = cmd_deinit_interface_role(priv, old_if_type);
+	if (ret) {
+		esp_err("%s: conversion deinit (role %d) failed: %d\n",
+			dev->name, old_if_type, ret);
+		(void)cmd_deinit_interface_role(priv, esp_if_type);
+		return ret;
+	}
+	ret = cmd_set_mode(priv, esp_get_mode_from_iface_type(esp_if_type));
+	if (ret) {
+		/* cfg80211 keeps the old type on error: restore the
+		 * old role in the firmware to match. */
+		esp_err("%s: conversion set_mode failed: %d, rolling back\n",
+			dev->name, ret);
+		if (cmd_init_interface_role(priv, old_if_type) ||
+		    cmd_deinit_interface_role(priv, esp_if_type)) {
+			esp_err("%s: conversion rollback failed, scheduling recovery\n",
+				dev->name);
+			esp_schedule_fw_reset_recovery(adapter);
+			esp_request_firmware_restart(adapter);
+		}
+	}
+	return ret;
+}
+
 static int esp_cfg80211_change_iface(struct wiphy *wiphy,
 					struct net_device *dev,
 					enum nl80211_iftype type,
@@ -1139,6 +1341,8 @@ static int esp_cfg80211_change_iface(struct wiphy *wiphy,
 		esp_err("empty priv\n");
 		return -EINVAL;
 	}
+	if (test_bit(ESP_IFACES_REMOVING, &priv->adapter->state_flags))
+		return -ENODEV;
 
 	esp_if_type = esp_nl_mode_to_esp_iface(type);
 	esp_info("current iface type=%d new iface type=%d\n", priv->if_type, esp_if_type);
@@ -1152,15 +1356,41 @@ static int esp_cfg80211_change_iface(struct wiphy *wiphy,
 		return 0;
 	}
 
-	ret = cmd_set_mode(priv, esp_get_mode_from_iface_type(esp_if_type));
+	if (priv->adapter &&
+	    test_bit(ESP_CLEANUP_IN_PROGRESS, &priv->adapter->state_flags))
+		return -ESHUTDOWN;
 
-	if (ret == 0) {
-		priv->if_type = esp_if_type;
-		priv->wdev.iftype = type;
-		/* update Mac address of interface */
-		cmd_get_mac(priv);
-		ETH_HW_ADDR_SET(dev, priv->mac_address/*mac_addr->sa_data*/);
+	/* Roles are not tied to a netdev slot. The target role may be held by
+	 * another netdev (the radio supports one STA and one AP). */
+	if (esp_get_priv_by_type(priv->adapter, esp_if_type)) {
+		if (priv->if_type == ESP_AP_IF && esp_if_type == ESP_STA_IF) {
+			/* The firmware has one STA role and it is taken, so the AP netdev keeps its role:
+			 * return an error (success without setting wdev->iftype trips a WARN_ON).
+			 * -EBUSY if stop_ap failed and the AP still runs. */
+			esp_info("AP interface %s: cannot become station, STA role in use\n",
+				 dev->name);
+			return READ_ONCE(priv->channel) ? -EBUSY : -EOPNOTSUPP;
+		}
+		esp_info("%s: cannot switch to mode %d, that role is already in use\n",
+			 dev->name, type);
+		return -EOPNOTSUPP;
 	}
+
+	ret = esp_convert_fw_role(priv, esp_if_type);
+	if (ret)
+		return ret;
+
+	/* This netdev's scan, MLME wait, and CSA belong to the old
+	 * role. The chip mode command does not cancel them. */
+	esp_scan_abort_or_disarm(priv);
+	esp_mlme_timeout_clear_waits(priv);
+	esp_cancel_csa(priv);
+	esp_free_cached_ap_ies(priv);
+	priv->if_type = esp_if_type;
+	priv->wdev.iftype = type;
+	/* update Mac address of interface */
+	cmd_get_mac(priv);
+	ETH_HW_ADDR_SET(dev, priv->mac_address/*mac_addr->sa_data*/);
 
 	esp_info("wdev iftype=%d, ret=%d\n", priv->wdev.iftype, ret);
 
@@ -1189,6 +1419,18 @@ static int esp_cfg80211_scan(struct wiphy *wiphy,
 		esp_err("Empty priv\n");
 		return -EINVAL;
 	}
+
+	if (priv->if_type == ESP_AP_IF || request->wdev->iftype == NL80211_IFTYPE_AP) {
+		/* Route AP-side scans through the STA VIF; scan on the AP netdev if it is down or absent. */
+		struct esp_wifi_device *sta = priv->adapter ?
+			esp_get_priv_by_type(priv->adapter, ESP_STA_IF) : NULL;
+
+		if (sta && test_bit(ESP_INTERFACE_INITIALIZED, &sta->priv_flags) &&
+		    test_bit(ESP_NETWORK_UP, &sta->priv_flags)) {
+			priv = sta;
+		}
+	}
+
 
 	return cmd_scan_request(priv, request);
 }
@@ -1255,6 +1497,285 @@ static int esp_cfg80211_set_ap_chanwidth(struct wiphy *wiphy,
 {
 	esp_info("%u \n", __LINE__);
 	return -EOPNOTSUPP;
+}
+
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 16, 0))
+/* Tell cfg80211 about one firmware CSA event. Caller holds the wiphy lock. */
+/* cfg80211_ch_switch_notify() for a station netdev: seen working on 6.18, where
+ * it also updates the associated BSS entry. Older kernels only get the new
+ * priv->channel, which get_channel reports. */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
+#define ESP_STA_CHANNEL_NOTIFY	true
+#else
+#define ESP_STA_CHANNEL_NOTIFY	false
+#endif
+
+static void esp_csa_deliver(struct esp_wifi_device *priv, const struct esp_csa_event *ev)
+{
+	struct net_device *ndev = priv->ndev;
+	const struct cfg80211_chan_def *chandef = &ev->chandef;
+	u8 chan = chandef->chan->hw_value;
+	bool notify = false;
+
+	spin_lock_bh(&priv->bss_lock);
+	switch (ev->state) {
+	case ESP_CSA_EVENT_STARTED:
+		/* A host-initiated switch announced itself already. */
+		if (!priv->csa_started_notified) {
+			priv->csa_started_notified = true;
+			priv->csa_chandef = *chandef;
+			notify = true;
+		}
+		break;
+	case ESP_CSA_EVENT_CANCELLED:
+		/* The countdown was withdrawn and the AP stayed on chan. Tell
+		 * cfg80211 only if it saw "started". */
+		notify = priv->csa_started_notified;
+		priv->channel = chan;
+		priv->csa_started_notified = false;
+		memset(&priv->csa_chandef, 0, sizeof(priv->csa_chandef));
+		break;
+	default:
+		priv->csa_started_notified = false;
+		memset(&priv->csa_chandef, 0, sizeof(priv->csa_chandef));
+		/* A station that is no longer associated has no channel to move. */
+		if (priv->if_type == ESP_STA_IF &&
+		    !wireless_dev_current_bss_exists(&priv->wdev))
+			break;
+		if (priv->channel != chan) {
+			priv->channel = chan;
+			notify = priv->if_type != ESP_STA_IF || ESP_STA_CHANNEL_NOTIFY;
+		}
+		break;
+	}
+	spin_unlock_bh(&priv->bss_lock);
+
+	if (!notify)
+		return;
+
+	switch (ev->state) {
+	case ESP_CSA_EVENT_STARTED:
+		esp_dbg("CSA started: %s to channel %u (freq=%u, count=%u)\n",
+			ndev->name, chan, chandef->chan->center_freq, ev->count);
+		esp_ch_switch_started_notify(ndev, chandef, ev->count, false);
+		break;
+	case ESP_CSA_EVENT_CANCELLED:
+		esp_dbg("CSA cancelled: %s stays on channel %u (freq=%u)\n",
+			ndev->name, chan, chandef->chan->center_freq);
+		esp_ch_switch_notify(ndev, chandef);
+		break;
+	default:
+		esp_dbg("CSA completed: %s to channel %u (freq=%u)\n",
+			ndev->name, chan, chandef->chan->center_freq);
+		esp_ch_switch_notify(ndev, chandef);
+		break;
+	}
+}
+
+#ifdef ESP_CSA_WIPHY_WORK
+void esp_csa_work_handler(struct wiphy *wiphy, struct wiphy_work *work)
+{
+	struct esp_wifi_device *priv = container_of(work, struct esp_wifi_device, csa_work);
+	struct esp_csa_event *ev;
+
+	while ((ev = esp_csa_event_pop(priv))) {
+		if (priv->ndev)
+			esp_csa_deliver(priv, ev);
+		kfree(ev);
+	}
+}
+#else
+void esp_csa_work_handler(struct work_struct *work)
+{
+	struct esp_wifi_device *priv = container_of(to_delayed_work(work), struct esp_wifi_device, csa_work);
+	struct esp_csa_event *ev;
+	bool again;
+
+	if (!priv || !priv->adapter || !priv->wdev.wiphy)
+		return;
+
+	/* stop_ap / del_iface / change_iface hold the wiphy lock across
+	 * cancel_delayed_work_sync(). Waiting here deadlocks that cancel. */
+	if (!esp_wiphy_wdev_trylock(&priv->wdev)) {
+		spin_lock_bh(&priv->bss_lock);
+		again = !list_empty(&priv->csa_events);
+		spin_unlock_bh(&priv->bss_lock);
+		if (again)
+			schedule_delayed_work(&priv->csa_work, msecs_to_jiffies(10));
+		return;
+	}
+
+	while ((ev = esp_csa_event_pop(priv))) {
+		if (priv->ndev)
+			esp_csa_deliver(priv, ev);
+		kfree(ev);
+	}
+	esp_wiphy_wdev_unlock(&priv->wdev);
+}
+#endif
+
+static int esp_cfg80211_channel_switch(struct wiphy *wiphy,
+				       struct net_device *dev,
+				       struct cfg80211_csa_settings *params)
+{
+	struct esp_wifi_device *priv;
+	struct esp_ap_config ap_config;
+	int ret = 0;
+	u8 count;
+
+	priv = netdev_priv(dev);
+	if (priv->if_type != ESP_AP_IF)
+		return -EINVAL;
+
+	if (!cfg80211_chandef_valid(&params->chandef))
+		return -EINVAL;
+
+	/* The firmware moves the SoftAP by channel number only, and start_ap
+	 * accepts 20 MHz only; do not let a wider chandef pass silently. */
+	if (params->chandef.width != NL80211_CHAN_WIDTH_20 &&
+	    params->chandef.width != NL80211_CHAN_WIDTH_20_NOHT) {
+		esp_err("Channel switch rejected: only 20 MHz is supported (width=%d)\n",
+			params->chandef.width);
+		return -EOPNOTSUPP;
+	}
+
+	/* No SoftAP running (start_ap not done or already stopped). */
+	if (!READ_ONCE(priv->channel)) {
+		esp_err("Channel switch rejected: SoftAP is not running on %s\n", dev->name);
+		return -ENOENT;
+	}
+
+	/* One switch at a time: a second request would overwrite csa_chandef
+	 * of the one still counting down. */
+	spin_lock_bh(&priv->bss_lock);
+	if (priv->csa_started_notified) {
+		spin_unlock_bh(&priv->bss_lock);
+		esp_err("Channel switch rejected: a switch is already in progress on %s\n",
+			dev->name);
+		return -EBUSY;
+	}
+	spin_unlock_bh(&priv->bss_lock);
+
+	/* A switch away from the channel the station is on is refused by the
+	 * firmware (BUSY, returned as -EBUSY). */
+
+	/* A switch to the channel the SoftAP is on starts no countdown, so no
+	 * firmware event would ever finish it. */
+	if (params->chandef.chan->hw_value == READ_ONCE(priv->channel)) {
+		esp_err("Channel switch rejected: %s is already on channel %u\n",
+			dev->name, params->chandef.chan->hw_value);
+		return -EINVAL;
+	}
+
+	/* The firmware cannot silence the BSS during the countdown. */
+	if (params->block_tx) {
+		esp_err("Channel switch with block_tx is not supported\n");
+		return -EOPNOTSUPP;
+	}
+
+	count = params->count ? params->count : 5;
+
+	esp_dbg("Initiating channel switch on %s to channel %u (freq=%u) with count %u\n",
+		 dev->name, params->chandef.chan->hw_value,
+		 params->chandef.chan->center_freq, count);
+
+	memset(&ap_config, 0, sizeof(ap_config));
+	ap_config.channel = params->chandef.chan->hw_value;
+	ap_config.csa_count = count;
+	ret = cmd_set_ap_config(priv, &ap_config);
+	if (ret) {
+		esp_err("cmd_set_ap_config failed during channel switch: ret=%d\n", ret);
+		return ret;
+	}
+
+	/* Announce the start once; the firmware's own "started" is dropped while
+	 * csa_started_notified is set. The flag was clear above and only
+	 * esp_csa_deliver() sets it, which also runs under the wiphy lock held
+	 * here, so no other notification can have gone out. */
+	spin_lock_bh(&priv->bss_lock);
+	priv->csa_chandef = params->chandef;
+	priv->csa_started_notified = true;
+	spin_unlock_bh(&priv->bss_lock);
+
+	esp_ch_switch_started_notify(dev, &params->chandef, count, false);
+
+	return 0;
+}
+#endif
+
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0))
+static int esp_cfg80211_get_channel(struct wiphy *wiphy,
+				    struct wireless_dev *wdev,
+				    unsigned int link_id,
+				    struct cfg80211_chan_def *chandef)
+#else
+static int esp_cfg80211_get_channel(struct wiphy *wiphy,
+				    struct wireless_dev *wdev,
+				    struct cfg80211_chan_def *chandef)
+#endif
+{
+	struct esp_wifi_device *priv;
+	struct ieee80211_channel *chan = NULL;
+	enum nl80211_band band;
+	int freq;
+	u8 channel = 0;
+	/* The negotiated width is not reported by the firmware: HT20 for HT
+	 * BSSes (and the 20 MHz-only SoftAP), NO_HT when the BSS has no HT. */
+	enum nl80211_channel_type width = NL80211_CHAN_HT20;
+
+	if (!wdev->netdev)
+		return -ENODEV;
+
+	/* Monitor netdevs carry a different private structure. */
+	if (esp_cfg80211_is_monitor_dev(wdev->netdev))
+		return -ENODATA;
+
+	priv = netdev_priv(wdev->netdev);
+
+	/* nl80211 calls this with RTNL and the wiphy lock held, for every
+	 * interface dump and notification: no firmware round trip here. The
+	 * firmware reports every move of the SoftAP or of a connected station
+	 * with EVENT_CHANNEL_SWITCH, which keeps priv->channel current. */
+	if (priv->if_type == ESP_AP_IF) {
+		if (test_bit(ESP_NETWORK_UP, &priv->priv_flags))
+			channel = priv->channel;
+	} else if (priv->if_type == ESP_STA_IF) {
+		if (wireless_dev_current_bss_exists(wdev)) {
+			spin_lock_bh(&priv->bss_lock);
+			channel = priv->channel;
+			if (priv->bss) {
+				const struct cfg80211_bss_ies *ies;
+
+				if (!channel && priv->bss->channel)
+					channel = priv->bss->channel->hw_value;
+				/* No HT Operation element: not an HT BSS. */
+				rcu_read_lock();
+				ies = rcu_dereference(priv->bss->ies);
+				if (ies && !cfg80211_find_ie(WLAN_EID_HT_OPERATION,
+							     ies->data, ies->len))
+					width = NL80211_CHAN_NO_HT;
+				rcu_read_unlock();
+			}
+			spin_unlock_bh(&priv->bss_lock);
+		}
+	} else {
+		channel = priv->channel;
+	}
+
+	if (!channel)
+		return -ENODATA;
+
+	band = (channel <= 14) ? NL80211_BAND_2GHZ : NL80211_BAND_5GHZ;
+	freq = ieee80211_channel_to_frequency(channel, band);
+	if (freq <= 0)
+		return -EINVAL;
+
+	chan = ieee80211_get_channel(wiphy, freq);
+	if (!chan)
+		return -EINVAL;
+
+	cfg80211_chandef_create(chandef, chan, width);
+	return 0;
 }
 
 static int esp_cfg80211_set_default_key(struct wiphy *wiphy,
@@ -1423,6 +1944,7 @@ static void esp_retire_stale_disconnect_generation(struct esp_wifi_device *priv)
 	spin_unlock_bh(&priv->bss_lock);
 
 	kfree_skb(staged_assoc);
+	esp_mlme_timeout_disarm_if_idle(priv);
 }
 
 static int esp_cfg80211_authenticate(struct wiphy *wiphy, struct net_device *dev,
@@ -1480,6 +2002,29 @@ static int esp_cfg80211_associate(struct wiphy *wiphy, struct net_device *dev,
 	return cmd_assoc_request(priv, req);
 }
 
+/* The firmware has no local-only disconnect: drop its link with a normal
+ * deauth so host, cfg80211 and firmware agree. If it has no link to drop,
+ * clear the host state only. */
+static int esp_local_state_disconnect(struct esp_wifi_device *priv,
+		u16 reason, const u8 *bssid)
+{
+	if (!cmd_disconnect_request(priv, reason, bssid, DISCONNECT_TYPE_DEAUTH))
+		return 0;
+
+	spin_lock_bh(&priv->bss_lock);
+	priv->local_disconnect_req = false;
+	priv->disconnect_awaiting_mlme = false;
+	priv->disconnect_cmd_seq = 0;
+	priv->conn_generation = 0;
+	memset(priv->disconnect_bssid, 0, MAC_ADDR_LEN);
+	spin_unlock_bh(&priv->bss_lock);
+	esp_wifi_put_bss(priv);
+	esp_wifi_clear_assoc_pending(priv);
+	esp_wifi_clear_auth_pending(priv);
+	esp_port_close(priv);
+	return 0;
+}
+
 static int esp_cfg80211_deauth(struct wiphy *wiphy, struct net_device *dev,
 		struct cfg80211_deauth_request *req)
 {
@@ -1505,10 +2050,8 @@ static int esp_cfg80211_deauth(struct wiphy *wiphy, struct net_device *dev,
 		return -EOPNOTSUPP;
 	}
 
-	if (req->local_state_change) {
-		esp_err("Local state change deauth not supported\n");
-		return -EOPNOTSUPP;
-	}
+	if (req->local_state_change)
+		return esp_local_state_disconnect(priv, req->reason_code, req->bssid);
 
 	return cmd_disconnect_request(priv, req->reason_code, req->bssid, DISCONNECT_TYPE_DEAUTH);
 }
@@ -1546,6 +2089,10 @@ static int esp_cfg80211_disassoc(struct wiphy *wiphy, struct net_device *dev,
 		bssid = req->bss->bssid;
 #endif
 
+	/* cfg80211_mlme_disassoc() warns if the driver returns 0 while the
+	 * station is still connected. The firmware link ends with an event
+	 * later, so a local-state disassoc cannot honestly return success. The
+	 * deauth path does not have this check and is handled above. */
 	if (req->local_state_change) {
 		esp_err("Local state change disassoc not supported\n");
 		return -EOPNOTSUPP;
@@ -1575,7 +2122,7 @@ static int esp_cfg80211_suspend(struct wiphy *wiphy,
 		    wowlan->any, wowlan->disconnect, wowlan->magic_pkt,
 		    wowlan->four_way_handshake, wowlan->eap_identity_req);
 
-	priv = adapter->priv[0];
+	priv = esp_get_control_priv(adapter);
 	if (!priv) {
 		esp_err("Empty priv\n");
 		return 0;
@@ -1597,7 +2144,7 @@ static int esp_cfg80211_resume(struct wiphy *wiphy)
 		return -EINVAL;
 	}
 
-	priv = adapter->priv[0];
+	priv = esp_get_control_priv(adapter);
 	if (!priv) {
 		esp_err("Empty priv\n");
 		return 0;
@@ -1610,6 +2157,22 @@ static void esp_cfg80211_set_wakeup(struct wiphy *wiphy,
 			bool enabled)
 {
 	/*esp_dbg("\n");*/
+}
+
+/* TX power is radio-wide: any non-monitor netdev can carry it, slot 0 preferred. */
+static struct esp_wifi_device *esp_tx_power_carrier(struct esp_adapter *adapter)
+{
+	struct esp_wifi_device *priv;
+	int i;
+
+	for (i = 0; i < ESP_MAX_INTERFACE; i++) {
+		priv = esp_priv_slot_locked(adapter, i);
+		if (priv && priv->ndev &&
+		    (priv->if_type == ESP_STA_IF || priv->if_type == ESP_AP_IF) &&
+		    test_bit(ESP_INTERFACE_INITIALIZED, &priv->priv_flags))
+			return priv;
+	}
+	return NULL;
 }
 
 static int esp_cfg80211_set_tx_power(struct wiphy *wiphy,
@@ -1631,13 +2194,20 @@ static int esp_cfg80211_set_tx_power(struct wiphy *wiphy,
 		return -EINVAL;
 	}
 
-	esp_dbg("\n");
-
-	priv = adapter->priv[0];
-	if (!priv) {
-		esp_err("Empty priv\n");
-		return 0;
+	if (wdev && wdev->netdev) {
+		if (wdev->iftype == NL80211_IFTYPE_MONITOR)
+			return -EOPNOTSUPP;
+		priv = netdev_priv(wdev->netdev);
+	} else {
+		priv = esp_tx_power_carrier(adapter);
 	}
+
+	if (!priv || !priv->adapter) {
+		esp_err("TX power: no initialised WLAN interface to carry the request\n");
+		return -ENODEV;
+	}
+
+	esp_dbg("\n");
 
         switch (type) {
         case NL80211_TX_POWER_AUTOMATIC:
@@ -2332,6 +2902,8 @@ static int esp_cfg80211_change_beacon(struct wiphy *wiphy, struct net_device *nd
 	priv = netdev_priv(ndev);
 	if (!priv || priv->if_type != ESP_AP_IF)
 		return -EINVAL;
+	if (!priv->channel)
+		return -EPERM;
 
 	{
 		int ret = esp_change_ap_ies(priv, info);
@@ -2362,13 +2934,8 @@ static int esp_clear_ap_ies(struct esp_wifi_device *priv)
 	static const u8 empty_ie;
 	int first = 0;
 	int ret;
-	int i;
 
-	for (i = 0; i < 5; i++) {
-		kfree(priv->ap_ie_buf[i]);
-		priv->ap_ie_buf[i] = NULL;
-		priv->ap_ie_len[i] = 0;
-	}
+	esp_free_cached_ap_ies(priv);
 #define ESP_CLEAR_AP_IE(_type) do { \
 	ret = cmd_set_ie(priv, (_type), &empty_ie, 0); \
 	if (ret && !first) \
@@ -2405,50 +2972,27 @@ static int esp_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *dev,
 	priv = netdev_priv(dev);
 	if (!priv || priv->if_type != ESP_AP_IF)
 		return -EINVAL;
+	if (priv->adapter &&
+	    test_bit(ESP_CLEANUP_IN_PROGRESS, &priv->adapter->state_flags))
+		return -ESHUTDOWN;
 
-	/* stop_ap() leaves firmware in STA mode. A subsequent start_ap() on the
-	 * same cfg80211 interface does not run change_iface(), so restore APSTA
-	 * before touching AP application IEs. */
-	ret = cmd_set_mode(priv, esp_get_mode_from_iface_type(priv->if_type));
-	if (ret) {
-		esp_err("AP start: mode restore failed: %d\n", ret);
-		return ret;
-	}
-
-	/* Stale application IEs from an earlier AP incarnation are part of the
-	 * transaction, so clear them before staging the new complete AP state. */
-	ret = esp_clear_ap_ies(priv);
-	if (ret) {
-		esp_err("AP start: previous IE cleanup failed: %d\n", ret);
-		goto rollback;
-	}
-
-	/* IE staging is part of AP creation, not a best-effort side effect. */
-	ret = esp_set_ies(priv, &info->beacon);
-	if (ret) {
-		esp_err("AP start: IE staging failed: %d\n", ret);
-		goto rollback;
-	}
-
-	ap_config.beacon_interval = info->beacon_interval;
-
+	/*
+	 * Validate parameters upfront before modifying hardware/firmware state.
+	 */
 	if (!info->beacon.head ||
 	    info->beacon.head_len < offsetof(struct ieee80211_mgmt,
 					       u.beacon.variable)) {
-		ret = -EINVAL;
-		goto rollback;
+		return -EINVAL;
 	}
 	mgmt = (struct ieee80211_mgmt *)info->beacon.head;
 	ies = mgmt->u.beacon.variable;
 	if (ies > info->beacon.head + info->beacon.head_len) {
-		ret = -EINVAL;
-		goto rollback;
+		return -EINVAL;
 	}
 
 	if (!info->ssid || !info->ssid_len ||
 	    info->ssid_len > sizeof(ap_config.ssid)) {
-		ret = -EINVAL;
-		goto rollback;
+		return -EINVAL;
 	}
 	memcpy(ap_config.ssid, info->ssid, info->ssid_len);
 	ap_config.ssid_len = info->ssid_len;
@@ -2476,10 +3020,61 @@ static int esp_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *dev,
 			}
 		}
 	}
-	if (!ap_config.channel)
-		ap_config.channel = 6;
+	if (!ap_config.channel) {
+		if (info->chandef.chan)
+			esp_err("START_AP: unsupported frequency %u MHz\n",
+				info->chandef.chan->center_freq);
+		else
+			esp_err("START_AP: no channel in chandef\n");
+		return -EINVAL;
+	}
+
+	/* wifi_ap_config_t.beacon_interval is documented as 100 ~ 60000 TU. A
+	 * smaller or larger value is not supported by the library. */
+	if (info->beacon_interval < ESP_AP_BEACON_INT_MIN ||
+	    info->beacon_interval > ESP_AP_BEACON_INT_MAX) {
+		esp_err("START_AP: unsupported beacon interval %u TU (supported %u-%u)\n",
+			info->beacon_interval, ESP_AP_BEACON_INT_MIN,
+			ESP_AP_BEACON_INT_MAX);
+		return -EINVAL;
+	}
+	/* The library needs a multiple of 100 TU, else the beacon and hardware intervals differ. */
+	if (info->beacon_interval % ESP_AP_BEACON_INT_MIN) {
+		esp_err("START_AP: beacon interval %u TU is not a multiple of %u\n",
+			info->beacon_interval, ESP_AP_BEACON_INT_MIN);
+		return -EINVAL;
+	}
 
 	ap_config.privacy = info->privacy;
+	ap_config.beacon_interval = info->beacon_interval;
+	ap_config.dtim_period = info->dtim_period ? info->dtim_period : 1;
+
+	esp_dbg("START_AP on %s: ssid=%.*s chan=%u\n", dev->name,
+		 (int)info->ssid_len, info->ssid, ap_config.channel);
+
+	esp_cancel_csa(priv);
+
+	/* Stage the complete IE set first so the beacon template is valid at AP start. */
+	ret = esp_clear_ap_ies(priv);
+	if (ret) {
+		esp_err("AP start: previous IE cleanup failed: %d\n", ret);
+		goto rollback;
+	}
+
+	ret = esp_set_ies(priv, &info->beacon);
+	if (ret) {
+		esp_err("AP start: IE staging failed: %d\n", ret);
+		goto rollback;
+	}
+
+	ret = cmd_set_mode(priv, esp_get_mode_from_iface_type(priv->if_type));
+	if (ret) {
+		esp_err("AP start: mode restore failed: %d\n", ret);
+		goto rollback;
+	}
+
+	/* Record the channel before starting the AP; a channel event may arrive meanwhile. */
+	priv->channel = ap_config.channel;
 	ret = cmd_set_ap_config(priv, &ap_config);
 	if (ret)
 		goto rollback;
@@ -2489,6 +3084,7 @@ static int esp_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *dev,
 
 rollback:
 	esp_err("AP start rollback: %d\n", ret);
+	priv->channel = 0;
 	cleanup_ret = esp_clear_ap_ies(priv);
 	stop_ret = cmd_stop_ap(priv);
 	if (cleanup_ret || stop_ret) {
@@ -2510,7 +3106,6 @@ static int esp_cfg80211_stop_ap(struct wiphy *wiphy, struct net_device *dev
 {
 	struct esp_wifi_device *priv;
 	int ret;
-	int ie_ret;
 
 	if (!wiphy || !dev)
 		return -EINVAL;
@@ -2520,21 +3115,42 @@ static int esp_cfg80211_stop_ap(struct wiphy *wiphy, struct net_device *dev
 	if (!priv || priv->if_type != ESP_AP_IF)
 		return -EINVAL;
 
-	/* ESP_MAX_INTERFACE is currently one. Transitioning APSTA -> STA is the
-	 * firmware-backed AP teardown for this single exposed interface. */
-	ret = cmd_stop_ap(priv);
-	if (ret)
-		return ret;
+	esp_dbg("STOP_AP on %s\n", dev->name);
 
-	ie_ret = esp_clear_ap_ies(priv);
-	if (ie_ret) {
-		esp_err("AP stop: IE cleanup failed: %d, scheduling recovery\n", ie_ret);
-		if (priv->adapter) {
-			esp_restart_firmware(priv->adapter);
-		}
+	/* Stop AP first so hardware halts beaconing immediately and does not
+	 * transmit incomplete or corrupted frames over the air during teardown. */
+	ret = cmd_stop_ap(priv);
+	if (ret == -EBUSY || ret == -EIO) {
+		/* The firmware refused and rolled back. Try once more. A timeout
+		 * is not retried: it already scheduled a firmware restart. */
+		esp_warn("AP stop: cmd_stop_ap failed: %d, retrying\n", ret);
+		ret = cmd_stop_ap(priv);
 	}
+	if (ret) {
+		/* stop_ap failed: the AP still runs, so keep the host state unchanged. */
+		esp_err("AP stop: cmd_stop_ap failed: %d, AP left running\n", ret);
+		return ret;
+	}
+
+	/* The AP is down. Mark it first so a firmware CSA event arriving from
+	 * now on is dropped (process_channel_switch_event), then discard what
+	 * is already queued: a pending CSA or MLME wait must not fire on it. */
+	priv->channel = 0;
+	esp_cancel_csa(priv);
+	esp_mlme_timeout_clear_waits(priv);
+
+	/* Clear application IEs in firmware and free host-side cached buffers. */
+	ret = esp_clear_ap_ies(priv);
+	if (ret) {
+		esp_err("AP stop: IE cleanup failed: %d, scheduling recovery\n", ret);
+		if (priv->adapter)
+			esp_restart_firmware(priv->adapter);
+		ret = 0;
+	}
+	esp_free_cached_ap_ies(priv);
+
 	esp_port_close(priv);
-	return 0;
+	return ret;
 }
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(5, 8, 0))
@@ -2801,7 +3417,11 @@ static const struct cfg80211_ops esp_cfg80211_ops = {
 	.add_station = esp_cfg80211_add_station,
 	.change_station = esp_cfg80211_change_station,
 	.get_station = esp_cfg80211_get_station,
-	.set_ap_chanwidth = esp_cfg80211_set_ap_chanwidth
+	.set_ap_chanwidth = esp_cfg80211_set_ap_chanwidth,
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 16, 0))
+	.channel_switch = esp_cfg80211_channel_switch,
+#endif
+	.get_channel = esp_cfg80211_get_channel,
 };
 
 static const struct ieee80211_txrx_stypes
@@ -2844,7 +3464,7 @@ static void esp_reg_apply_worker(struct work_struct *work)
 		if (!esp_data_session_ready(adapter))
 			return;
 
-		priv = READ_ONCE(adapter->priv[ESP_STA_NW_IF]);
+		priv = esp_get_control_priv_worker(adapter);
 		if (!priv || !test_bit(ESP_NETWORK_UP, &priv->priv_flags))
 			return;
 
@@ -3052,6 +3672,36 @@ bool esp_cfg80211_wiphy_matches(struct esp_adapter *adapter)
 	return is_zero_ether_addr(wiphy->perm_addr);
 }
 
+#ifdef CONFIG_AP_MODE
+/* Maximum SoftAP clients per chip, matching ESP_WIFI_MAX_CONN_NUM in the
+ * firmware (ESP-IDF esp_wifi_types_native.h). */
+static u16 esp_chip_max_ap_clients(u8 chipset)
+{
+	return chipset == ESP_FIRMWARE_CHIP_ESP32C2 ? 4 : 15;
+}
+
+static const struct ieee80211_iface_limit esp_ap_sta_limits[] = {
+	{
+		.max = 1,
+		.types = BIT(NL80211_IFTYPE_STATION),
+	},
+	{
+		.max = 1,
+		.types = BIT(NL80211_IFTYPE_AP),
+	},
+};
+
+static const struct ieee80211_iface_combination esp_iface_combinations[] = {
+	{
+		.limits = esp_ap_sta_limits,
+		.n_limits = ARRAY_SIZE(esp_ap_sta_limits),
+		.max_interfaces = 2,
+		.num_different_channels = 1,
+		.beacon_int_infra_match = true,
+	},
+};
+#endif
+
 int esp_add_wiphy(struct esp_adapter *adapter)
 {
 	struct wiphy *wiphy;
@@ -3101,6 +3751,16 @@ int esp_add_wiphy(struct esp_adapter *adapter)
 	}
 #ifdef CONFIG_AP_MODE
 	wiphy->interface_modes |= BIT(NL80211_IFTYPE_AP);
+	wiphy->max_ap_assoc_sta = esp_chip_max_ap_clients(adapter->chipset);
+	wiphy->iface_combinations = esp_iface_combinations;
+	wiphy->n_iface_combinations = ARRAY_SIZE(esp_iface_combinations);
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 16, 0))
+	wiphy->flags |= WIPHY_FLAG_HAS_CHANNEL_SWITCH;
+	/* hostapd always sends counter offsets and nl80211 rejects them with
+	 * -EINVAL when this is 0. The firmware builds its own CSA beacon, so
+	 * the offsets and beacon_csa are accepted and not used. */
+	wiphy->max_num_csa_counters = 2;
+#endif
 #endif
 	wiphy->bands[NL80211_BAND_2GHZ] = &esp_dev->band_2ghz;
 	if (adapter->chipset == ESP_FIRMWARE_CHIP_ESP32C5)
@@ -3184,10 +3844,28 @@ int esp_mark_scan_done_and_disconnect(struct esp_wifi_device *priv, uint8_t loca
 	if (!priv)
 		return -EINVAL;
 
+	/* Finish any scan this netdev owns before it goes down. Also cancels the watchdog. */
+	ESP_MARK_SCAN_DONE(priv, true);
+
+	/* Finish a scan cfg80211 holds for this wdev but another netdev stores. */
+	if (priv->adapter) {
+		int i;
+
+		for (i = 0; i < ESP_MAX_INTERFACE; i++) {
+			struct esp_wifi_device *other = esp_priv_slot_locked(priv->adapter, i);
+
+			if (other && other != priv)
+				esp_mark_scan_done_for_wdev(other, &priv->wdev, true);
+		}
+	}
+
 	if (priv->wdev.iftype != NL80211_IFTYPE_STATION)
 		return 0;
 
-	ESP_MARK_SCAN_DONE(priv, true);
+	spin_lock_bh(&priv->bss_lock);
+	priv->conn_generation = 0;
+	spin_unlock_bh(&priv->bss_lock);
+
 	esp_wifi_put_bss(priv);
 	return esp_mark_disconnect(priv, 0, locally_disconnect);
 }

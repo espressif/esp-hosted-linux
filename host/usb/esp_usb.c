@@ -681,38 +681,22 @@ static unsigned int esp_usb_tx_queue_len(struct esp_usb_context *ctx);
 
 static void esp_usb_wifi_resume_locked(struct esp_usb_context *ctx)
 {
-	struct esp_wifi_device *priv;
-	u8 i;
-
 	if (!ctx->wifi_tx_paused || !ctx->running || ctx->tx_quiesced ||
 	    ctx->flush_in_progress || !esp_data_session_ready(ctx->adapter) ||
 	    esp_usb_tx_queue_len(ctx) > ESP_USB_WIFI_RESUME_DEPTH)
 		return;
 	ctx->wifi_tx_paused = false;
-	for (i = 0; i < ESP_MAX_INTERFACE; i++) {
-		priv = ctx->adapter->priv[i];
-		if (priv && priv->ndev && netif_running(priv->ndev) &&
-		    netif_device_present(priv->ndev))
-			esp_tx_resume(priv);
-	}
+	esp_tx_resume_all(ctx->adapter);
 }
 
 static void esp_usb_wifi_pause_locked(struct esp_usb_context *ctx, u8 if_type)
 {
-	struct esp_wifi_device *priv;
-	u8 i;
-
 	if ((if_type != ESP_STA_IF && if_type != ESP_AP_IF) ||
 	    ctx->wifi_tx_paused || !esp_data_session_ready(ctx->adapter) ||
 	    esp_usb_tx_queue_len(ctx) < ESP_USB_WIFI_PAUSE_DEPTH)
 		return;
 	ctx->wifi_tx_paused = true;
-	for (i = 0; i < ESP_MAX_INTERFACE; i++) {
-		priv = ctx->adapter->priv[i];
-		if (priv && priv->ndev && netif_running(priv->ndev) &&
-		    netif_device_present(priv->ndev))
-			esp_tx_pause(priv);
-	}
+	esp_tx_pause_all(ctx->adapter);
 }
 
 static void esp_usb_release_tx_frames(struct esp_usb_tx_ctx *tx)

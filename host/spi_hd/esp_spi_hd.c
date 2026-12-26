@@ -1523,20 +1523,13 @@ static void spihd_resume_tx_locked(struct esp_spi_hd_context *ctx)
 {
 	struct esp_adapter *adapter = ctx->adapter;
 	u8 paused = ctx->tx_paused;
-	u8 n;
 
 	if (!paused || atomic_read(&ctx->tx_pending) >= SPIHD_TX_RESUME_THRESHOLD ||
 	    !spihd_tx_allowed(ctx))
 		return;
 	WRITE_ONCE(ctx->tx_paused, 0);
 	if (paused & SPIHD_TX_PAUSE_WIFI) {
-		for (n = 0; n < ESP_MAX_INTERFACE; n++) {
-			struct esp_wifi_device *priv = adapter->priv[n];
-
-			if (priv && priv->ndev && netif_running(priv->ndev) &&
-			    netif_device_present(priv->ndev))
-				esp_tx_resume(priv);
-		}
+		esp_tx_resume_all(adapter);
 	}
 #if TEST_RAW_TP
 	if (paused & SPIHD_TX_PAUSE_RAW)
@@ -1802,17 +1795,9 @@ static struct sk_buff *spihd_read_packet(struct esp_adapter *adapter)
 /* Called with state_lock held; resume uses the same lock. */
 static void spihd_pause_tx(struct esp_spi_hd_context *ctx, u8 if_type)
 {
-	u8 n;
-
 	if (if_type == ESP_STA_IF || if_type == ESP_AP_IF) {
 		WRITE_ONCE(ctx->tx_paused, ctx->tx_paused | SPIHD_TX_PAUSE_WIFI);
-		for (n = 0; n < ESP_MAX_INTERFACE; n++) {
-			struct esp_wifi_device *priv = ctx->adapter->priv[n];
-
-			if (priv && priv->ndev && netif_running(priv->ndev) &&
-			    netif_device_present(priv->ndev))
-				esp_tx_pause(priv);
-		}
+		esp_tx_pause_all(ctx->adapter);
 	}
 #if TEST_RAW_TP
 	if (if_type == ESP_TEST_IF) {

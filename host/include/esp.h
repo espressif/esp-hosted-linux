@@ -8,6 +8,7 @@
 #ifndef __esp__h_
 #define __esp__h_
 
+#include <linux/version.h>
 #include <linux/workqueue.h>
 #include <linux/wait.h>
 #include <linux/interrupt.h>
@@ -32,10 +33,7 @@
 #define ESP_LINK_DOWN           0
 #define ESP_LINK_UP             1
 
-#define ESP_MAX_INTERFACE       1
-//#define ESP_MAX_INTERFACE       2
-#define ESP_STA_NW_IF           0
-#define ESP_AP_NW_IF            1
+#define ESP_MAX_INTERFACE       2
 
 enum context_state {
 	ESP_CONTEXT_DISABLED = 0,
@@ -97,6 +95,7 @@ enum adapter_flags_e {
 	ESP_FW_RESTART_NEEDED,      /* pending dispatch or reset not yet acknowledged */
 	ESP_FW_RECOVERY_EXHAUSTED,  /* terminal: no more automatic reboot after retry cap */
 	ESP_DUPLICATE_IDENTITY,     /* losing physical binding must not reset peer */
+	ESP_IFACES_REMOVING,        /* WLAN netdev teardown owns priv[]: cfg80211 add/del/change_iface refuse */
 };
 
 #define ESP_FW_RECOVERY_QUIET_MS        500
@@ -212,8 +211,21 @@ struct esp_adapter {
 	/* ESP_IF_TX_CAP_* of the bound endpoint, written by the backend. */
 	u32                     tx_caps;
 
-	/* Private for each interface */
-	struct esp_wifi_device  *priv[ESP_MAX_INTERFACE];
+	/* Private for each interface. Writers hold RTNL (and, from 5.12, the
+	 * wiphy lock), or run in card removal with ESP_IFACES_REMOVING set.
+	 * They publish with rcu_assign_pointer() and unpublish before freeing
+	 * the netdev. Read with one of three accessors, see their comment:
+	 * rcu_dereference() under rcu_read_lock(), esp_priv_slot_locked(), or
+	 * esp_priv_slot_worker(). */
+	struct esp_wifi_device __rcu *priv[ESP_MAX_INTERFACE];
+	/* WLAN netdevs present when a firmware restart removed them, so the
+	 * restart can recreate the same set. Written and read by the restart
+	 * path only (esp_remove_card() and esp_add_card()). */
+	struct {
+		bool	used;
+		u8	if_type;
+		char	name[IFNAMSIZ];
+	} saved_ifaces[ESP_MAX_INTERFACE];
 	struct hci_dev          *hcidev;
 	struct esp_monitor_device *monitor;
 	bool                    monitor_present;
@@ -302,6 +314,39 @@ struct esp_adapter {
 	u32                     tx_aggr_size;
 };
 
+/* True while nothing can change adapter->priv[] under the caller: RTNL is
+ * held, or the wiphy lock is (cfg80211 calls add/del/change_iface with both,
+ * and esp_publish_network_ifaces() takes both), or the card is being
+ * removed (ESP_IFACES_REMOVING fences the cfg80211 writers off). */
+static inline bool esp_priv_slots_stable(struct esp_adapter *adapter)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 12, 0)
+	if (adapter->wiphy && lockdep_is_held(&adapter->wiphy->mtx))
+		return true;
+#endif
+	return lockdep_rtnl_is_held() ||
+	       test_bit(ESP_IFACES_REMOVING, &adapter->state_flags);
+}
+
+/* Readers of one priv[] slot. Pick by the caller's context:
+ *  - rcu_dereference() inside rcu_read_lock(): code that may run while an
+ *    interface is deleted and cannot sleep (TX wake). The deleter waits with
+ *    synchronize_rcu().
+ *  - esp_priv_slot_locked(): the caller holds RTNL or the wiphy lock, or is
+ *    card removal. Checked by PROVE_RCU through esp_priv_slots_stable().
+ *  - esp_priv_slot_worker(): the RX worker, event worker and control
+ *    workers. They hold no lock and can sleep, so neither of the above
+ *    applies. The deleter unpublishes the slot and then waits for them
+ *    (flush_workqueue() for RX, flush_work() for the reg and multicast
+ *    workers, cancel on removal). A worker that fetches the pointer before
+ *    the unpublish is therefore finished before the netdev is freed. Not
+ *    checked by PROVE_RCU, so use it nowhere else. */
+#define esp_priv_slot_locked(adapter, i)				\
+	rcu_dereference_protected((adapter)->priv[i],			\
+				  esp_priv_slots_stable(adapter))
+#define esp_priv_slot_worker(adapter, i)				\
+	rcu_dereference_raw((adapter)->priv[i])
+
 /* Call with fw_recovery_lock held; a reset callback must not adopt a
  * newer attempt simply because it ran late.
  */
@@ -371,6 +416,13 @@ struct esp_monitor_device {
 	struct net_device       *ndev;
 	struct esp_adapter      *adapter;
 };
+
+/* CSA events are delivered from a wiphy_work, which runs with the wiphy lock
+ * held. Below 6.7 the cfg80211 notifiers also need wdev->mtx, so the older
+ * kernels keep a delayed work that trylocks both. */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 7, 0)
+#define ESP_CSA_WIPHY_WORK
+#endif
 
 struct esp_wifi_device {
 	struct wireless_dev     wdev;
@@ -448,6 +500,35 @@ struct esp_wifi_device {
 	bool                    auth_awaiting_mlme;
 	bool                    disconnect_awaiting_mlme;
 	bool                    assoc_mlme_notified;
+	/* cfg80211 holds priv->bss for an accepted .assoc until the response
+	 * is reported; set while that hold is outstanding. */
+	bool			assoc_bss_held;
+	u8                      channel;
+#ifdef ESP_CSA_WIPHY_WORK
+	struct wiphy_work       csa_work;
+#else
+	struct delayed_work     csa_work;
+#endif
+	struct cfg80211_chan_def csa_chandef;
+	/* Firmware CSA events in arrival order, delivered by csa_work.
+	 * Protected by bss_lock. */
+	struct list_head        csa_events;
+	unsigned int            csa_events_len;
+	/* "started" was announced to cfg80211 and no completion has arrived. */
+	bool                    csa_started_notified;
+};
+
+/* More queued CSA events than this means the worker is not running. */
+#define ESP_CSA_EVENTS_MAX	16
+
+/* One CSA event from the firmware, queued for csa_work. */
+struct esp_csa_event {
+	struct list_head        list;
+	u8                      state;	/* ESP_CSA_EVENT_* */
+	u8                      count;
+	/* STARTED: the target. COMPLETE: where the AP is now.
+	 * CANCELLED: where the AP stayed. */
+	struct cfg80211_chan_def chandef;
 };
 
 /* A kernel without CONFIG_GRO_CELLS does not have these functions. */
@@ -481,4 +562,10 @@ struct esp_skb_cb {
 	u32                         cmd_generation;
 	u32                         boot_reset_epoch;
 };
+
+#ifdef ESP_CSA_WIPHY_WORK
+void esp_csa_work_handler(struct wiphy *wiphy, struct wiphy_work *work);
+#else
+void esp_csa_work_handler(struct work_struct *work);
+#endif
 #endif

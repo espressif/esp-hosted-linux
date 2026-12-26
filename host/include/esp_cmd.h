@@ -28,11 +28,18 @@ int esp_commands_teardown(struct esp_adapter *adapter);
 void esp_cmd_abort_waiters(struct esp_adapter *adapter);
 void esp_mlme_init(struct esp_wifi_device *priv);
 void esp_mlme_cancel(struct esp_wifi_device *priv);
+void esp_mlme_timeout_clear_waits(struct esp_wifi_device *priv);
+void esp_mlme_timeout_disarm_if_idle(struct esp_wifi_device *priv);
+void esp_cancel_csa(struct esp_wifi_device *priv);
+void esp_csa_events_flush(struct esp_wifi_device *priv);
+struct esp_csa_event *esp_csa_event_pop(struct esp_wifi_device *priv);
 void esp_deliver_disconnect_from_skb(struct esp_wifi_device *priv,
 				    struct sk_buff *skb);
 int esp_cfg_cleanup(struct esp_adapter *adapter);
 int cmd_init_interface(struct esp_wifi_device *priv);
 int cmd_deinit_interface(struct esp_wifi_device *priv);
+int cmd_init_interface_role(struct esp_wifi_device *priv, u8 if_type);
+int cmd_deinit_interface_role(struct esp_wifi_device *priv, u8 if_type);
 int cmd_monitor_config(struct esp_adapter *adapter, bool enable, u8 channel);
 int process_cmd_resp(struct esp_adapter *adapter, struct sk_buff *skb);
 void esp_cmd_transport_failed(struct esp_adapter *adapter, uint8_t cmd_code,
@@ -40,6 +47,8 @@ void esp_cmd_transport_failed(struct esp_adapter *adapter, uint8_t cmd_code,
 void esp_cmd_transport_failed_generation(struct esp_adapter *adapter,
 		u8 cmd_code, u16 cmd_seq, int error, u32 generation);
 void esp_wifi_put_bss(struct esp_wifi_device *priv);
+void esp_wifi_clear_auth_pending(struct esp_wifi_device *priv);
+void esp_wifi_clear_assoc_pending(struct esp_wifi_device *priv);
 int cmd_scan_request(struct esp_wifi_device *priv,
 		struct cfg80211_scan_request *request);
 int cmd_get_mac(struct esp_wifi_device *priv);

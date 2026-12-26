@@ -211,15 +211,13 @@ int esp_deinit_bt(struct esp_adapter *adapter)
 {
 	struct hci_dev *hdev = NULL;
 
-	if (!adapter || !adapter->hcidev)
+	if (!adapter)
 		return 0;
 
-	hdev = adapter->hcidev;
-	/* Withdraw RX visibility first, then drain any adapter RX work that
-	 * may have snapshotted hdev before this deactivation. Runtime BT disable
-	 * does not necessarily pass through esp_remove_card(), so the ordinary
-	 * physical-unbind RX flush cannot be the only lifetime barrier. */
-	WRITE_ONCE(adapter->hcidev, NULL);
+	/* Withdraw RX visibility atomically, then drain RX work that may hold hdev. */
+	hdev = xchg(&adapter->hcidev, NULL);
+	if (!hdev)
+		return 0;
 	if (adapter->if_rx_workqueue)
 		flush_workqueue(adapter->if_rx_workqueue);
 

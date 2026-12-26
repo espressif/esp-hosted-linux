@@ -35,6 +35,7 @@ SDIO_DTBOS := overlays/esp32-sdio-pwrseq.dtbo
 # AP/debug feature defines belong in ccflags-y so every supported kbuild
 # version receives them consistently.
 CONFIG_DEBUG_LOGS ?= y
+# AP mode is opt-in: build with CONFIG_AP_SUPPORT=y (rpi_init.sh: ap_support).
 ifeq ($(CONFIG_AP_SUPPORT), y)
     ccflags-y += -DCONFIG_AP_MODE
 endif

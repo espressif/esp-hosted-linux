@@ -739,6 +739,7 @@ static int esp_sdio_quiesce_for_fw_reset(struct esp_adapter *adapter)
 	sdio_purge_tx_queues(context);
 	skb_queue_purge(&context->rx_q);
 	atomic_set(&context->tx_pending, 0);
+	esp_tx_resume_all(context->adapter);
 	context->buf_available = 0;
 	cancel_delayed_work_sync(&context->rx_len_retry_work);
 	if (adapter->if_rx_workqueue)
@@ -1533,6 +1534,8 @@ static void esp_sdio_flush_if_traffic(struct esp_adapter *adapter, u8 if_type)
 		esp_queue_extract_if(&context->tx_q[prio], &free_q, if_type,
 				     &context->tx_pending,
 				     &context->queue_items[prio]);
+	if (atomic_read(&context->tx_pending) < TX_RESUME_THRESHOLD)
+		esp_tx_resume_all(context->adapter);
 
 	{
 		u32 stateful_bit = if_type == ESP_HCI_IF ? ESP_SDIO_STATEFUL_HCI :
@@ -1909,6 +1912,11 @@ static int write_packet(struct esp_adapter *adapter, struct sk_buff *skb)
 	     payload_header->if_type == ESP_AP_IF) &&
 	    cb->priv && (atomic_read(&context->tx_pending) >= TX_MAX_PENDING_COUNT)) {
 		esp_tx_pause(cb->priv);
+		/* The TX thread may have drained the queue before the pause:
+		 * nothing would wake it then. */
+		smp_mb();
+		if (atomic_read(&context->tx_pending) < TX_RESUME_THRESHOLD)
+			esp_tx_resume(cb->priv);
 		H2E_HOST_STATS_INC(context->h2e_host_drop_queue_full);
 		dev_kfree_skb(skb);
 		return -EBUSY;
@@ -2053,7 +2061,6 @@ static int tx_process(void *data)
 	struct sk_buff *rcp_commit_skb = NULL;
 	struct esp_adapter *adapter = (struct esp_adapter *) data;
 	struct esp_sdio_context *context = NULL;
-	struct esp_skb_cb *cb = NULL;
 	struct esp_payload_header *payload_header = NULL;
 	u8 *aggr_buf = NULL;
 	u32 aggr_len = 0;
@@ -2208,6 +2215,8 @@ static int tx_process(void *data)
 					dev_kfree_skb(tx_skb);
 					tx_skb = NULL;
 				}
+				if (atomic_read(&context->tx_pending) < TX_RESUME_THRESHOLD)
+					esp_tx_resume_all(context->adapter);
 				continue;
 			}
 			frame_len = esp_wire_le16_to_cpu(payload_header->offset) +
@@ -2229,6 +2238,8 @@ static int tx_process(void *data)
 					dev_kfree_skb(tx_skb);
 					tx_skb = NULL;
 				}
+				if (atomic_read(&context->tx_pending) < TX_RESUME_THRESHOLD)
+					esp_tx_resume_all(context->adapter);
 				continue;
 			}
 			len_to_send = (frame_len + 3) & ~3;
@@ -2271,6 +2282,10 @@ static int tx_process(void *data)
 
 			if (atomic_read(&context->tx_pending))
 				atomic_dec(&context->tx_pending);
+			/* Resume netdev traffic for any packet, and for every interface:
+			 * the pending count is shared between them. */
+			if (atomic_read(&context->tx_pending) < TX_RESUME_THRESHOLD)
+				esp_tx_resume_all(context->adapter);
 			if (esp_tx_get_cmd_info(tx_skb, &aggr_cmd_code, &aggr_cmd_seq)) {
 				aggr_cmd_generation = ((struct esp_skb_cb *)tx_skb->cb)->cmd_generation;
 				if (!sdio_cmd_is_current(adapter, aggr_cmd_code,
@@ -2284,14 +2299,6 @@ static int tx_process(void *data)
 				aggr_has_cmd = true;
 			}
 
-			/* Resume ordinary netdev traffic independently from the raw test
-			 * producer; raw throughput packets intentionally have no priv. */
-			cb = (struct esp_skb_cb *)tx_skb->cb;
-			if ((payload_header->if_type == ESP_STA_IF ||
-			     payload_header->if_type == ESP_AP_IF) &&
-			    cb->priv &&
-			    atomic_read(&context->tx_pending) < TX_RESUME_THRESHOLD)
-				esp_tx_resume(cb->priv);
 #if TEST_RAW_TP
 			if ((esp_sdio_raw_tp_mode(context) & ESP_TEST_RAW_TP_HOST_TO_ESP) &&
 			    atomic_read(&context->tx_pending) < TX_RESUME_THRESHOLD)
