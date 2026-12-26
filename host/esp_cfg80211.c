@@ -1815,9 +1815,17 @@ static int esp_cfg80211_del_key(struct wiphy *wiphy, struct wireless_dev *wdev,
 #else
 static int esp_cfg80211_del_key(struct wiphy *wiphy, struct net_device *dev,
 #endif
-				INT_LINK_ID u8 key_index, bool pairwise,
+				INT_LINK_ID u8 key_index,
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0))
+				enum nl80211_key_type type,
+#else
+				bool pairwise,
+#endif
 				const u8 *mac_addr)
 {
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0))
+	bool pairwise = type == NL80211_KEYTYPE_PAIRWISE;
+#endif
 	struct esp_wifi_device *priv = NULL;
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0))
@@ -1841,9 +1849,17 @@ static int esp_cfg80211_del_key(struct wiphy *wiphy, struct net_device *dev,
 
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0))
 static int esp_cfg80211_add_key(struct wiphy *wiphy, struct wireless_dev *wdev,
-				INT_LINK_ID u8 key_index, bool pairwise,
+				INT_LINK_ID u8 key_index,
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0))
+				enum nl80211_key_type type,
+#else
+				bool pairwise,
+#endif
 				const u8 *mac_addr, struct key_params *params)
 {
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0))
+	bool pairwise = type == NL80211_KEYTYPE_PAIRWISE;
+#endif
 	struct net_device *dev = wdev->netdev;
 #else
 static int esp_cfg80211_add_key(struct wiphy *wiphy, struct net_device *dev,
@@ -1868,7 +1884,9 @@ static int esp_cfg80211_add_key(struct wiphy *wiphy, struct net_device *dev,
 	esp_dbg("\n");
 
 	if (params->key_len == 0) {
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0))
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0))
+		return esp_cfg80211_del_key(wiphy, wdev, ZERO_LINK_ID key_index, type, mac_addr);
+#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0))
 		return esp_cfg80211_del_key(wiphy, wdev, ZERO_LINK_ID key_index, pairwise, mac_addr);
 #else
 		return esp_cfg80211_del_key(wiphy, dev, ZERO_LINK_ID key_index, pairwise, mac_addr);
