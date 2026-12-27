@@ -3164,6 +3164,8 @@ int process_reg_get(uint8_t if_type, uint8_t *payload, uint16_t payload_len)
 
     if (ret != ESP_OK)
         return send_command_resp(if_type, CMD_GET_REG_DOMAIN, CMD_RESPONSE_FAIL, NULL, 0);
+    if (country_code[0] == '0' && country_code[1] == '1')
+        country_code[1] = '0';
     return send_command_resp(if_type, CMD_GET_REG_DOMAIN,
                              CMD_RESPONSE_SUCCESS,
                              (uint8_t *)country_code,
