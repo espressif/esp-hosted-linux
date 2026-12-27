@@ -53,7 +53,7 @@ int esp_init_interface_layer(u32 speed)
 	int ret;
 
 #ifdef ESP_BUILD_SPI
-	esp_spi_fd_set_default_clock(spi_clockspeed ? spi_clockspeed : speed);
+	esp_spi_duplex_set_default_clock(spi_clockspeed ? spi_clockspeed : speed);
 	esp_spi_hd_set_default_clock(spi_hd_clockspeed ? spi_hd_clockspeed : speed);
 #endif
 	for (i = 0; i < ARRAY_SIZE(transport_drivers); i++) {

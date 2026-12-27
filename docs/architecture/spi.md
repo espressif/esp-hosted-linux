@@ -4,6 +4,8 @@ ESP-Hosted-Linux uses full-duplex SPI plus two required ESP-to-host GPIOs to coo
 
 For half-duplex SPI with quad data lines, see [SPI-HD/QSPI](spi-hd.md). Both use `make target=spi` and `esp32_spi.ko`: the existing Device Tree compatible selects the full-duplex or half-duplex engine at probe. The firmware transport must match the board configuration.
 
+`host/spi/esp_spi.c` makes this choice. The full-duplex protocol is in `host/spi/esp_spi_duplex.c`, half duplex in `host/spi_hd/`.
+
 ## Signals
 
 Along with MOSI, MISO, SCLK, chip select, reset, and ground, ESP-Hosted SPI requires:

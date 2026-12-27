@@ -135,7 +135,7 @@ class SourceContractTests(unittest.TestCase):
     def test_production_guard_used_by_all_four_backends(self):
         for target, path in {
             "sdio": "host/sdio/esp_sdio.c",
-            "spi": "host/spi/esp_spi.c",
+            "spi": "host/spi/esp_spi_duplex.c",
             "usb": "host/usb/esp_usb.c",
             "spi_hd": "host/spi_hd/esp_spi_hd.c",
         }.items():

@@ -109,9 +109,9 @@ static void remove_engine(struct spi_device *spi, unsigned int engine)
     spi->engine = 0;
     spi->removes++;
 }
-static int esp_spi_fd_probe(struct spi_device *spi) { return probe_engine(spi, 1); }
+static int esp_spi_duplex_probe(struct spi_device *spi) { return probe_engine(spi, 1); }
 static int esp_spi_hd_probe(struct spi_device *spi) { return probe_engine(spi, 2); }
-static void esp_spi_fd_remove(struct spi_device *spi) { remove_engine(spi, 1); }
+static void esp_spi_duplex_remove(struct spi_device *spi) { remove_engine(spi, 1); }
 static void esp_spi_hd_remove(struct spi_device *spi) { remove_engine(spi, 2); }
 
 #include "multi_adapter_extracted.h"

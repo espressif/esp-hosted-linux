@@ -28,7 +28,7 @@ class SpiPackTests(unittest.TestCase):
             ("spi_pack_end", "size_t"),
             ("queue_next_transaction", "void"),
         ))
-        host = extract("host/spi/esp_spi.c", (
+        host = extract("host/spi/esp_spi_duplex.c", (
             ("esp_spi_pack_type", "inline bool"),
             ("spi_is_dummy_rx", "bool"),
             ("esp_spi_rx_end", "bool"),
@@ -58,7 +58,7 @@ class SpiPackTests(unittest.TestCase):
             self.assertIn("SPI packed transaction sizes: PASS", result.stdout)
 
     def test_host_clocks_the_longer_side(self):
-        source = (ROOT / "host/spi/esp_spi.c").read_text()
+        source = (ROOT / "host/spi/esp_spi_duplex.c").read_text()
         work = extract_typed_function(source, "esp_spi_transact", "void")
         self.assertIn("max_t(u32, ALIGN(copy_len, 4),\n"
                       "\t\t\t\t       tx_only ? 0 : idle_slot ?\n"

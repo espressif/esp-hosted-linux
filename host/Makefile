@@ -57,7 +57,7 @@ endif
 ifneq ($(filter spi hosted,$(target)),)
     ccflags-y += -DESP_BUILD_SPI -DESP_BUILD_SPI_HD
     ccflags-y += -I$(src)/spi -I$(src)/spi_hd
-    module_objects += spi/esp_spi_driver.o spi/esp_spi.o spi_hd/esp_spi_hd.o
+    module_objects += spi/esp_spi.o spi/esp_spi_duplex.o spi_hd/esp_spi_hd.o
 endif
 
 ifneq ($(filter usb hosted,$(target)),)

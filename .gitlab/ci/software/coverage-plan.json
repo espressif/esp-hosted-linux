@@ -19,7 +19,7 @@
       ]
     },
     "spi": {
-      "source": "host/spi/esp_spi.c",
+      "source": "host/spi/esp_spi_duplex.c",
       "build": "esp32_spi.ko",
       "planned": [
         "gpio_handshake",

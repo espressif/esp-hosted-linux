@@ -10,7 +10,7 @@ from run_usb_parser import extract_function, extract_typed_function
 
 class SpiParserExtractionTests(unittest.TestCase):
     def test_real_spi_parser_and_stateful_paths_extracted(self):
-        source = (ROOT / "host/spi/esp_spi.c").read_text()
+        source = (ROOT / "host/spi/esp_spi_duplex.c").read_text()
         functions = {x: extract_function(source, x) for x in
                      ("esp_spi_bootstrap_frame_valid",
                       "spi_is_dummy_rx",
@@ -142,7 +142,7 @@ class SpiParserExtractionTests(unittest.TestCase):
         )
 
     def test_fd_spi_clock_changes_reach_setup_only_controllers(self):
-        source = (ROOT / "host/spi/esp_spi.c").read_text()
+        source = (ROOT / "host/spi/esp_spi_duplex.c").read_text()
         sync = extract_typed_function(source, "esp_spi_sync_clock", "void")
         self.assertIn("hz == context->setup_hz", sync)
         self.assertIn("spi_setup(spi)", sync)
@@ -159,12 +159,12 @@ class SpiParserExtractionTests(unittest.TestCase):
         for name in ("adjust_spi_clock", "esp_spi_restore_startup_clock"):
             with self.subTest(function=name):
                 self.assertNotIn("spi_setup(", extract_typed_function(source, name, "void"))
-        probe = source[source.index("\nint esp_spi_fd_probe("):]
+        probe = source[source.index("\nint esp_spi_duplex_probe("):]
         self.assertLess(probe.index("status = spi_setup(spi);"),
                         probe.index("context->setup_hz = spi->max_speed_hz;"))
 
     def test_fd_spi_handshake_credit_is_per_binding(self):
-        source = (ROOT / "host/spi/esp_spi.c").read_text()
+        source = (ROOT / "host/spi/esp_spi_duplex.c").read_text()
         work = extract_typed_function(source, "esp_spi_transact", "void")
         bootstrap = extract_typed_function(source, "esp_spi_bootstrap_check_boot", "int")
         for fn, consume in (
@@ -176,10 +176,10 @@ class SpiParserExtractionTests(unittest.TestCase):
             self.assertLess(fn.index(consume), fn.index("spi_sync_transfer("))
         self.assertLess(work.index("esp_spi_next_slot_ready("), work.index("esp_priority_dequeue("))
         self.assertIn("consumed_handshake_generation",
-                      (ROOT / "host/spi/esp_spi.h").read_text())
+                      (ROOT / "host/spi/esp_spi_duplex.h").read_text())
 
     def test_spi_clocks_only_what_it_sends_when_nothing_is_received(self):
-        source = (ROOT / "host/spi/esp_spi.c").read_text()
+        source = (ROOT / "host/spi/esp_spi_duplex.c").read_text()
         work = extract_typed_function(source, "esp_spi_transact", "void")
         # DATA_READY means "this slot carries data" only once HANDSHAKE is up.
         self.assertLess(work.index('"handshake", &trans_ready'),

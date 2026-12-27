@@ -14,7 +14,7 @@ from run_usb_parser import extract_typed_function
 
 class SpiWakeupTests(unittest.TestCase):
     def test_worker_wakeups(self):
-        source = (ROOT / "host/spi/esp_spi.c").read_text()
+        source = (ROOT / "host/spi/esp_spi_duplex.c").read_text()
         functions = [extract_typed_function(source, name, kind) for name, kind in (
             ("esp_spi_task_tx_only", "bool"),
             ("esp_spi_wake", "void"),

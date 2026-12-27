@@ -4,8 +4,8 @@
  *
  */
 
-#ifndef _ESP_SPI_H_
-#define _ESP_SPI_H_
+#ifndef _ESP_SPI_DUPLEX_H_
+#define _ESP_SPI_DUPLEX_H_
 
 #include "esp.h"
 #include <linux/mutex.h>

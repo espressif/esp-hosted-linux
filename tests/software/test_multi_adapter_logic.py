@@ -31,7 +31,7 @@ class MultiAdapterLogicTests(unittest.TestCase):
         boot = (host / "esp_boot.c").read_text()
         cmd = (host / "esp_cmd.c").read_text()
         main = (host / "main.c").read_text()
-        spi_frontend = (host / "spi/esp_spi_driver.c").read_text()
+        spi_frontend = (host / "spi/esp_spi.c").read_text()
         spi_hd = (host / "spi_hd/esp_spi_hd.c").read_text()
         definitions = [
             definition(adapter, r"^enum context_state"),

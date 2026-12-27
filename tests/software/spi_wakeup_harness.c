@@ -1,5 +1,5 @@
 /* When the host SPI driver wakes its worker: the production functions,
- * inserted from host/spi/esp_spi.c, against stub queues, GPIOs and work. */
+ * inserted from host/spi/esp_spi_duplex.c, against stub queues, GPIOs and work. */
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>

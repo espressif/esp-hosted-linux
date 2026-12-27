@@ -8,10 +8,10 @@
 int esp_spi_init_interface_layer(u32 speed);
 void esp_spi_deinit_interface_layer(void);
 struct spi_device;
-void esp_spi_fd_set_default_clock(u32 speed);
+void esp_spi_duplex_set_default_clock(u32 speed);
 void esp_spi_hd_set_default_clock(u32 speed);
-int esp_spi_fd_probe(struct spi_device *spi);
-void esp_spi_fd_remove(struct spi_device *spi);
+int esp_spi_duplex_probe(struct spi_device *spi);
+void esp_spi_duplex_remove(struct spi_device *spi);
 int esp_spi_hd_probe(struct spi_device *spi);
 void esp_spi_hd_remove(struct spi_device *spi);
 #endif

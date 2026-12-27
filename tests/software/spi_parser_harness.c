@@ -1,5 +1,5 @@
 /* Actual ESP-Hosted standard SPI command/stateful/dummy functions inserted
- * from host/spi/esp_spi.c. No I/O, GPIO, controller or DMA simulation here.
+ * from host/spi/esp_spi_duplex.c. No I/O, GPIO, controller or DMA simulation here.
  */
 #include <assert.h>
 #include <errno.h>

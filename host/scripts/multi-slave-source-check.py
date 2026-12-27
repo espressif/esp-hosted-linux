@@ -19,8 +19,8 @@ FILES = {
     "ota": "esp_ota.c",
     "dispatch": "esp_transport.c",
     "make": "Makefile",
-    "spi": "spi/esp_spi.c",
-    "spi_frontend": "spi/esp_spi_driver.c",
+    "spi": "spi/esp_spi_duplex.c",
+    "spi_frontend": "spi/esp_spi.c",
     "sdio": "sdio/esp_sdio.c",
     "usb": "usb/esp_usb.c",
     "spi_hd": "spi_hd/esp_spi_hd.c",
@@ -135,10 +135,10 @@ def main() -> int:
             "ESP_BUILD_SPI_HD" in make and
             "esp_spi_init_interface_layer" in src["dispatch"] and
             "esp_spi_hd_set_default_clock" in src["dispatch"] and
-            "spi/esp_spi_driver.o" in make and
+            "spi/esp_spi_duplex.o" in make and
             src["spi_frontend"].count("spi_register_driver(") == 1 and
             all("spi_register_driver(" not in src[name] for name in ("spi", "spi_hd")) and
-            "esp_spi_fd_probe" in src["spi_frontend"] and
+            "esp_spi_duplex_probe" in src["spi_frontend"] and
             "esp_spi_hd_probe" in src["spi_frontend"] and
             ".chipset_mask = ESP_SPI_HD_CHIPSET_MASK" in src["spi_hd"] and
             ".adjust_clock = esp_spi_hd_adjust_clock" in src["spi_hd"] and
@@ -419,7 +419,7 @@ def main() -> int:
                     f"missing backend target {symbol}", errors)
             require("header", f"{symbol}(" in src["backends"],
                     f"declaration missing for {symbol}", errors)
-    for name, prefix in (("spi", "esp_spi_fd"), ("spi_hd", "esp_spi_hd")):
+    for name, prefix in (("spi", "esp_spi_duplex"), ("spi_hd", "esp_spi_hd")):
         for suffix in ("probe", "remove", "set_default_clock"):
             symbol = f"{prefix}_{suffix}"
             require(name, has_definition(src[name], symbol) and

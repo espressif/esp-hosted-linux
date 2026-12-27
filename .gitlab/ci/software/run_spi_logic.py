@@ -9,7 +9,7 @@ import sys
 from run_usb_parser import extract_function, extract_typed_function
 
 ROOT = Path(__file__).resolve().parents[3]
-SOURCE = ROOT / "host/spi/esp_spi.c"
+SOURCE = ROOT / "host/spi/esp_spi_duplex.c"
 FW_SOURCE = ROOT / "esp/esp_driver/network_adapter/main/spi_slave_api.c"
 HARNESS = ROOT / "tests/software/spi_parser_harness.c"
 FUNCTIONS = ("esp_spi_bootstrap_frame_valid",
