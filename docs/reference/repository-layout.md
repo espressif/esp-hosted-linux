@@ -13,7 +13,7 @@ ESP firmware and the Linux host driver live at repository root:
 ├── host/                         Linux host driver
 │   ├── include/                  Common host headers
 │   ├── sdio/                     SDIO transport implementation
-│   ├── spi/                      SPI and SPI-HD/QSPI transport implementation
+│   ├── spi/                      SPI, SPI-HD/QSPI and card SPI transport implementation
 │   ├── usb/                      USB transport implementation
 │   ├── rpi_init.sh               Optional Raspberry Pi reference helper
 │   └── Makefile                  Out-of-tree kernel-module build

@@ -2,14 +2,20 @@
 /*
  * The SPI driver. The Device Tree selects the protocol on the bus:
  *
- *   "espressif,esp32-spi"     full duplex, the default of the overlays
- *   "espressif,esp32-spi-hd"  half duplex, with one, two or four data lines
+ *   "espressif,esp32-spi"       full duplex, the default of the overlays
+ *   "espressif,esp32-spi-hd"    half duplex, with one, two or four data lines
+ *   "espressif,esp32-spi-card"  SDIO over the SPI wires, for the firmware for SDIO
  */
 #include <linux/module.h>
 #include <linux/of_device.h>
 #include <linux/spi/spi.h>
 #include <linux/version.h>
+#ifdef ESP_BUILD_SPI
 #include "esp_spi_common.h"
+#endif
+#ifdef ESP_BUILD_SPI_CARD
+#include "esp_spi_card.h"
+#endif
 #include "esp_transport_backend.h"
 
 struct esp_spi_kind {
@@ -17,6 +23,7 @@ struct esp_spi_kind {
 	void (*remove)(struct spi_device *spi);
 };
 
+#ifdef ESP_BUILD_SPI
 static unsigned int default_clockspeed;
 
 static unsigned int spi_clockspeed;
@@ -49,17 +56,35 @@ static const struct esp_spi_kind esp_spi_half_duplex = {
 	.probe = esp_spi_half_duplex_probe,
 	.remove = esp_spi_common_remove,
 };
+#endif
+
+#ifdef ESP_BUILD_SPI_CARD
+static const struct esp_spi_kind esp_spi_card = {
+	.probe = esp_spi_card_probe,
+	.remove = esp_spi_card_remove,
+};
+#endif
 
 static const struct of_device_id esp_spi_of_match[] = {
+#ifdef ESP_BUILD_SPI
 	{ .compatible = "espressif,esp32-spi", .data = &esp_spi_duplex },
 	{ .compatible = "espressif,esp32-spi-hd", .data = &esp_spi_half_duplex },
+#endif
+#ifdef ESP_BUILD_SPI_CARD
+	{ .compatible = "espressif,esp32-spi-card", .data = &esp_spi_card },
+#endif
 	{}
 };
 MODULE_DEVICE_TABLE(of, esp_spi_of_match);
 
 static const struct spi_device_id esp_spi_ids[] = {
+#ifdef ESP_BUILD_SPI
 	{ "esp32-spi", (kernel_ulong_t)&esp_spi_duplex },
 	{ "esp32-spi-hd", (kernel_ulong_t)&esp_spi_half_duplex },
+#endif
+#ifdef ESP_BUILD_SPI_CARD
+	{ "esp32-spi-card", (kernel_ulong_t)&esp_spi_card },
+#endif
 	{}
 };
 MODULE_DEVICE_TABLE(spi, esp_spi_ids);
@@ -97,7 +122,12 @@ static void esp_spi_remove(struct spi_device *spi)
 
 static struct spi_driver esp_spi_driver = {
 	.driver = {
+#ifdef ESP_BUILD_SPI
 		.name = "esp_spi",
+#else
+		/* The module for SDIO only, which may be next to the one for SPI */
+		.name = "esp_spi_card",
+#endif
 		.of_match_table = esp_spi_of_match,
 	},
 	.probe = esp_spi_probe,
@@ -107,7 +137,9 @@ static struct spi_driver esp_spi_driver = {
 
 int esp_spi_init_interface_layer(u32 speed)
 {
+#ifdef ESP_BUILD_SPI
 	default_clockspeed = speed;
+#endif
 	return spi_register_driver(&esp_spi_driver);
 }
 

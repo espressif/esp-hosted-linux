@@ -24,6 +24,8 @@ FILES = {
     "spi_frontend": "spi/esp_spi.c",
     "spi_duplex": "spi/esp_spi_duplex.c",
     "spi_half_duplex": "spi/esp_spi_half_duplex.c",
+    "spi_card": "spi/esp_spi_card.c",
+    "spi_card_host": "spi/esp_spi_card_host.c",
     "sdio": "sdio/esp_sdio.c",
     "usb": "usb/esp_usb.c",
     "stats": "esp_stats.c",
@@ -133,18 +135,19 @@ def main() -> int:
         require("Makefile", f"{name} hosted" in make,
                 f"{name} is not included by target=hosted", errors)
     # One driver selects the protocol, one file has everything around it.
-    protocols = ("spi_duplex", "spi_half_duplex")
+    protocols = ("spi_duplex", "spi_half_duplex", "spi_card")
     require("SPI",
             "esp_spi_init_interface_layer" in src["dispatch"] and
             all(f"spi/{name}.o" in make for name in
                 ("esp_spi", "esp_spi_common", "esp_spi_duplex",
-                 "esp_spi_half_duplex")) and
+                 "esp_spi_half_duplex", "esp_spi_card", "esp_spi_card_host")) and
             src["spi_frontend"].count("spi_register_driver(") == 1 and
-            all("spi_register_driver(" not in src[name] for name in ("spi",) + protocols) and
+            all("spi_register_driver(" not in src[name] for name in ("spi", "spi_card_host") + protocols) and
             all(f'"espressif,esp32-{name}", .data = &{kind}' in src["spi_frontend"]
                 for name, kind in (("spi", "esp_spi_duplex"),
-                                   ("spi-hd", "esp_spi_half_duplex"))),
-            "the Device Tree does not select one of two SPI protocols", errors)
+                                   ("spi-hd", "esp_spi_half_duplex"),
+                                   ("spi-card", "esp_spi_card"))),
+            "the Device Tree does not select one of three SPI protocols", errors)
     for name in protocols:
         for token in ("tx_q[", "rx_q[", "esp_priority_dequeue(", "esp_tx_pause_all(",
                       "esp_tx_resume_all(", "alloc_workqueue(", "kthread_", "INIT_WORK(",
@@ -417,10 +420,11 @@ def main() -> int:
             require("header", f"{symbol}(" in src["backends"],
                     f"declaration missing for {symbol}", errors)
     for suffix in ("probe", "remove"):
-        symbol = f"esp_spi_common_{suffix}"
-        require("spi", has_definition(src["spi"], symbol) and
-                symbol in src["spi_frontend"],
-                f"missing SPI entry {symbol}", errors)
+        for symbol, owner in ((f"esp_spi_common_{suffix}", "spi"),
+                              (f"esp_spi_card_{suffix}", "spi_card_host")):
+            require(owner, has_definition(src[owner], symbol) and
+                    symbol in src["spi_frontend"],
+                    f"missing SPI entry {symbol}", errors)
     policy = src["spi_common"] + src["spi_half_duplex"]
     for name, text in (("spi", policy), ("sdio", src["sdio"]), ("usb", src["usb"])):
         require(name, all(field in text for field in

@@ -106,7 +106,7 @@ make target=sdio \
   KERNEL=/path/to/kernel/build
 ```
 
-Choose `target=sdio`, `spi` or `usb` for a standalone transport, or `target=hosted` for the unified `esp_hosted.ko` supporting all four backends. Both FD and SPI-HD use `target=spi`; the device compatible selects the engine per binding. See [Multi-adapter operation](../guides/multi-adapter.md) for per-device discovery, controls and clock defaults. [Porting](../porting.md) covers bus, GPIO, pinctrl, and device-tree integration on another Linux platform.
+Choose `target=sdio`, `spi` or `usb` for a standalone transport, or `target=hosted` for the unified `esp_hosted.ko` supporting all of them. Both FD and SPI-HD use `target=spi`; the device compatible selects the protocol per binding. [Card SPI](../architecture/spi-card.md) uses `target=sdio`, like its firmware. See [Multi-adapter operation](../guides/multi-adapter.md) for per-device discovery, controls and clock defaults. [Porting](../porting.md) covers bus, GPIO, pinctrl, and device-tree integration on another Linux platform.
 
 ## 4. Load the Linux driver
 
@@ -117,6 +117,7 @@ Configure the selected controller and control GPIOs before inserting the module.
 | SDIO | `esp32_sdio.ko` | MMC/SDIO controller, pinctrl, MMC power sequence for EN reset |
 | SPI | `esp32_spi.ko` | `espressif,esp32-spi` Device Tree node, Handshake, Data Ready and EN |
 | SPI-HD/QSPI | `esp32_spi.ko` | `espressif,esp32-spi-hd` Device Tree node, Data Ready and EN |
+| Card SPI | `esp32_sdio.ko` | `espressif,esp32-spi-card` Device Tree node, DAT1 as interrupt and EN; firmware for SDIO |
 | USB | `esp32_usb.ko` | Standard USB enumeration; native OTG connection |
 
 From `host/`, load the common dependencies and the module for the selected transport:

@@ -120,6 +120,8 @@ static void esp_spi_common_remove(struct spi_device *spi)
     assert(spi->engine == 1 || spi->engine == 2);
     remove_engine(spi, spi->engine);
 }
+static int esp_spi_card_probe(struct spi_device *spi) { return probe_engine(spi, 3); }
+static void esp_spi_card_remove(struct spi_device *spi) { remove_engine(spi, 3); }
 #define module_param(...)
 #define MODULE_PARM_DESC(...)
 #define MODULE_DEVICE_TABLE(...)
@@ -153,11 +155,11 @@ static void test_arbitrary_mixed_bindings(void)
         if (c < 4) {
             struct spi_device *spi = &devices[i];
             /* Alternate DT match and SPI ID fallback for each class. */
-            spi->id = &esp_spi_ids[c % 2];
+            spi->id = &esp_spi_ids[c % 3];
             if ((i / CLASSES) % 2 == 0)
-                spi->dev.compatible = esp_spi_of_match[c % 2].compatible;
+                spi->dev.compatible = esp_spi_of_match[c % 3].compatible;
             assert(esp_spi_probe(spi) == 0);
-            assert(spi->engine == c % 2 + 1);
+            assert(spi->engine == c % 3 + 1);
         }
     }
     /* A failed extra probe must not affect already bound peers. */
@@ -186,7 +188,7 @@ static void test_arbitrary_mixed_bindings(void)
             assert(esp_transport_recovery_bound(&adapters[j], &contexts[j],
                 adapters[j].if_type, adapters[j].if_ops) == alive[j]);
             if (alive[j] && j % CLASSES < 4)
-                assert(devices[j].engine == j % CLASSES % 2 + 1);
+                assert(devices[j].engine == j % CLASSES % 3 + 1);
         }
     }
     for (unsigned int i = 0; i < TOTAL; i += 5) {

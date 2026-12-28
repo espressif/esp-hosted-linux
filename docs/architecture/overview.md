@@ -90,4 +90,4 @@ All four transports use the same packed 12-byte ESP-Hosted header before payload
 
 Multi-byte header fields are carried in little-endian wire order by current host and firmware code.
 
-[SDIO](sdio.md), [SPI](spi.md), [SPI-HD/QSPI](spi-hd.md) and [USB](usb.md) describe bus-specific framing and transfer behavior.
+[SDIO](sdio.md), [SPI](spi.md), [SPI-HD/QSPI](spi-hd.md), [card SPI](spi-card.md) and [USB](usb.md) describe bus-specific framing and transfer behavior.

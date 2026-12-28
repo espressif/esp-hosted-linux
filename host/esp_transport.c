@@ -27,7 +27,7 @@ struct esp_transport_driver {
 };
 
 static const struct esp_transport_driver transport_drivers[] = {
-#ifdef ESP_BUILD_SPI
+#if defined(ESP_BUILD_SPI) || defined(ESP_BUILD_SPI_CARD)
 	{ esp_spi_init_interface_layer, esp_spi_deinit_interface_layer, NULL },
 #endif
 #ifdef ESP_BUILD_SDIO

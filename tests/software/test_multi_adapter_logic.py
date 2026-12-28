@@ -61,6 +61,7 @@ class MultiAdapterLogicTests(unittest.TestCase):
             build = subprocess.run(compiler + [
                 "-std=c11", "-Wall", "-Wextra", "-Werror",
                 "-fsanitize=undefined", "-fno-sanitize-recover=all",
+                "-DESP_BUILD_SPI", "-DESP_BUILD_SPI_CARD",
                 "-I", str(temp), "-I", str(host / "include"),
                 str(ROOT / "tests/software/multi_adapter_harness.c"),
                 "-o", str(binary)

@@ -25,6 +25,7 @@ New to ESP-Hosted-Linux? Start with [Quick start](getting-started/quick-start.md
 - [SDIO transport](architecture/sdio.md) — function IDs, registers, counters, CMD53 flow, and bring-up order
 - [SPI transport](architecture/spi.md) — required sideband GPIOs, transfer flow, initial clocking, and chip-select timing
 - [SPI-HD/QSPI transport](architecture/spi-hd.md) — half-duplex transfers, quad lanes and host controller requirements
+- [Card SPI transport](architecture/spi-card.md) — the SDIO firmware over the wires of SPI
 - [USB transport](architecture/usb.md) — USB 2.0 High-Speed bulk interface, framing, preallocated URBs, and in-band reset recovery
 
 ## Reference and platform work

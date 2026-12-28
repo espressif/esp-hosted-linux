@@ -4,7 +4,7 @@
 
 #include "esp.h"
 
-#ifdef ESP_BUILD_SPI
+#if defined(ESP_BUILD_SPI) || defined(ESP_BUILD_SPI_CARD)
 int esp_spi_init_interface_layer(u32 speed);
 void esp_spi_deinit_interface_layer(void);
 #endif

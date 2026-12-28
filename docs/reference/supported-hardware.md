@@ -36,11 +36,12 @@ Wi-Fi is not part of this mask.
 | SDIO | CLK, CMD, DAT0–DAT3 | None; optional wakeup and firmware-ready | MMC/SDIO controller and required pull-ups |
 | SPI | CS, CLK, MOSI, MISO | Handshake, Data Ready | SPI controller and GPIO interrupts |
 | SPI-HD/QSPI | CS, CLK, D0–D3 | Data Ready | SPI controller and driver supporting the required half-duplex and quad phases |
+| Card SPI | CS, CLK, MOSI, MISO | DAT1 as interrupt | SPI controller, and the pull-ups for SDIO |
 | USB | D+, D− | None | USB host controller |
 
 Use [Hardware setup](../getting-started/hardware-setup.md) for ESP GPIO assignments, EN/reset, additional GPIOs and electrical requirements. Route the additional GPIOs on new hardware for future requirements.
 
-SPI-HD/QSPI is available on targets with SPI Slave-HD v2; controller and target qualification varies. The original ESP32 does not support this peripheral. USB runtime is available on ESP32-S3 (Full-Speed) and ESP32-S31 (High-Speed).
+SPI-HD/QSPI is available on targets with SPI Slave-HD v2; controller and target qualification varies. The original ESP32 does not support this peripheral. [Card SPI](../architecture/spi-card.md) is available on every target with SDIO and uses the SDIO firmware. USB runtime is available on ESP32-S3 (Full-Speed) and ESP32-S31 (High-Speed).
 
 ## Wi-Fi
 
