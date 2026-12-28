@@ -66,3 +66,11 @@ kernel and of cfg80211 and Bluetooth.
 
 The merge request pipeline then builds the driver in all images listed in
 `linux-images.yml`.
+
+## Which versions to keep
+
+Keep the long-term kernels that products use, also after kernel.org stops
+supporting them. Of the other releases, keep the newest one, and the one before
+it while kernel.org still supports it. A new release then replaces the one that
+is no longer supported: remove that version in the same places. Leave its image
+in the registry, because pipelines of older commits still use it.

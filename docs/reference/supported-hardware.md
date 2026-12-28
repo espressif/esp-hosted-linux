@@ -98,4 +98,4 @@ See [Host sleep](../guides/host-sleep.md).
 
 ## Kernel compatibility
 
-Host-driver source compatibility currently covers Linux 4.9 through 7.2. Kernel version alone does not guarantee platform support; the selected bus controller, GPIO/pinctrl integration, and required kernel subsystems must also be available.
+Host-driver source compatibility currently covers Linux 4.9 through 7.4. Kernel version alone does not guarantee platform support; the selected bus controller, GPIO/pinctrl integration, and required kernel subsystems must also be available.
