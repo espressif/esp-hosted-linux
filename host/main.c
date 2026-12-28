@@ -834,6 +834,12 @@ static int esp_radio_service_parse(const char *val, u8 *requested)
 		*requested = ESP_RADIO_SERVICE_ALL;
 	else
 		return -EINVAL;
+
+	if ((*requested & ESP_RADIO_SERVICE_BT) && !IS_REACHABLE(CONFIG_BT)) {
+		esp_err("radio_service=%s rejected: this kernel has no Bluetooth support (CONFIG_BT)\n",
+			esp_radio_service_name(*requested));
+		return -EOPNOTSUPP;
+	}
 	return 0;
 }
 
@@ -2163,6 +2169,8 @@ static void print_capabilities(struct esp_adapter *adapter, u32 cap)
 			esp_adapter_info(adapter, "\t   - BLE only\n");
 		else if (cap & ESP_BR_EDR_ONLY_SUPPORT)
 			esp_adapter_info(adapter, "\t   - BR EDR only\n");
+		if (!IS_REACHABLE(CONFIG_BT))
+			esp_adapter_info(adapter, "\t   - unused: this kernel has no Bluetooth support\n");
 	}
 }
 
@@ -2186,7 +2194,7 @@ static bool esp_bt_service_supported(struct esp_adapter *adapter)
 {
 	u32 capabilities;
 
-	if (!adapter)
+	if (!IS_REACHABLE(CONFIG_BT) || !adapter)
 		return false;
 
 	capabilities = READ_ONCE(adapter->capabilities);
@@ -3984,9 +3992,6 @@ static void process_rx_packet(struct esp_adapter *adapter, struct sk_buff *skb,
 			dev_kfree_skb_any(skb);
 		}
 	} else if (payload_header->if_type == ESP_HCI_IF) {
-		u8 pkt_type;
-		u16 payload_len;
-
 		/* Use the same incarnation admission policy as HCI TX/open.
 		 * A forced firmware reset may be pending before teardown has
 		 * withdrawn hcidev; any late HCI event from that generation
@@ -4015,18 +4020,7 @@ static void process_rx_packet(struct esp_adapter *adapter, struct sk_buff *skb,
 		}
 		if (skb->len > len)
 			skb_trim(skb, len);
-		pkt_type = skb->data[0];
-		payload_len = skb->len - 1;
-		hci_skb_pkt_type(skb) = pkt_type;
-		skb_pull(skb, 1);
-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 13, 0))
-		if (hci_recv_frame(hdev, skb))
-#else
-		if (hci_recv_frame(skb))
-#endif
-			hdev->stat.err_rx++;
-		else
-			esp_hci_update_rx_counter(hdev, pkt_type, payload_len);
+		esp_hci_rx(hdev, skb);
 	} else if (payload_header->if_type == ESP_INTERNAL_IF) {
 		struct event_header *event = NULL;
 

@@ -20,8 +20,12 @@
 #include <linux/kref.h>
 #include <net/cfg80211.h>
 #include <net/gro_cells.h>
+#if IS_REACHABLE(CONFIG_BT)
 #include <net/bluetooth/bluetooth.h>
 #include <net/bluetooth/hci_core.h>
+#else
+struct hci_dev;
+#endif
 #include "adapter.h"
 #include "utils.h"
 

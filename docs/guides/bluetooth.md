@@ -4,7 +4,7 @@ For hosted Bluetooth, ESP-Hosted-Linux registers a standard Linux HCI controller
 
 ## HCI over ESP-Hosted
 
-Hosted Bluetooth is a runtime-selectable service. Wi-Fi remains available regardless of the Bluetooth selection when it is enabled in firmware. For a Bluetooth-only image, disable **Enable Wi-Fi over ESP-Hosted** under **Example Configuration**; the host registers HCI without a WLAN interface.
+The Linux kernel needs Bluetooth support (`CONFIG_BT`). Hosted Bluetooth is a runtime-selectable service. Wi-Fi remains available regardless of the Bluetooth selection when it is enabled in firmware. For a Bluetooth-only image, disable **Enable Wi-Fi over ESP-Hosted** under **Example Configuration**; the host registers HCI without a WLAN interface.
 
 Request Bluetooth while loading the module:
 

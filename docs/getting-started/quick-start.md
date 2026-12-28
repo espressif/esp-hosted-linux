@@ -71,7 +71,7 @@ From `host/`, set `transport` to `sdio`, `spi` or `usb` to match the firmware. F
 ```sh
 transport=sdio
 make target="$transport"
-sudo modprobe bluetooth
+sudo modprobe bluetooth   # skip on a kernel without Bluetooth
 sudo modprobe cfg80211
 sudo insmod "./esp32_${transport}.ko"
 ```

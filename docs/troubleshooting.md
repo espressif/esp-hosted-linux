@@ -125,7 +125,7 @@ bluetoothctl list
 sudo btmon
 ```
 
-Confirm Bluetooth is enabled in ESP firmware and Linux has the `bluetooth` module. For hosted HCI, also verify that the active service contains `bt`:
+Confirm Bluetooth is enabled in ESP firmware and Linux has the `bluetooth` module. If `radio_service=bt` fails with `Operation not supported` and the kernel log says the kernel has no Bluetooth support, the driver was built for a kernel without `CONFIG_BT`; enable it and rebuild the driver. For hosted HCI, also verify that the active service contains `bt`:
 
 ```sh
 cat /sys/module/<esp32-module>/parameters/radio_service

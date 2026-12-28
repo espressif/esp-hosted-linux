@@ -1622,11 +1622,24 @@ def main() -> int:
             bool(hci_rx_body) and
             "if (!hdev || !esp_data_session_ready(adapter))" in hci_rx_body and
             hci_rx_body.find("ESP_FW_RECOVERY_PENDING") <
-            hci_rx_body.find("hci_recv_frame") and
+            hci_rx_body.find("esp_hci_rx(hdev, skb)") and
+            "hci_recv_frame(hdev, skb)" in src["bt"] and
             "esp_restart_firmware(adapter)" in hci_rx_body and
             "HCI event lost during transport-only recovery" in hci_rx_body,
             "HCI RX loses stateful records without upgrading transport recovery",
             errors)
+
+    # Kernels without Bluetooth have no HCI symbols. Every call into the HCI
+    # core belongs in esp_bt.c, which is empty when Bluetooth is out of reach.
+    bt_guarded = re.search(r"(?s)#if IS_REACHABLE\(CONFIG_BT\)\n(.*)\n"
+                           r"#endif /\* IS_REACHABLE\(CONFIG_BT\) \*/\s*\Z", src["bt"])
+    hci_call = r"\bhci_(?!skb_pkt_type\b)\w+\s*\("
+    require("HCI",
+            bool(bt_guarded) and
+            not re.search(hci_call, src["bt"][:bt_guarded.start()]) and
+            not any(re.search(hci_call, text) for name, text in src.items()
+                    if name not in ("bt", "make")),
+            "HCI core is used outside the Bluetooth guard in esp_bt.c", errors)
 
     # Runtime BT disable can occur without physical card teardown. The
     # common RX worker snapshots hdev, so HCI unregistration must first

@@ -1013,7 +1013,11 @@ if [ "$BT_INIT_SET" != "0" ] && rpi_compatible_has "brcm,bcm2712"; then
     bt_rp1_uart_preflight
 fi
 
-run_root modprobe bluetooth
+# A kernel built without Bluetooth has no such module; Wi-Fi works without it.
+if ! run_root modprobe bluetooth; then
+    [ "$BT_INIT_SET" = "0" ] || die "Bluetooth over UART needs a kernel with Bluetooth support"
+    echo "No Bluetooth support in this kernel; continuing without it" >&2
+fi
 run_root modprobe cfg80211
 
 wlan_init

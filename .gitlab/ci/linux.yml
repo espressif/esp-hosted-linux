@@ -152,3 +152,10 @@ host:clang:
   extends: .linux_quality
   script:
     - bash .gitlab/ci/scripts/linux-quality.sh clang 6.12.105
+
+# All SDK images have Bluetooth. This job switches it off to keep Wi-Fi-only
+# kernels building.
+host:no-bluetooth:
+  extends: .linux_quality
+  script:
+    - bash .gitlab/ci/scripts/linux-quality.sh no-bluetooth 6.12.105

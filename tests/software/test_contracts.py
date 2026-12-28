@@ -19,7 +19,7 @@ def quality_targets(src):
 class SourceContractTests(unittest.TestCase):
     def test_quality_has_every_transport_in_every_mode(self):
         loops = quality_targets(read(".gitlab/ci/scripts/linux-quality.sh"))
-        self.assertEqual(len(loops), 3)
+        self.assertEqual(len(loops), 4)
         for loop in loops:
             self.assertEqual(loop, set(BUILD_TARGETS))
 
@@ -46,7 +46,7 @@ class SourceContractTests(unittest.TestCase):
         linux = read(".gitlab/ci/linux.yml")
         cross = read(".gitlab/ci/software-cross-arch.yml")
         self.assertIn('bash .gitlab/ci/scripts/linux-build.sh "$KERNEL_VERSION"', linux)
-        self.assertEqual(linux.count("bash .gitlab/ci/scripts/linux-quality.sh "), 3)
+        self.assertEqual(linux.count("bash .gitlab/ci/scripts/linux-quality.sh "), 4)
         self.assertIn('bash .gitlab/ci/scripts/linux-build.sh "$KERNEL_VERSION"', cross)
 
     def test_compatibility_build_includes_all_module_variants(self):
