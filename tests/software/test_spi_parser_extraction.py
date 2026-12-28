@@ -32,7 +32,7 @@ class SpiParserExtractionTests(unittest.TestCase):
         self.assertIn("ESP_RCP_IF", functions["esp_tx_is_stateful_packet"])
         self.assertIn("header->if_type == 0xF", functions["spi_is_dummy_rx"])
         self.assertIn("spi_is_dummy_rx(", source)
-        self.assertIn("esp_tx_get_cmd_info(", source)
+        self.assertIn("esp_tx_get_cmd_info(", (ROOT / "host/spi/esp_spi_common.c").read_text())
         self.assertIn("esp_tx_frame_valid(", functions["esp_tx_get_cmd_info"])
 
     def test_firmware_spi_two_stage_data_ready_contract(self):
@@ -143,49 +143,48 @@ class SpiParserExtractionTests(unittest.TestCase):
 
     def test_fd_spi_clock_changes_reach_setup_only_controllers(self):
         source = (ROOT / "host/spi/esp_spi_duplex.c").read_text()
-        sync = extract_typed_function(source, "esp_spi_sync_clock", "void")
-        self.assertIn("hz == context->setup_hz", sync)
-        self.assertIn("spi_setup(spi)", sync)
-        # spi_setup() runs only right before this driver's own transfers.
-        work = extract_typed_function(source, "esp_spi_transact", "void")
-        self.assertLess(work.index("esp_spi_sync_clock(context);"),
-                        work.index("trans.speed_hz = READ_ONCE("))
-        bootstrap = extract_typed_function(source, "esp_spi_bootstrap_check_boot", "int")
-        for fn in (work, bootstrap):
-            self.assertLess(fn.index("esp_spi_sync_clock(context);"),
-                            fn.index("spi_sync_transfer("))
-        # The boot event and reset paths only record the rate: a transfer
-        # may be in flight when they run.
-        for name in ("adjust_spi_clock", "esp_spi_restore_startup_clock"):
+        set_hz = extract_typed_function(source, "esp_spi_set_hz", "int")
+        self.assertIn("spi_setup(", set_hz)
+        self.assertEqual(source.count("= spi_setup("), set_hz.count("= spi_setup("))
+        # No transfer is in flight then: every caller has the transfer lock.
+        common = (ROOT / "host/spi/esp_spi_common.c").read_text()
+        for name, hook in (("esp_spi_open", "open"), ("esp_spi_reset_work", "restart"),
+                           ("esp_spi_transfer", "transfer")):
+            body = extract_typed_function(common, name, "int" if name == "esp_spi_open" else "void")
             with self.subTest(function=name):
-                self.assertNotIn("spi_setup(", extract_typed_function(source, name, "void"))
-        probe = source[source.index("\nint esp_spi_duplex_probe("):]
-        self.assertLess(probe.index("status = spi_setup(spi);"),
-                        probe.index("context->setup_hz = spi->max_speed_hz;"))
+                self.assertLess(body.index("mutex_lock(&esp->transfer_lock);"),
+                                body.index(f"esp->protocol->{hook}("))
+                self.assertLess(body.index(f"esp->protocol->{hook}("),
+                                body.index("mutex_unlock(&esp->transfer_lock);"))
+        for hook in ("set_clock", "resume", "shutdown"):
+            before = common.split(f"esp->protocol->{hook}(esp)", 1)[0]
+            self.assertTrue(before.rstrip().endswith("ret ="))
+            self.assertIn("mutex_lock(&esp->transfer_lock);", before[-120:])
 
     def test_fd_spi_handshake_credit_is_per_binding(self):
         source = (ROOT / "host/spi/esp_spi_duplex.c").read_text()
+        clock = extract_typed_function(source, "esp_spi_clock_slot", "int")
+        self.assertLess(clock.index("WRITE_ONCE(context->consumed_handshake_generation, generation);"),
+                        clock.index("spi_sync_transfer("))
+        self.assertEqual(source.count("spi_sync_transfer("), 1)
+        for name, kind in (("esp_spi_transact", "void"), ("esp_spi_bootstrap", "int")):
+            body = extract_typed_function(source, name, kind)
+            with self.subTest(function=name):
+                self.assertLess(body.index("esp_spi_next_slot_ready("),
+                                body.index("esp_spi_clock_slot("))
         work = extract_typed_function(source, "esp_spi_transact", "void")
-        bootstrap = extract_typed_function(source, "esp_spi_bootstrap_check_boot", "int")
-        for fn, consume in (
-            (work, "WRITE_ONCE(context->consumed_handshake_generation, handshake_generation_before);"),
-            (bootstrap, "WRITE_ONCE(context->consumed_handshake_generation, generation);"),
-        ):
-            self.assertIn("esp_spi_next_slot_ready(", fn)
-            self.assertLess(fn.index("esp_spi_next_slot_ready("), fn.index(consume))
-            self.assertLess(fn.index(consume), fn.index("spi_sync_transfer("))
-        self.assertLess(work.index("esp_spi_next_slot_ready("), work.index("esp_priority_dequeue("))
-        self.assertIn("consumed_handshake_generation",
-                      (ROOT / "host/spi/esp_spi_duplex.h").read_text())
+        self.assertLess(work.index("esp_spi_next_slot_ready("), work.index("esp_spi_fill_tx("))
+        context = source.split("struct esp_spi_duplex {", 1)[1].split("\n};", 1)[0]
+        self.assertIn("consumed_handshake_generation", context)
 
     def test_spi_clocks_only_what_it_sends_when_nothing_is_received(self):
         source = (ROOT / "host/spi/esp_spi_duplex.c").read_text()
         work = extract_typed_function(source, "esp_spi_transact", "void")
         # DATA_READY means "this slot carries data" only once HANDSHAKE is up.
-        self.assertLess(work.index('"handshake", &trans_ready'),
-                        work.index('"data-ready", &rx_pending'))
+        self.assertLess(work.index("esp_spi_line(esp, esp->handshake)"),
+                        work.index("esp_spi_line(esp, esp->data_ready)"))
         # Firmware that does not pack expects whole transactions.
-        self.assertIn("tx_only = pack == ESP_SPI_PACK_ON && !rx_pending;", work)
+        self.assertIn("tx_only = packed && !rx_pending;", work)
         # Some controllers end a transfer without a receive buffer by polling.
         self.assertIn("rx_buf = rx_skb ? skb_put(rx_skb, SPI_BUF_SIZE) : context->rx_idle;", work)
 

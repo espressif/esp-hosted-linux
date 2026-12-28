@@ -10,17 +10,13 @@ sys.path.insert(0, str(SCRIPTS))
 from run_usb_parser import extract_function, extract_typed_function
 
 class SpiHdExtractionTests(unittest.TestCase):
-    def test_batch_and_ack_paths_are_real_functions(self):
-        source = (ROOT / "host/spi_hd/esp_spi_hd.c").read_text()
-        for name in ("spihd_batch_fits", "spihd_combined_wrdma", "spihd_rx_ack_required"):
-            with self.subTest(name=name):
-                body = extract_function(source, name)
-                self.assertIn("return ", body)
-        self.assertIn("spihd_combined_wrdma(ctx, len, wr_lines)", source)
+    def test_ack_path_is_a_real_function(self):
+        source = (ROOT / "host/spi/esp_spi_half_duplex.c").read_text()
+        self.assertIn("return ", extract_function(source, "spihd_rx_ack_required"))
         self.assertIn("spihd_rx_ack_required(ctx, status, pending)", source)
 
     def test_peer_restart_requires_negotiated_new_session(self):
-        source = (ROOT / "host/spi_hd/esp_spi_hd.c").read_text()
+        source = (ROOT / "host/spi/esp_spi_half_duplex.c").read_text()
         restart = extract_typed_function(source, "spihd_request_peer_restart", "int")
         firmware = (
             ROOT / "esp/esp_driver/network_adapter/main/spi_hd_slave_api.c"
@@ -30,16 +26,6 @@ class SpiHdExtractionTests(unittest.TestCase):
         self.assertIn("!ctrl && (lo != new_lo || hi != new_hi)", restart)
         self.assertIn("SPIHD_CAP_PEER_RESTART", firmware)
         self.assertIn("spi_hd_check_restart();", firmware)
-
-    def test_command_reserve_is_used_by_write_path(self):
-        source = (ROOT / "host/spi_hd/esp_spi_hd.c").read_text()
-        write = extract_typed_function(source, "spihd_write_packet", "int")
-        self.assertIn("command = header->packet_type == PACKET_TYPE_COMMAND_REQUEST;", write)
-        self.assertIn("prio = command ? PRIO_Q_HIGH", write)
-        self.assertIn("spihd_tx_has_room(atomic_read(&ctx->tx_pending), command)", write)
-        self.assertIn("!command && !spihd_tx_has_room(atomic_read(&ctx->tx_pending), false)", write)
-        self.assertLess(write.index("spin_lock_irqsave"), write.index("spihd_tx_has_room"))
-        self.assertLess(write.index("spihd_tx_has_room"), write.index("atomic_inc(&ctx->tx_pending)"))
 
     def test_firmware_rx_frame_pool_ownership_and_credit_backpressure(self):
         fw = (ROOT / "esp/esp_driver/network_adapter/main/spi_hd_slave_api.c").read_text()
@@ -64,27 +50,25 @@ class SpiHdExtractionTests(unittest.TestCase):
                         cleanup.index("heap_caps_free(s_rx_frame_pool[n])"))
 
     def test_local_cancellation_does_not_mask_controller_failure(self):
-        source = (ROOT / "host/spi_hd/esp_spi_hd.c").read_text()
-        worker = extract_typed_function(source, "spihd_work", "void")
+        source = (ROOT / "host/spi/esp_spi_half_duplex.c").read_text()
+        worker = extract_typed_function(source, "spihd_send", "int")
         credit = extract_typed_function(source, "spihd_wait_tx_credit", "int")
-        send = extract_typed_function(source, "spihd_send_frame", "int")
+        send = extract_typed_function(source, "spihd_send_bytes", "int")
+        transfer = extract_typed_function(source, "spihd_transfer", "void")
         self.assertEqual(credit.count("*cancelled = true;"), 3)
-        self.assertIn("cancelled = false;", worker)
+        self.assertIn("bool cancelled = false;", worker)
         self.assertIn("spihd_wait_tx_credit(ctx, cancelled)", send)
         self.assertIn("ctx->tx_inflight = true;", send)
-        self.assertLess(worker.index("esp_cmd_transport_failed("),
-                        worker.index("if (spihd_cancel_is_expected(ctx, cancelled))"))
+        # Whoever waits for a command hears of it in both cases.
+        self.assertEqual(worker.count("esp_spi_tx_failed("), 2)
         self.assertLess(worker.index("if (spihd_cancel_is_expected(ctx, cancelled))"),
-                        worker.index("SPI-HD transmit failed"))
+                        worker.index("return ret;"))
+        self.assertIn("esp_schedule_transport_recovery(esp->adapter);", transfer)
         policy = extract_typed_function(source, "spihd_cancel_is_expected", "bool")
         self.assertIn("!ctx->tx_inflight && !ctx->rx_inflight", policy)
         self.assertIn("return -ETIMEDOUT;", credit)
 
-    def test_short_spi_message_is_not_success(self):
-        source = (ROOT / "host/spi_hd/esp_spi_hd.c").read_text()
-        sync = extract_typed_function(source, "spihd_sync_transfer", "int")
-        self.assertIn("msg.actual_length != total", sync)
-        self.assertLess(sync.index("ret = -EIO;"), sync.index("if (!ret)"))
+    def test_firmware_rejects_unaligned_segment(self):
         firmware = (ROOT / "esp/esp_driver/network_adapter/main/spi_hd_slave_api.c").read_text()
         consume = extract_typed_function(firmware, "spi_hd_consume_segment", "void")
         self.assertIn('spi_hd_transport_fatal("unaligned RX DMA segment"', consume)

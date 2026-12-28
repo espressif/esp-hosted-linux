@@ -8,21 +8,12 @@ import re
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-SPI_HD = ROOT / "host/spi_hd/esp_spi_hd.c"
+SPI_HD = [ROOT / "host/spi" / name for name in ("esp_spi_common.c", "esp_spi_half_duplex.c")]
 
 
 class SpiHdArmv7MathTests(unittest.TestCase):
-    def test_timing_conversions_use_kernel_math64(self):
-        code = SPI_HD.read_text()
-        self.assertIn("#include <linux/math64.h>", code)
-        # Timing code must use kernel-safe arithmetic, independent of count.
-        self.assertNotRegex(
-            code,
-            r"\(ktime_get_ns\(\)\s*-\s*started\)\s*/\s*1000\b",
-        )
-
     def test_no_new_unchecked_64bit_timing_division(self):
-        code = SPI_HD.read_text()
+        code = "".join(path.read_text() for path in SPI_HD)
         # Maintain compiler-runtime independence on 32-bit kernels.
         for line in code.splitlines():
             if "ktime_get_ns()" in line:

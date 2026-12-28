@@ -32,7 +32,6 @@ class MultiAdapterLogicTests(unittest.TestCase):
         cmd = (host / "esp_cmd.c").read_text()
         main = (host / "main.c").read_text()
         spi_frontend = (host / "spi/esp_spi.c").read_text()
-        spi_hd = (host / "spi_hd/esp_spi_hd.c").read_text()
         definitions = [
             definition(adapter, r"^enum context_state"),
             definition(adapter, r"^enum esp_boot_publication"),
@@ -49,19 +48,11 @@ class MultiAdapterLogicTests(unittest.TestCase):
         generated += definition(main, r"^static bool esp_base_mac_ranges_overlap\(") + "\n"
         generated += "\n".join(line for line in boot.splitlines()
                                if not line.startswith("#include")) + "\n"
-        # Include actual immutable match tables and dispatch functions.
-        start = spi_frontend.index("struct esp_spi_engine {")
-        end = spi_frontend.index("static const struct esp_spi_engine *esp_spi_match_engine")
-        generated += "\n".join(
-            line for line in spi_frontend[start:end].splitlines()
-            if not line.startswith("MODULE_DEVICE_TABLE")) + "\n"
-        for signature in (
-            r"^static const struct esp_spi_engine \*esp_spi_match_engine\(",
-            r"^static int esp_spi_frontend_probe\(",
-            r"^static void esp_spi_frontend_remove_common\(",
-        ):
-            generated += definition(spi_frontend, signature) + "\n"
-        generated += definition(spi_hd, r"^static u8 spihd_select_data_lines\(") + "\n"
+        # Include the actual match tables and what they select.
+        start = spi_frontend.index("struct esp_spi_kind {")
+        end = spi_frontend.index("#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 18, 0)", start)
+        generated += spi_frontend[start:end]
+        generated += definition(spi_frontend, r"^static void esp_spi_remove\(") + "\n"
         compiler = shlex.split(os.environ.get("CC", "gcc"))
         with tempfile.TemporaryDirectory() as tmp:
             temp = Path(tmp)

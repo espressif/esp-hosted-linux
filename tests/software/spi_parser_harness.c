@@ -68,45 +68,30 @@ struct sk_buff_head {
     unsigned int count;
 };
 
-struct esp_spi_context {
-    struct esp_adapter *adapter;
-    struct sk_buff_head rx_q[MAX_PRIORITY_QUEUES];
-    u8 data_path;
-    unsigned long spi_flags;
+struct esp_spi { struct esp_adapter *adapter; };
+struct esp_spi_duplex {
+    struct esp_spi esp;
+    bool boot_rescue;
 };
-static struct esp_spi_context spi_context;
-#define ESP_SPI_BOOT_RESCUE 0
+static struct esp_spi_duplex spi_context;
+static struct sk_buff_head g_received;
 #define READ_ONCE(v) (v)
 #define unlikely(v) (v)
 static size_t skb_headlen(const struct sk_buff *skb) { return skb->len; }
-static unsigned int g_boot_rescue_retired;
 static unsigned int g_pack_resets;
 static unsigned int g_rcp_fail_count;
-static unsigned int g_new_pkt_intr_count;
 
-static void clear_bit(unsigned int bit, unsigned long *flags)
-{
-    *flags &= ~(1UL << bit);
-    g_boot_rescue_retired++;
-}
-
-static void esp_spi_pack_reset(struct esp_spi_context *context)
+static void esp_spi_pack_reset(struct esp_spi_duplex *context)
 {
     assert(context == &spi_context);
     g_pack_resets++;
 }
 
-static void esp_spi_fail_rcp_rx(struct esp_spi_context *context, const char *reason)
+static void esp_spi_fail_rcp_rx(struct esp_spi_duplex *context, const char *reason)
 {
     assert(context == &spi_context);
     (void)reason;
     g_rcp_fail_count++;
-}
-
-static void esp_process_new_packet_intr(struct esp_adapter *adapter)
-{
-    (void)adapter;
-    g_new_pkt_intr_count++;
 }
 
 static void skb_trim(struct sk_buff *skb, size_t len)
@@ -115,10 +100,11 @@ static void skb_trim(struct sk_buff *skb, size_t len)
         skb->len = len;
 }
 
-static void skb_queue_tail(struct sk_buff_head *q, struct sk_buff *skb)
+static void esp_spi_received(struct esp_spi *esp, struct sk_buff *skb)
 {
-    q->last = skb;
-    q->count++;
+    assert(esp == &spi_context.esp);
+    g_received.last = skb;
+    g_received.count++;
 }
 
 typedef struct {
@@ -345,12 +331,10 @@ static void test_bootstrap_frame_valid_contracts(void)
 static void reset_rx_harness_state(void)
 {
     memset(&spi_context, 0, sizeof(spi_context));
-    spi_context.data_path = 1;
-    spi_context.spi_flags = 1UL << ESP_SPI_BOOT_RESCUE;
-    g_boot_rescue_retired = 0;
+    memset(&g_received, 0, sizeof(g_received));
+    spi_context.boot_rescue = true;
     g_pack_resets = 0;
     g_rcp_fail_count = 0;
-    g_new_pkt_intr_count = 0;
 }
 
 static void test_process_rx_buf_boot_and_internal_validation(void)
@@ -369,11 +353,10 @@ static void test_process_rx_buf_boot_and_internal_validation(void)
     skb.len = SPI_BUF_SIZE;
     assert(process_rx_buf(&spi_context, &skb, true) == 0);
     assert(skb.len == frame_len);
-    assert(g_boot_rescue_retired == 1);
+    assert(!spi_context.boot_rescue);
     assert(g_pack_resets == 1); /* new firmware: one frame per transaction */
     assert(g_rcp_fail_count == 0);
-    assert(spi_context.rx_q[PRIO_Q_HIGH].count == 1);
-    assert(g_new_pkt_intr_count == 1);
+    assert(g_received.count == 1);
 
     /* 2. Checksum-disabled BOOT with byte0 bit7 flipped (0x03 -> 0x83,
      *    if_type == ESP_INTERNAL_IF, if_num == 8) must be dropped BEFORE
@@ -385,11 +368,10 @@ static void test_process_rx_buf_boot_and_internal_validation(void)
     skb.data = frame;
     skb.len = SPI_BUF_SIZE;
     assert(process_rx_buf(&spi_context, &skb, true) == -EINVAL);
-    assert(g_boot_rescue_retired == 0);
+    assert(spi_context.boot_rescue);
     assert(g_pack_resets == 0);
     assert(g_rcp_fail_count == 1);
-    assert(spi_context.rx_q[PRIO_Q_HIGH].count == 0);
-    assert(g_new_pkt_intr_count == 0);
+    assert(g_received.count == 0);
 
     /* 3. Checksum-disabled BOOT with corrupted packet_type (while keeping
      *    ESP_INTERNAL_BOOTUP_EVENT) must also be dropped before queueing. */
@@ -399,9 +381,9 @@ static void test_process_rx_buf_boot_and_internal_validation(void)
     skb.data = frame;
     skb.len = SPI_BUF_SIZE;
     assert(process_rx_buf(&spi_context, &skb, true) == -EINVAL);
-    assert(g_boot_rescue_retired == 0);
+    assert(spi_context.boot_rescue);
     assert(g_rcp_fail_count == 1);
-    assert(spi_context.rx_q[PRIO_Q_HIGH].count == 0);
+    assert(g_received.count == 0);
 
     /* 3b. Checksum-disabled BOOT with outer hdr->len mismatch on normal RX path */
     reset_rx_harness_state();
@@ -410,8 +392,8 @@ static void test_process_rx_buf_boot_and_internal_validation(void)
     skb.data = frame;
     skb.len = SPI_BUF_SIZE;
     assert(process_rx_buf(&spi_context, &skb, true) == -EINVAL);
-    assert(g_boot_rescue_retired == 0);
-    assert(spi_context.rx_q[PRIO_Q_HIGH].count == 0);
+    assert(spi_context.boot_rescue);
+    assert(g_received.count == 0);
 
     /* 3c. Checksum-disabled BOOT with evt->header.len mismatch on normal RX path */
     reset_rx_harness_state();
@@ -420,8 +402,8 @@ static void test_process_rx_buf_boot_and_internal_validation(void)
     skb.data = frame;
     skb.len = SPI_BUF_SIZE;
     assert(process_rx_buf(&spi_context, &skb, true) == -EINVAL);
-    assert(g_boot_rescue_retired == 0);
-    assert(spi_context.rx_q[PRIO_Q_HIGH].count == 0);
+    assert(spi_context.boot_rescue);
+    assert(g_received.count == 0);
 
     /* 4. Checksum-enabled BOOT frame with bad checksum must be dropped */
     reset_rx_harness_state();
@@ -430,8 +412,8 @@ static void test_process_rx_buf_boot_and_internal_validation(void)
     skb.data = frame;
     skb.len = SPI_BUF_SIZE;
     assert(process_rx_buf(&spi_context, &skb, true) == -EINVAL);
-    assert(g_boot_rescue_retired == 0);
-    assert(spi_context.rx_q[PRIO_Q_HIGH].count == 0);
+    assert(spi_context.boot_rescue);
+    assert(g_received.count == 0);
 
     /* 5. Non-canonical zero-length frame (not 0xF/0xF dummy) must be dropped */
     reset_rx_harness_state();
@@ -443,7 +425,7 @@ static void test_process_rx_buf_boot_and_internal_validation(void)
     skb.len = SPI_BUF_SIZE;
     assert(process_rx_buf(&spi_context, &skb, true) == -EINVAL);
     assert(g_rcp_fail_count == 1);
-    assert(spi_context.rx_q[PRIO_Q_LOW].count == 0);
+    assert(g_received.count == 0);
 
     /* 6. Canonical 0xF/0xF dummy frame returns -ENODATA without RCP failure */
     reset_rx_harness_state();

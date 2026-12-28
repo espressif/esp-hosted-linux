@@ -45,7 +45,7 @@ endif
 
 # Source and include paths
 PWD := $(shell pwd)
-ccflags-y += -I$(src) -I$(src)/include
+ccflags-y += -I$(src) -I$(src)/include -I$(src)/spi
 
 # Interface-specific sources
 ifneq ($(filter sdio hosted,$(target)),)
@@ -55,9 +55,8 @@ ifneq ($(filter sdio hosted,$(target)),)
 endif
 
 ifneq ($(filter spi hosted,$(target)),)
-    ccflags-y += -DESP_BUILD_SPI -DESP_BUILD_SPI_HD
-    ccflags-y += -I$(src)/spi -I$(src)/spi_hd
-    module_objects += spi/esp_spi.o spi/esp_spi_duplex.o spi_hd/esp_spi_hd.o
+    ccflags-y += -DESP_BUILD_SPI
+    module_objects += spi/esp_spi.o spi/esp_spi_common.o spi/esp_spi_duplex.o spi/esp_spi_half_duplex.o
 endif
 
 ifneq ($(filter usb hosted,$(target)),)

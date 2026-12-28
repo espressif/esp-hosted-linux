@@ -60,16 +60,17 @@ class SpiPackTests(unittest.TestCase):
     def test_host_clocks_the_longer_side(self):
         source = (ROOT / "host/spi/esp_spi_duplex.c").read_text()
         work = extract_typed_function(source, "esp_spi_transact", "void")
-        self.assertIn("max_t(u32, ALIGN(copy_len, 4),\n"
+        self.assertIn("max_t(u32, ALIGN(tx_len, 4),\n"
                       "\t\t\t\t       tx_only ? 0 : idle_slot ?\n"
                       "\t\t\t\t       ESP_SPI_IDLE_SLOT_LEN : context->rx_len));", work)
         # Only a packing host shortens a slot, and only one HANDSHAKE found idle.
-        self.assertIn("idle_slot = pack == ESP_SPI_PACK_ON && rx_pending &&\n"
-                      "\t\t    READ_ONCE(context->idle_slot_generation) ==\n"
-                      "\t\t    handshake_generation_before;", work)
+        self.assertIn("const bool packed = pack == ESP_SPI_PACK_ON;", work)
+        self.assertIn("idle_slot = packed && rx_pending &&\n"
+                      "\t\t    READ_ONCE(context->idle_slot_generation) == generation;", work)
         # Unless the transaction says otherwise, the next limit is unknown.
-        self.assertLess(work.index("context->rx_len = SPI_MAX_BUF_SIZE;"),
-                        work.index("spi_sync_transfer("))
+        clock = extract_typed_function(source, "esp_spi_clock_slot", "int")
+        self.assertLess(clock.index("context->rx_len = SPI_MAX_BUF_SIZE;"),
+                        clock.index("spi_sync_transfer("))
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ import sys
 from run_usb_parser import extract_function, extract_typed_function
 
 ROOT = Path(__file__).resolve().parents[3]
-SOURCE = ROOT / "host/spi_hd/esp_spi_hd.c"
+SOURCE = ROOT / "host/spi/esp_spi_half_duplex.c"
 HARNESS = ROOT / "tests/software/spi_hd_batch_harness.c"
 FW_SOURCE = ROOT / "esp/esp_driver/network_adapter/main/spi_hd_slave_api.c"
 FW_HARNESS = ROOT / "tests/software/spi_hd_fw_tx_track_harness.c"
@@ -72,12 +72,7 @@ def build_and_run(source, exe):
             return result.returncode
     return 0
 FUNCTIONS = (
-    "spihd_batch_fits",
-    "spihd_combined_wrdma",
     "spihd_rx_ack_required",
-    "spihd_sio_frame_fits",
-    "spihd_wide_payload_fits",
-    "spihd_tx_has_room",
     "spihd_cancel_is_expected",
 )
 
@@ -94,12 +89,8 @@ def main():
     if harness.count(marker) != 1:
         raise ValueError("SPI-HD harness marker changed")
     extracted = [extract_function(code, n) for n in FUNCTIONS]
-    extracted.append(extract_typed_function(code, "spihd_effective_tx_segment", "u32"))
-    extracted.append(extract_typed_function(code, "spihd_select_data_lines", "u8"))
-    extracted.append(extract_typed_function(code, "spihd_phase_lane_supported", "bool"))
     extracted.append(extract_typed_function(code, "spihd_validate_rx_batch", "int"))
     extracted.append(extract_typed_function(code, "spihd_credit_delta", "u32"))
-    extracted.append(extract_typed_function(code, "spihd_payload_lines", "u8"))
     harness = harness.replace(marker, "\n\n".join(extracted))
     source = out / "spi-hd-production-ack.c"
     source.write_text(harness)

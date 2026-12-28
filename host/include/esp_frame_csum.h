@@ -27,6 +27,7 @@
 #include "esp.h"
 #include "adapter.h"
 #include "esp_copy_sum.h"
+#include "esp_kernel_port.h"
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
 #define ESP_TX_COPY_FRAGS	1
