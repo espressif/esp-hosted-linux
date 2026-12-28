@@ -111,17 +111,17 @@ host:linux-6.18:
   variables:
     KERNEL_VERSION: "6.18.46"
 
-host:linux-7.2:
-  extends: .linux_compile
-  image: "$LINUX_IMAGE_7_2"
-  variables:
-    KERNEL_VERSION: "7.2.0"
-
 host:linux-7.3:
   extends: .linux_compile
   image: "$LINUX_IMAGE_7_3"
   variables:
     KERNEL_VERSION: "7.3.0"
+
+host:linux-7.4:
+  extends: .linux_compile
+  image: "$LINUX_IMAGE_7_4"
+  variables:
+    KERNEL_VERSION: "7.4.0"
 
 # Quality gates use a recent LTS kernel so they test the current Linux API
 # without multiplying static-analysis cost across every compatibility anchor.
