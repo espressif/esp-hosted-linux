@@ -11,9 +11,11 @@
 #include "esp_kernel_port.h"
 #include "esp_if.h"
 
+#if IS_REACHABLE(CONFIG_BT)
+
 #define INVALID_HDEV_BUS (0xff)
 
-void esp_hci_update_tx_counter(struct hci_dev *hdev, u8 pkt_type, size_t len)
+static void esp_hci_update_tx_counter(struct hci_dev *hdev, u8 pkt_type, size_t len)
 {
 	if (!hdev)
 		return;
@@ -28,7 +30,7 @@ void esp_hci_update_tx_counter(struct hci_dev *hdev, u8 pkt_type, size_t len)
 	hdev->stat.byte_tx += len;
 }
 
-void esp_hci_update_rx_counter(struct hci_dev *hdev, u8 pkt_type, size_t len)
+static void esp_hci_update_rx_counter(struct hci_dev *hdev, u8 pkt_type, size_t len)
 {
 	if (!hdev)
 		return;
@@ -42,6 +44,24 @@ void esp_hci_update_rx_counter(struct hci_dev *hdev, u8 pkt_type, size_t len)
 	}
 
 	hdev->stat.byte_rx += len;
+}
+
+/* Hand one frame from the firmware to the HCI core. Consumes skb. */
+void esp_hci_rx(struct hci_dev *hdev, struct sk_buff *skb)
+{
+	u8 pkt_type = skb->data[0];
+	u16 payload_len = skb->len - 1;
+
+	hci_skb_pkt_type(skb) = pkt_type;
+	skb_pull(skb, 1);
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(3, 13, 0))
+	if (hci_recv_frame(hdev, skb))
+#else
+	if (hci_recv_frame(skb))
+#endif
+		hdev->stat.err_rx++;
+	else
+		esp_hci_update_rx_counter(hdev, pkt_type, payload_len);
 }
 
 static bool esp_bt_session_ready(struct esp_adapter *adapter)
@@ -318,3 +338,5 @@ int esp_init_bt(struct esp_adapter *adapter)
 	WRITE_ONCE(adapter->hcidev, hdev);
 	return 0;
 }
+
+#endif /* IS_REACHABLE(CONFIG_BT) */

@@ -89,7 +89,7 @@ Build against the kernel that will load the module. For a native build, the norm
 /lib/modules/$(uname -r)/build
 ```
 
-Install matching kernel headers or prepare the kernel build tree first.
+Install matching kernel headers or prepare the kernel build tree first. The kernel needs `CONFIG_CFG80211` and the subsystem of the selected transport. `CONFIG_BT` is optional: without it the driver supports Wi-Fi and the IEEE 802.15.4 RCP.
 
 From `host/`, choose one build target (`sdio`, `spi` or `usb`) to match the firmware. For example:
 
@@ -122,7 +122,7 @@ Configure the selected controller and control GPIOs before inserting the module.
 From `host/`, load the common dependencies and the module for the selected transport:
 
 ```sh
-sudo modprobe bluetooth
+sudo modprobe bluetooth   # skip on a kernel without Bluetooth
 sudo modprobe cfg80211
 sudo insmod ./esp32_sdio.ko
 ```
@@ -154,6 +154,8 @@ or change it later:
 echo bt+154 | sudo tee /sys/module/esp32_usb/parameters/radio_service
 cat /sys/module/esp32_usb/parameters/radio_service_active
 ```
+
+On a kernel without Bluetooth support (`CONFIG_BT=n`), `bt` and `bt+154` are rejected with `Operation not supported` and a kernel log message; `none` and `154` work as usual. With `radio_service=bt` on the `insmod` command line, the module does not load.
 
 Use the module name from the table in the sysfs path for exactly one bound adapter. For multiple adapters use the [per-device radio control](../guides/multi-adapter.md). Dedicated UART HCI and RCP are configured separately and do not use `radio_service`. Adding a service is applied in place. Removing any active hosted secondary service requires a controlled ESP firmware restart.
 

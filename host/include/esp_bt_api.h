@@ -28,9 +28,27 @@
 	#endif
 #endif
 
+/* The Bluetooth core is out of reach when the kernel has none (CONFIG_BT=n), and
+ * also when it is a module while this driver is built into the kernel. */
+#if IS_REACHABLE(CONFIG_BT)
 int esp_init_bt(struct esp_adapter *adapter);
 int esp_deinit_bt(struct esp_adapter *adapter);
-void esp_hci_update_tx_counter(struct hci_dev *hdev, u8 pkt_type, size_t len);
-void esp_hci_update_rx_counter(struct hci_dev *hdev, u8 pkt_type, size_t len);
+void esp_hci_rx(struct hci_dev *hdev, struct sk_buff *skb);
+#else
+static inline int esp_init_bt(struct esp_adapter *adapter)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int esp_deinit_bt(struct esp_adapter *adapter)
+{
+	return 0;
+}
+
+static inline void esp_hci_rx(struct hci_dev *hdev, struct sk_buff *skb)
+{
+	dev_kfree_skb_any(skb);
+}
+#endif
 
 #endif
