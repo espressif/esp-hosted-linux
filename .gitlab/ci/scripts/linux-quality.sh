@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-MODE="${1:?usage: linux-quality.sh <warnings|sparse|clang> [kernel-version]}"
+MODE="${1:?usage: linux-quality.sh <warnings|sparse|clang|no-bluetooth> [kernel-version]}"
 KERNEL_VERSION="${2:-6.12.105}"
 KERNEL="${KERNEL:-/kernel-sdk/${KERNEL_VERSION}}"
 HOST_DIR="${CI_PROJECT_DIR:-$(pwd)}/host"
@@ -99,6 +99,34 @@ case "${MODE}" in
                 CC="ccache clang" \
                 LD=ld.lld
             fail_on_host_warning "${OUT}/${transport}.log" "Clang"
+        done
+        ;;
+
+    no-bluetooth)
+        echo "=== Re-preparing kernel SDK without Bluetooth ==="
+
+        # Every SDK image has Bluetooth, so turn it off in this job's private
+        # copy. Module.symvers still lists the HCI symbols of the image, which
+        # is why the finished modules are checked for them below.
+        "${KERNEL}/scripts/config" --file "${KERNEL}/.config" --disable BT
+        make -C "${KERNEL}" olddefconfig
+        make -C "${KERNEL}" prepare modules_prepare
+
+        if grep -Eq '^CONFIG_BT=' "${KERNEL}/.config"; then
+            echo "ERROR: kernel SDK still has Bluetooth" >&2
+            exit 1
+        fi
+
+        for transport in sdio spi usb hosted; do
+            build_one "${transport}" CC="ccache gcc"
+            fail_on_host_warning "${OUT}/${transport}.log" "no Bluetooth"
+            module="${HOST_DIR}/esp32_${transport}.ko"
+            [[ "${transport}" != hosted ]] || module="${HOST_DIR}/esp_hosted.ko"
+            undefined="$(nm -u "${module}")"
+            if grep -E ' (hci|bt)_' <<< "${undefined}"; then
+                echo "ERROR: ${transport} needs Bluetooth symbols" >&2
+                exit 1
+            fi
         done
         ;;
 
