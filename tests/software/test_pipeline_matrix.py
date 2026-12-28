@@ -62,8 +62,12 @@ class PipelineLayoutTests(unittest.TestCase):
     def test_ci_consumes_immutable_images_without_building_them(self):
         root = read(".gitlab-ci.yml")
         self.assertNotIn("tool-images.yml", root)
-        self.assertFalse((ROOT / ".gitlab/ci/kernel-sdk").exists())
-        self.assertFalse((ROOT / ".gitlab/ci/docker").exists())
+        # The image recipes are for manual use: no job runs or watches them.
+        for path in (ROOT / ".gitlab-ci.yml", *(ROOT / ".gitlab/ci").rglob("*.yml")):
+            jobs = re.sub(r"(?m)^\s*#.*$", "", path.read_text())
+            for recipe in ("ci/kernel-sdk", "ci/docker", "publish-linux-images",
+                           "docker build", "docker push"):
+                self.assertNotIn(recipe, jobs, path.name)
         arm = read(".gitlab/ci/software-cross-arch.yml")
         manifest = read(".gitlab/ci/arm-images.yml")
         self.assertIn("image-recipe-sha256", arm)
