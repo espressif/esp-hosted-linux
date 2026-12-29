@@ -30,7 +30,12 @@
 #define SDIO_SLAVE_QUEUE_SIZE    20
 extern uint32_t rx_buf_size;
 #define RX_BUF_SIZE              rx_buf_size
+#if defined CONFIG_IDF_TARGET_ESP32C61
+/* 15.5 KB each: more leave no memory for Wi-Fi and Bluetooth */
+#define RX_BUF_NUM               2
+#else
 #define RX_BUF_NUM               4
+#endif
 extern uint32_t sdio_tx_aggr_size;
 #define SDIO_TX_AGGR_SIZE        sdio_tx_aggr_size
 #define SDIO_TX_LATENCY_BYPASS_SIZE 256
