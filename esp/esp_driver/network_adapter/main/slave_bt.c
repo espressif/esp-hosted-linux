@@ -54,7 +54,11 @@ static int host_rcv_pkt(uint8_t *data, uint16_t len)
     interface_buffer_handle_t buf_handle;
     uint8_t *buf = NULL;
 
-    buf = (uint8_t *) malloc(len);
+    /* Wi-Fi traffic can hold all the memory for a moment, and Bluetooth does
+     * not send a lost packet again: wait up to a second. */
+    for (int i = 0; !(buf = (uint8_t *) malloc(len)) && i < 1000; i++) {
+        vTaskDelay(1);
+    }
 
     if (!buf) {
         ESP_LOGE(BT_TAG, "HCI Send packet: memory allocation failed");
