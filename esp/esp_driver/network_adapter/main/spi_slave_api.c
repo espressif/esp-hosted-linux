@@ -796,14 +796,21 @@ static void queue_next_transaction(void)
         return;
     }
 
-    /* 2. Acquire RX buffer: pool -> emergency buffer -> emergency allocation */
+    /* 2. Acquire RX buffer: pool -> emergency buffer -> the next one the
+     * receive task gives back to the pool. The host waits so long. */
     if (s_rx_buf_pool && xQueueReceive(s_rx_buf_pool, &rx_buf, 0) == pdTRUE && rx_buf) {
         /* acquired from pool */
     } else if (!s_emergency_rx_in_use && s_emergency_rx_buf) {
         rx_buf = s_emergency_rx_buf;
         s_emergency_rx_in_use = true;
     } else {
-        rx_buf = heap_caps_malloc(RX_BUF_SIZE, MALLOC_CAP_DMA);
+        /* The receive task may itself wait until this task has sent a frame:
+         * try one more buffer every 100 ms. No command takes 30 s. */
+        for (i = 0; !rx_buf && i < 300; i++) {
+            if (xQueueReceive(s_rx_buf_pool, &rx_buf, pdMS_TO_TICKS(100)) != pdTRUE) {
+                rx_buf = heap_caps_malloc(RX_BUF_SIZE, MALLOC_CAP_DMA);
+            }
+        }
         if (!rx_buf) {
             ESP_LOGE(TAG, "FATAL: No RX buffer available for SPI transaction, restarting\n");
             esp_restart();
