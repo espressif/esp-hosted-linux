@@ -64,12 +64,8 @@ struct esp_adapter {
     unsigned long state_flags;
 };
 
-/* Simulate bus-device identities for the actual common SPI frontend.
+/* Simulate bus-device identities for the actual SPI driver.
  * These callbacks are test doubles; real hardware/IRQ lifetime is not modeled. */
-#define SPI_TX_DUAL (1U << 8)
-#define SPI_TX_QUAD (1U << 9)
-#define SPI_RX_DUAL (1U << 10)
-#define SPI_RX_QUAD (1U << 11)
 typedef uintptr_t kernel_ulong_t;
 struct device { const char *compatible; };
 struct spi_device_id { const char *name; kernel_ulong_t driver_data; };
@@ -109,10 +105,26 @@ static void remove_engine(struct spi_device *spi, unsigned int engine)
     spi->engine = 0;
     spi->removes++;
 }
-static int esp_spi_fd_probe(struct spi_device *spi) { return probe_engine(spi, 1); }
-static int esp_spi_hd_probe(struct spi_device *spi) { return probe_engine(spi, 2); }
-static void esp_spi_fd_remove(struct spi_device *spi) { remove_engine(spi, 1); }
-static void esp_spi_hd_remove(struct spi_device *spi) { remove_engine(spi, 2); }
+struct esp_spi_protocol { unsigned int engine; };
+static const struct esp_spi_protocol esp_spi_duplex_protocol = {1};
+static const struct esp_spi_protocol esp_spi_half_duplex_protocol = {2};
+static unsigned int requested_mhz;
+static int esp_spi_common_probe(struct spi_device *spi,
+                                const struct esp_spi_protocol *protocol, unsigned int mhz)
+{
+    requested_mhz = mhz;
+    return probe_engine(spi, protocol->engine);
+}
+static void esp_spi_common_remove(struct spi_device *spi)
+{
+    assert(spi->engine == 1 || spi->engine == 2);
+    remove_engine(spi, spi->engine);
+}
+static int esp_spi_card_probe(struct spi_device *spi) { return probe_engine(spi, 3); }
+static void esp_spi_card_remove(struct spi_device *spi) { remove_engine(spi, 3); }
+#define module_param(...)
+#define MODULE_PARM_DESC(...)
+#define MODULE_DEVICE_TABLE(...)
 
 #include "multi_adapter_extracted.h"
 
@@ -126,9 +138,6 @@ static void test_arbitrary_mixed_bindings(void)
     };
     const unsigned int op_index[] = {0, 1, 1, 1, 2, 3};
     const u8 type[] = {2, 2, 2, 2, 1, 3};
-    const u32 modes[] = {0, 0, SPI_TX_DUAL | SPI_RX_DUAL,
-                         SPI_TX_QUAD | SPI_RX_QUAD};
-    const u8 widths[] = {1, 1, 2, 4};
     struct esp_adapter adapters[TOTAL] = {0};
     struct spi_device devices[TOTAL] = {0};
     unsigned int contexts[TOTAL] = {0};
@@ -146,20 +155,18 @@ static void test_arbitrary_mixed_bindings(void)
         if (c < 4) {
             struct spi_device *spi = &devices[i];
             /* Alternate DT match and SPI ID fallback for each class. */
-            spi->id = &esp_spi_ids[c != 0];
+            spi->id = &esp_spi_ids[c % 3];
             if ((i / CLASSES) % 2 == 0)
-                spi->dev.compatible = esp_spi_of_match[c != 0].compatible;
-            assert(esp_spi_frontend_probe(spi) == 0);
-            assert(spi->engine == (c == 0 ? 1U : 2U));
-            assert(spihd_select_data_lines(modes[c], true, 4) == widths[c]);
-            assert(spihd_select_data_lines(modes[c], false, 4) == widths[c]);
+                spi->dev.compatible = esp_spi_of_match[c % 3].compatible;
+            assert(esp_spi_probe(spi) == 0);
+            assert(spi->engine == c % 3 + 1);
         }
     }
     /* A failed extra probe must not affect already bound peers. */
     struct spi_device bad = {.id = &esp_spi_ids[1], .fail_probe = true};
-    assert(esp_spi_frontend_probe(&bad) == -ENOMEM);
+    assert(esp_spi_probe(&bad) == -ENOMEM);
     struct spi_device unknown = {0};
-    assert(esp_spi_frontend_probe(&unknown) == -ENODEV);
+    assert(esp_spi_probe(&unknown) == -ENODEV);
 
     for (unsigned int i = 0; i < TOTAL; i++) {
         for (unsigned int j = 0; j < TOTAL; j++)
@@ -174,31 +181,49 @@ static void test_arbitrary_mixed_bindings(void)
         unsigned int c = i % CLASSES;
         adapters[i].state_flags |= BIT(ESP_TRANSPORT_REMOVING);
         if (c < 4)
-            esp_spi_frontend_remove_common(&devices[i]);
+            esp_spi_remove(&devices[i]);
         adapters[i].if_context = NULL;
         alive[i] = false;
         for (unsigned int j = 0; j < TOTAL; j++) {
             assert(esp_transport_recovery_bound(&adapters[j], &contexts[j],
                 adapters[j].if_type, adapters[j].if_ops) == alive[j]);
             if (alive[j] && j % CLASSES < 4)
-                assert(devices[j].engine == (j % CLASSES == 0 ? 1U : 2U));
+                assert(devices[j].engine == j % CLASSES % 3 + 1);
         }
     }
     for (unsigned int i = 0; i < TOTAL; i += 5) {
         adapters[i].if_context = &contexts[i];
         adapters[i].state_flags = BIT(ESP_INIT_DONE);
         if (i % CLASSES < 4)
-            assert(esp_spi_frontend_probe(&devices[i]) == 0);
+            assert(esp_spi_probe(&devices[i]) == 0);
         alive[i] = true;
     }
     for (unsigned int i = 0; i < TOTAL; i++) {
         assert(esp_transport_recovery_bound(&adapters[i], &contexts[i],
             adapters[i].if_type, adapters[i].if_ops));
         if (i % CLASSES < 4) {
-            esp_spi_frontend_remove_common(&devices[i]);
+            esp_spi_remove(&devices[i]);
             assert(devices[i].probes == devices[i].removes);
         }
     }
+}
+
+/* The bus's own clock parameter goes before the one for all of them. */
+static void test_spi_clock_parameters(void)
+{
+    struct spi_device duplex = {.id = &esp_spi_ids[0]}, half = {.id = &esp_spi_ids[1]};
+
+    default_clockspeed = 12;
+    assert(!esp_spi_probe(&duplex) && requested_mhz == 12);
+    assert(!esp_spi_probe(&half) && requested_mhz == 12);
+    esp_spi_remove(&duplex);
+    esp_spi_remove(&half);
+    spi_clockspeed = 30;
+    spi_hd_clockspeed = 40;
+    assert(!esp_spi_probe(&duplex) && requested_mhz == 30);
+    assert(!esp_spi_probe(&half) && requested_mhz == 40);
+    esp_spi_remove(&duplex);
+    esp_spi_remove(&half);
 }
 
 static void test_context(void)
@@ -434,6 +459,7 @@ int main(void)
 {
     test_cmd_generation();
     test_mac_ranges();
+    test_spi_clock_parameters();
     test_context();
     test_arbitrary_mixed_bindings();
     test_admission();

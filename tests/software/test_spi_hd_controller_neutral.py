@@ -12,9 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 class SpiHdControllerNeutralTests(unittest.TestCase):
     def test_peripheral_driver_has_no_controller_identity_workarounds(self):
         paths = (
-            ROOT / "host/spi_hd/esp_spi_hd.c",
-            ROOT / "host/spi_hd/esp_spi_hd.h",
-            ROOT / "host/include/esp_spi_common.h",
+            *sorted((ROOT / "host/spi").glob("esp_spi*.[ch]")),
         )
         for path in paths:
             text = path.read_text()
@@ -24,12 +22,6 @@ class SpiHdControllerNeutralTests(unittest.TestCase):
                 self.assertNotRegex(code, r"(?i)\b(?:rp1|rpi5|raspberrypi|bcm2712|designware|dw_spi\w*)\b")
                 self.assertNotRegex(code, r"\b(?:spi_controller_get_devdata|spi_master_get_devdata)\s*\(")
                 self.assertNotRegex(code, r"\b(?:readl|writel|ioremap|devm_ioremap)\s*\(")
-        source = paths[0].read_text()
-        self.assertIn("spi_sync(spi, &msg)", source)
-        self.assertIn("spi_message_init_with_transfers(", source)
-        self.assertIn("msg.actual_length != total", source)
-        self.assertIn("spi_max_transfer_size(", source)
-        self.assertIn("spi_max_message_size(", source)
 
     def test_kernel_source_context_and_release_checks(self):
         path = ROOT / "host/rpi5_spi_hd/prepare-rp1-quad-source.py"

@@ -10,22 +10,13 @@
 /*
  * clockspeed= remains the shared default. A mixed-transport deployment can
  * override the initial clock of one bus without changing the others; zero
- * means "use clockspeed=". USB has no host-selected clock.
+ * means "use clockspeed=". The ones for SPI are in spi/esp_spi.c. USB has no
+ * host-selected clock.
  */
-#ifdef ESP_BUILD_SPI
-static unsigned int spi_clockspeed;
-module_param(spi_clockspeed, uint, 0444);
-MODULE_PARM_DESC(spi_clockspeed, "Full-duplex SPI initial clock in MHz (0: use clockspeed)");
-#endif
 #ifdef ESP_BUILD_SDIO
 static unsigned int sdio_clockspeed;
 module_param(sdio_clockspeed, uint, 0444);
 MODULE_PARM_DESC(sdio_clockspeed, "SDIO clock in MHz (0: use clockspeed)");
-#endif
-#ifdef ESP_BUILD_SPI_HD
-static unsigned int spi_hd_clockspeed;
-module_param(spi_hd_clockspeed, uint, 0444);
-MODULE_PARM_DESC(spi_hd_clockspeed, "SPI-HD/QSPI initial clock in MHz (0: use clockspeed)");
 #endif
 
 /* Registration order is independent of the per-device wire protocol. */
@@ -36,7 +27,7 @@ struct esp_transport_driver {
 };
 
 static const struct esp_transport_driver transport_drivers[] = {
-#ifdef ESP_BUILD_SPI
+#if defined(ESP_BUILD_SPI) || defined(ESP_BUILD_SPI_CARD)
 	{ esp_spi_init_interface_layer, esp_spi_deinit_interface_layer, NULL },
 #endif
 #ifdef ESP_BUILD_SDIO
@@ -52,10 +43,6 @@ int esp_init_interface_layer(u32 speed)
 	unsigned int i;
 	int ret;
 
-#ifdef ESP_BUILD_SPI
-	esp_spi_fd_set_default_clock(spi_clockspeed ? spi_clockspeed : speed);
-	esp_spi_hd_set_default_clock(spi_hd_clockspeed ? spi_hd_clockspeed : speed);
-#endif
 	for (i = 0; i < ARRAY_SIZE(transport_drivers); i++) {
 		const unsigned int *override = transport_drivers[i].speed_override;
 

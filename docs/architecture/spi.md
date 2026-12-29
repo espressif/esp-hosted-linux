@@ -4,6 +4,21 @@ ESP-Hosted-Linux uses full-duplex SPI plus two required ESP-to-host GPIOs to coo
 
 For half-duplex SPI with quad data lines, see [SPI-HD/QSPI](spi-hd.md). Both use `make target=spi` and `esp32_spi.ko`: the existing Device Tree compatible selects the full-duplex or half-duplex engine at probe. The firmware transport must match the board configuration.
 
+For a host without Handshake and Data Ready, chips with SDIO can use [card SPI](spi-card.md) instead.
+
+## Source files
+
+| File in `host/spi/` | Contents |
+|---|---|
+| `esp_spi.c` | The SPI driver. It selects the protocol from the compatible string |
+| `esp_spi_common.c` | What full and half duplex share: queues, flow control, the worker, the interrupts, reset and recovery |
+| `esp_spi_duplex.c` | The full-duplex protocol |
+| `esp_spi_half_duplex.c` | The half-duplex protocol, on one, two or four data lines |
+| `esp_spi_card.c` | The card protocol |
+| `esp_spi_card_host.c` | The MMC host for the card protocol. The SDIO driver runs on it and has the rest |
+
+The files of the protocols have no queues, threads or interrupts of their own. `struct esp_spi_protocol` in `esp_spi_common.h` lists the functions which full and half duplex provide.
+
 ## Signals
 
 Along with MOSI, MISO, SCLK, chip select, reset, and ground, ESP-Hosted SPI requires:
@@ -104,7 +119,7 @@ Linux keeps control traffic, hosted Bluetooth HCI, OpenThread RCP, and normal Wi
 
 Linux registers interrupts for Handshake and Data Ready. Either signal can schedule SPI work, so the driver does not need to poll the bus continuously.
 
-SPI work runs on a kernel thread of its own, `esp_spi<N>`, at nice -5 (host module parameter `spi_worker_nice`, -20 to 19, read at probe). That gives it about three times the CPU share of an ordinary task, so it usually runs as soon as there is work, but on a busy CPU not for every single frame: the ESP packs what arrives meanwhile, and the tasks that read the data keep running. Data frames that tasks send are clocked from a normal-priority workqueue instead.
+SPI work runs on a kernel thread of its own, `esp_spi<N>`. For full duplex it has nice -5 (host module parameter `spi_worker_nice`, -20 to 19, read at probe). That gives it about three times the CPU share of an ordinary task, so it usually runs as soon as there is work, but on a busy CPU not for every single frame: the ESP packs what arrives meanwhile, and the tasks that read the data keep running. Data frames that tasks send are clocked from a normal-priority workqueue instead.
 
 If the first boot event never arrives, check GPIO assignment, direction, active level, pinmux, physical wiring, and interrupt delivery before debugging higher layers.
 

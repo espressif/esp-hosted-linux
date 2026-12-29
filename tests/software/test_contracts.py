@@ -135,9 +135,9 @@ class SourceContractTests(unittest.TestCase):
     def test_production_guard_used_by_all_four_backends(self):
         for target, path in {
             "sdio": "host/sdio/esp_sdio.c",
-            "spi": "host/spi/esp_spi.c",
+            "spi": "host/spi/esp_spi_duplex.c",
             "usb": "host/usb/esp_usb.c",
-            "spi_hd": "host/spi_hd/esp_spi_hd.c",
+            "spi_hd": "host/spi/esp_spi_half_duplex.c",
         }.items():
             with self.subTest(transport=target):
                 self.assertIn('#include "esp_host_wire_bounds.h"', read(path))
@@ -195,9 +195,9 @@ class SourceContractTests(unittest.TestCase):
     def test_transport_interface_surfaces_exist(self):
         needles = {
             "sdio": ("sdio_claim_host(", "sdio_release_host(", "ESP_SLAVE_CMD53_END_ADDR"),
-            "spi": ("spi_sync_transfer(", "handshake_gpio", "data_ready_gpio"),
+            "spi": ("spi_sync_transfer(", "esp->handshake", "esp->data_ready"),
             "usb": ("usb_submit_urb(", "usb_kill_urb(", "esp_usb_parse_stream_locked("),
-            "spi_hd": ("spi_sync(", "spi_message_init_with_transfers(", "spi_max_transfer_size(", "SPIHD_CMD_RDDMA"),
+            "spi_hd": ("esp_hd_send(", "esp_hd_receive(", "esp->data_ready"),
         }
         plan = json.loads(read(".gitlab/ci/software/coverage-plan.json"))
         for target, symbols in needles.items():

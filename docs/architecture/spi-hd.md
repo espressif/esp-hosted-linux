@@ -61,13 +61,17 @@ consumer until its release callback returns the buffer to the pool. When
 no frame is available, the RX worker holds the DMA descriptor and withholds
 replacement credits rather than allocating under load. The C2 bulk E2H
 queue is limited to four entries; control and HCI queues retain their
-normal depths. The host reserves one of its 128 pending TX slots for
-serialized command requests and services command traffic at high priority.
+normal depths. The host takes data frames until 128 are pending. Commands and HCI are never
+refused, and commands go first.
 
 Hosted frames use the common [transport header](overview.md#transport-payload). SPI-HD aligns wire payloads to four bytes; alignment padding is excluded from frame length and checksum. Build host and firmware from matching sources.
 
 ## Bring-up
 
 In ESP-IDF menuconfig, select **Example Configuration → Transport layer → SPI half-duplex/QIO interface (experimental)** and keep the default pin assignment. Build the firmware and the matching Linux driver (`make target=spi` from `host/`). The `espressif,esp32-spi-hd` compatible selects the half-duplex engine in the shared `esp32_spi.ko` module. The existing bus-width properties and controller capabilities determine whether quad transfers are available. Confirm the boot exchange before raising the clock.
+
+## Source files
+
+`host/spi/esp_spi_half_duplex.c` has the whole protocol: first the bus with its commands, the shared registers and DMA data, on one, two or four lines, and then credits, batches and the start of a session. It also deals with what a controller can do: full duplex or not, 32-bit words, and the largest transfer. Queues, Data Ready and recovery are shared with full duplex, see [SPI](spi.md#source-files). `host/spi/collect-spi-hd-debug.sh` collects the state of the driver for a bug report.
 
 See [Raspberry Pi 5 setup](../rpi5-spi-hd-qio.md) for a reference controller and wiring example.

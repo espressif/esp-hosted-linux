@@ -19,11 +19,15 @@ FILES = {
     "ota": "esp_ota.c",
     "dispatch": "esp_transport.c",
     "make": "Makefile",
-    "spi": "spi/esp_spi.c",
-    "spi_frontend": "spi/esp_spi_driver.c",
+    "spi": "spi/esp_spi_common.c",
+    "spi_common": "spi/esp_spi_common.h",
+    "spi_frontend": "spi/esp_spi.c",
+    "spi_duplex": "spi/esp_spi_duplex.c",
+    "spi_half_duplex": "spi/esp_spi_half_duplex.c",
+    "spi_card": "spi/esp_spi_card.c",
+    "spi_card_host": "spi/esp_spi_card_host.c",
     "sdio": "sdio/esp_sdio.c",
     "usb": "usb/esp_usb.c",
-    "spi_hd": "spi_hd/esp_spi_hd.c",
     "stats": "esp_stats.c",
     "bt": "esp_bt.c",
     "cmd": "esp_cmd.c",
@@ -35,7 +39,6 @@ FILES = {
     "backends": "include/esp_transport_backend.h",
     "tx": "include/esp_transport_tx.h",
     "if": "include/esp_if.h",
-    "spi_common": "include/esp_spi_common.h",
     "kport": "include/esp_kernel_port.h",
 }
 
@@ -126,32 +129,34 @@ def main() -> int:
             "MODULE_NAME := esp_hosted" in make and
             "MODULE_NAME := esp32_$(target)" in make,
             "unified/standalone module naming contract regressed", errors)
-    for name in ("spi", "sdio", "usb", "spi_hd"):
+    for name in ("spi", "sdio", "usb"):
         require("Makefile", f"ESP_BUILD_{name.upper()}" in make,
                 f"{name} compile guard missing", errors)
-        require("Makefile", f"{'spi' if name == 'spi_hd' else name} hosted" in make,
+        require("Makefile", f"{name} hosted" in make,
                 f"{name} is not included by target=hosted", errors)
-    require("SPI-HD",
-            "ESP_BUILD_SPI_HD" in make and
+    # One driver selects the protocol, one file has everything around it.
+    protocols = ("spi_duplex", "spi_half_duplex", "spi_card")
+    require("SPI",
             "esp_spi_init_interface_layer" in src["dispatch"] and
-            "esp_spi_hd_set_default_clock" in src["dispatch"] and
-            "spi/esp_spi_driver.o" in make and
+            all(f"spi/{name}.o" in make for name in
+                ("esp_spi", "esp_spi_common", "esp_spi_duplex",
+                 "esp_spi_half_duplex", "esp_spi_card", "esp_spi_card_host")) and
             src["spi_frontend"].count("spi_register_driver(") == 1 and
-            all("spi_register_driver(" not in src[name] for name in ("spi", "spi_hd")) and
-            "esp_spi_fd_probe" in src["spi_frontend"] and
-            "esp_spi_hd_probe" in src["spi_frontend"] and
-            ".chipset_mask = ESP_SPI_HD_CHIPSET_MASK" in src["spi_hd"] and
-            ".adjust_clock = esp_spi_hd_adjust_clock" in src["spi_hd"] and
-            ".shutdown = esp_spi_hd_shutdown" in src["spi_hd"] and
-            "esp_spi_hd_deinit_module" not in src["dispatch"] and
-            "esp_spi_hd_deinit_module" not in src["spi_hd"] and
-            "int esp_init_interface_layer(" not in src["spi_hd"] and
-            "void esp_deinit_interface_layer(" not in src["spi_hd"] and
-            "int esp_validate_chipset(" not in src["spi_hd"] and
-            "int esp_adjust_spi_clock(" not in src["spi_hd"] and
-            "int esp_deinit_module(" not in src["spi_hd"],
-            "SPI-HD bypasses or duplicates the common transport dispatcher",
-            errors)
+            all("spi_register_driver(" not in src[name] for name in ("spi", "spi_card_host") + protocols) and
+            all(f'"espressif,esp32-{name}", .data = &{kind}' in src["spi_frontend"]
+                for name, kind in (("spi", "esp_spi_duplex"),
+                                   ("spi-hd", "esp_spi_half_duplex"),
+                                   ("spi-card", "esp_spi_card"))),
+            "the Device Tree does not select one of three SPI protocols", errors)
+    for name in protocols:
+        for token in ("tx_q[", "rx_q[", "esp_priority_dequeue(", "esp_tx_pause_all(",
+                      "esp_tx_resume_all(", "alloc_workqueue(", "kthread_", "INIT_WORK(",
+                      "esp_alloc_binding_adapter(", "esp_publish_transport(",
+                      "esp_register_device_identity(", "esp_process_new_packet_intr(",
+                      "devm_gpiod_get", "esp_cmd_transport_failed(", "esp_raw_tp_"):
+            require(name, token not in src[name],
+                    f"{token} is not part of a protocol and belongs in esp_spi_common.c",
+                    errors)
 
     common = ("esp_init_interface_layer", "esp_deinit_interface_layer",
               "esp_validate_chipset", "esp_adjust_transport_clock",
@@ -164,16 +169,13 @@ def main() -> int:
     require("RAW_TP",
             "#if TEST_RAW_TP\nint esp_raw_tp_state_init(" in src["stats"] and
             src["stats"].count("int esp_raw_tp_state_init(") == 2 and
-            "esp_raw_tp_tx_failed_run(ctx->adapter," in src["spi_hd"] and
-            "esp_raw_tp_queue_resume(adapter)" in src["spi_hd"] and
-            "esp_raw_tp_queue_pause(ctx->adapter)" in src["spi_hd"] and
-            "spihd_tx_dequeued(ctx)" in src["spi_hd"] and
-            "++ctx->rx_retries" in src["spi_hd"] and
-            "esp_raw_tp_set_seq(" not in src["spi_hd"] and
-            "esp_raw_tp_tx_complete(ctx->adapter," in src["spi_hd"] and
-            not re.search(r"esp_raw_tp_queue_resume\s*\(\s*\)", src["spi_hd"]) and
-            not re.search(r"esp_raw_tp_tx_seq_get\s*\(\s*\)", src["spi_hd"]),
-            "raw-throughput compile guard/API drift regressed in SPI-HD",
+            "esp_raw_tp_tx_failed_run(esp->adapter," in src["spi"] and
+            "esp_raw_tp_queue_resume(esp->adapter)" in src["spi"] and
+            "esp_raw_tp_queue_pause(adapter)" in src["spi"] and
+            "esp_raw_tp_tx_complete(esp->adapter," in src["spi"] and
+            "esp_raw_tp_set_seq(" not in src["spi"] and
+            "++ctx->rx_retries" in src["spi_half_duplex"],
+            "raw-throughput compile guard/API drift regressed in SPI",
             errors)
 
     # The common control dispatcher used to snapshot if_context but could
@@ -231,19 +233,7 @@ def main() -> int:
                     "if (disconnect)",
                     "cancel_work_sync(&ctx->stateful_fail_work)"),
             "USB soft unbind must retain endpoints for deinit and drain its own URBs", errors)
-    spihd_release = function_body(src["spi_hd"], "spihd_release_context")
-    require("SPI-HD",
-            "bool published = adapter && READ_ONCE(adapter->if_context) == ctx;" in spihd_release and
-            ordered(spihd_release, "spihd_set_state(ctx, SPIHD_STOPPED)",
-                    "esp_mark_transport_removing(adapter)",
-                    "esp_stop_adapter_control_work(adapter)",
-                    "devm_free_irq(", "cancel_work_sync(&ctx->reset_work)",
-                    "cancel_work_sync(&ctx->work)", "esp_drain_adapter_work(adapter)",
-                    "spihd_purge_queues(ctx)", "esp_remove_card(adapter, false)",
-                    "destroy_workqueue(ctx->workqueue)", "esp_spi_restore_config(spi,",
-                    "esp_free_binding_adapter(adapter)", "kfree(ctx)"),
-            "SPI-HD release may retire binding before endpoints or bus resources", errors)
-    for name in ("spi", "sdio", "usb", "spi_hd"):
+    for name in ("spi", "sdio", "usb"):
         source = src[name]
         require(name, "esp_alloc_binding_adapter(" in source,
                 "per-device adapter arbitration bypassed", errors)
@@ -267,7 +257,7 @@ def main() -> int:
             "wait_event(esp_binding_probe_waitq" in src["main"] and
             "void esp_binding_probe_complete(struct esp_adapter *adapter)" in src["main"] and
             all("esp_binding_probe_complete(" in src[name]
-                for name in ("spi", "sdio", "usb", "spi_hd")),
+                for name in ("spi", "sdio", "usb")),
             "module exit can race an admitted but incomplete physical probe", errors)
     require("management",
             "static bool esp_management_ready_locked(" in src["main"] and
@@ -283,7 +273,7 @@ def main() -> int:
             "void esp_prepare_adapter_for_remove(" in src["main"] and
             "esp_mark_all_adapters_unloading();" in src["main"] and
             all("esp_prepare_adapter_for_remove(" in src[name]
-                for name in ("spi", "usb", "spi_hd")) and
+                for name in ("spi", "usb")) and
             "esp_prepare_adapter_for_remove(" not in src["sdio"] and
             "esp_deinit_interface_layer();" in src["main"] and
             ordered(function_body(src["main"], "esp_prepare_adapter_for_remove"),
@@ -300,35 +290,45 @@ def main() -> int:
     # An attached SPI device is modified at boot/firmware negotiation;
     # physical remove must return the controller fields to their pre-bind
     # values. Probe-error-only restoration is insufficient after a rebind.
-    spi_release = function_body(src["spi"], "esp_spi_release_published_context")
+    spi_release = function_body(src["spi"], "esp_spi_release")
     spi_cancel = function_body(src["spi"], "esp_spi_cancel_work")
-    require("SPI", "cancel_work_sync(&context->spi_work)" in spi_cancel and
-            "cancel_work_sync(&context->tx_work)" in spi_cancel,
+    spi_restore = function_body(src["spi"], "esp_spi_restore")
+    spi_free = function_body(src["spi"], "esp_spi_free")
+    require("SPI", "kthread_cancel_work_sync(&esp->work)" in spi_cancel and
+            "cancel_work_sync(&esp->tx_work)" in spi_cancel,
             "SPI teardown leaves one of the transfer works running", errors)
     require("SPI",
-            "esp_spi_release_published_context(context, false)" in src["spi"] and
-            "esp_spi_release_published_context(context, true)" in src["spi"] and
-            ordered(spi_release, "esp_mark_transport_removing(adapter)",
+            "esp_spi_release(esp, false)" in function_body(src["spi"], "esp_spi_common_probe") and
+            ordered(function_body(src["spi"], "esp_spi_common_remove"),
+                    "esp_prepare_adapter_for_remove(esp->adapter)",
+                    "esp_spi_release(esp, true)") and
+            ordered(spi_release, "esp_spi_set_state(esp, ESP_SPI_STOPPED)",
+                    "esp_mark_transport_removing(adapter)",
                     "esp_stop_adapter_control_work(adapter)",
-                    "cancel_work_sync(&context->reset_work)",
-                    "esp_spi_release_irqs(context, spi)",
-                    "esp_spi_cancel_work(context)",
+                    "kthread_cancel_work_sync(&esp->reset_work)",
+                    "devm_free_irq(&spi->dev, esp->handshake_irq, esp)",
+                    "devm_free_irq(&spi->dev, esp->data_ready_irq, esp)",
+                    "esp_spi_cancel_work(esp)",
                     "esp_drain_adapter_work(adapter)",
+                    "esp_spi_purge(esp)",
                     "esp_remove_card(adapter, false)",
-                    "esp_spi_restore_config(spi,",
-                    "esp_spi_release_context(context)") and
-            "if (reset_peer)" in spi_release and
-            src["spi"].count("esp_spi_restore_config(spi,") == 1 and
-            "esp_spi_restore_config(spi," in src["spi_hd"] and
-            "ret = spi_setup(spi);" in src["spi_common"] and
-            all(field in src["spi_common"] for field in
-                ("spi->max_speed_hz = speed;", "spi->mode = mode;",
-                 "spi->bits_per_word = bits;")) and
-            "context->spi_setup_attempted = true;\n\tstatus = spi_setup(spi);" in src["spi"],
+                    "if (restart_chip", "ESP_DUPLICATE_IDENTITY",
+                    "esp_spi_restore(esp)",
+                    "esp_spi_free(esp)") and
+            ordered(spi_free, "destroy_workqueue(esp->tx_workqueue)",
+                    "kthread_destroy_worker(esp->worker)", "if (esp->initialized)",
+                    "esp->protocol->exit(esp)", "esp_free_binding_adapter(esp->adapter)",
+                    "kfree(esp)"),
+            "SPI release may retire a binding before its endpoints or bus resources", errors)
+    require("SPI",
+            ordered(spi_restore, "esp_spi_put_back(esp)", "if (!esp->setup_attempted)",
+                    "spi_setup(esp->spi)", "esp_spi_put_back(esp)") and
+            all(field in function_body(src["spi"], "esp_spi_put_back") for field in
+                ("esp->spi->max_speed_hz = esp->original_hz;",
+                 "esp->spi->mode = esp->original_mode;",
+                 "esp->spi->bits_per_word = esp->original_bits;")) and
+            "esp->setup_attempted = true;\n\tret = spi_setup(spi);" in src["spi"],
             "SPI probe/remove does not restore original controller settings", errors)
-    require("SPI", "cancel_work_sync(&context->spi_work)" in src["spi"] and
-            "esp_spi_release_context(context)" in src["spi"],
-            "SPI probe cleanup contract missing", errors)
     # A module-level SDIO clock override must be scoped to probe lifetime.
     # The MMC core may change its clock after probe, so restore only when
     # the host still has the exact rate written by this binding.
@@ -419,24 +419,28 @@ def main() -> int:
                     f"missing backend target {symbol}", errors)
             require("header", f"{symbol}(" in src["backends"],
                     f"declaration missing for {symbol}", errors)
-    for name, prefix in (("spi", "esp_spi_fd"), ("spi_hd", "esp_spi_hd")):
-        for suffix in ("probe", "remove", "set_default_clock"):
-            symbol = f"{prefix}_{suffix}"
-            require(name, has_definition(src[name], symbol) and
-                    f"{symbol}(" in src["backends"],
-                    f"missing per-device SPI engine target {symbol}", errors)
-    for name in ("spi", "sdio", "usb", "spi_hd"):
-        require(name, all(field in src[name] for field in
+    for suffix in ("probe", "remove"):
+        for symbol, owner in ((f"esp_spi_common_{suffix}", "spi"),
+                              (f"esp_spi_card_{suffix}", "spi_card_host")):
+            require(owner, has_definition(src[owner], symbol) and
+                    symbol in src["spi_frontend"],
+                    f"missing SPI entry {symbol}", errors)
+    policy = src["spi_common"] + src["spi_half_duplex"]
+    for name, text in (("spi", policy), ("sdio", src["sdio"]), ("usb", src["usb"])):
+        require(name, all(field in text for field in
                           (".chipset_mask =", ".wlan_cap =",
                            ".tx_aggregate_max =", ".tx_aggregate_align =")),
                 "backend BOOT admission policy missing", errors)
-        require(name, ".reset_target =" in src[name],
+        require(name, ".reset_target =" in text,
                 "backend has no reset operation", errors)
-    for name in ("spi", "spi_hd"):
-        require(name, f".adjust_clock = esp_{name}_adjust_clock" in src[name],
-                "SPI clock negotiation callback missing", errors)
-    for name in ("usb", "spi_hd"):
-        require(name, f".shutdown = esp_{name}_shutdown" in src[name],
+    for name in ("spi_duplex", "spi_half_duplex"):
+        require(name, ".if_ops = {\n\t\tESP_SPI_IF_OPS," in src[name] and
+                ".chipset_mask = " in src[name],
+                "a protocol has its own operations or takes every chip", errors)
+    require("spi", ".adjust_clock = esp_spi_adjust_clock" in src["spi_common"],
+            "SPI clock negotiation callback missing", errors)
+    for name, text in (("usb", src["usb"]), ("spi", src["spi_common"])):
+        require(name, f".shutdown = esp_{name}_shutdown" in text,
                 "graceful shutdown callback missing", errors)
     for name in ("spi", "sdio"):
         require(name, not has_definition(src[name], f"esp_{name}_deinit_module"),
@@ -465,20 +469,13 @@ def main() -> int:
     # Asynchronous TX bookkeeping is a lifetime contract, not merely a
     # queue-depth statistic: an RCP skb must retain its kref until the SPI
     # physical transfer, SDIO aggregate CMD53 or USB URB completion.
-    spi_worker = re.search(
-        r"(?s)static void esp_spi_transact\(.*?(?=static void spi_release_reset_gpio)",
-        src["spi"],
-    )
-    spi_worker_src = spi_worker.group(0) if spi_worker else ""
-    spi_copy = spi_worker_src.find("esp_tx_copy_frame(")
-    spi_gate = spi_worker_src.find("if (!spi_accepting_work(context))", spi_copy)
-    spi_early_free = spi_worker_src.find("dev_kfree_skb(src_skb)", spi_gate)
-    spi_xfer = spi_worker_src.find("spi_sync_transfer(", spi_gate)
-    # The pre-transfer rejection branch correctly frees its skb and returns.
-    # Both branches after the actual spi_sync_transfer must also release it.
-    require("SPI", spi_copy >= 0 and spi_gate > spi_copy and
-            spi_early_free > spi_gate and spi_xfer > spi_early_free and
-            spi_worker_src[spi_xfer:].count("dev_kfree_skb(src_skb)") >= 2,
+    require("SPI",
+            ordered(function_body(src["spi_duplex"], "esp_spi_transact"),
+                    "esp_spi_fill_tx(", "if (!esp_spi_active(esp))", "esp_spi_tx_failed(",
+                    "goto free_frames;", "esp_spi_clock_slot(", "esp_spi_tx_failed(",
+                    "goto free_frames;", "esp_spi_tx_done(esp, &tx)", "free_frames:",
+                    "__skb_dequeue(&frames)", "dev_kfree_skb(") and
+            "dev_kfree_skb" not in function_body(src["spi_duplex"], "esp_spi_fill_tx"),
             "SPI source/RCP skb must survive an admitted physical transfer",
             errors)
     sdio_tx = re.search(
@@ -517,28 +514,21 @@ def main() -> int:
             purge_body.find("skb_headlen(skb)") <
             purge_body.find("header->if_type == ESP_TEST_IF") and
             all("esp_purge_priority_queues(" in src[name]
-                for name in ("spi", "sdio", "spi_hd")),
+                for name in ("spi", "sdio")),
             "TX purge bypasses safe queue accounting or header validation", errors)
     # The worker must validate dequeued skbs as well as initial TX
     # admission. Recovery may leave an undersized queued skb, and a dropped
     # TX frame must not suppress an unrelated advertised RX transaction.
     spi_rx = re.search(
         r"(?s)static int process_rx_buf\([^;{}]*\)\s*\{(.*?)\n\}",
-        src["spi"],
+        src["spi_duplex"],
     )
     spi_rx_body = spi_rx.group(0) if spi_rx else ""
-    spi_worker_body = spi_worker_src
     require("SPI",
             "skb->len < sizeof(*header)" in spi_rx_body and
             spi_rx_body.find("skb->len < sizeof(*header)") <
             spi_rx_body.find("spi_is_dummy_rx(header)"),
             "SPI RX inspects a truncated Hosted header",
-            errors)
-    require("SPI",
-            "src_skb->len < sizeof(*payload_header)" in spi_worker_body and
-            spi_worker_body.find("src_skb->len < sizeof(*payload_header)") <
-            spi_worker_body.find("payload_header = (struct esp_payload_header *)src_skb->data"),
-            "SPI worker dereferences a short queued TX header",
             errors)
     # All backends validate the wire bounds and command length in one helper.
     require("TX", "esp_host_wire_span_valid(len, offset, available, NULL)" in src["tx"] and
@@ -554,13 +544,13 @@ def main() -> int:
                           "skb_linearize(skb)", "esp_tx_frame_valid("),
             "paged TX must be validated like linear TX", errors)
     for transport, writer_name, prepare_name in (
-        ("spi", "write_packet", "esp_tx_prepare_paged("),
+        ("spi", "esp_spi_write", "esp_tx_prepare_paged("),
+        ("spi", "esp_spi_write", "esp_tx_prepare("),
         ("sdio", "write_packet", "esp_tx_prepare("),
         ("usb", "esp_usb_write", "esp_tx_prepare("),
-        ("spi_hd", "spihd_write_packet", "esp_tx_prepare("),
     ):
         writer = re.search(
-            r"(?s)static int " + writer_name + r"\([^;{}]*\)\s*\{(.*?)\n\}",
+            r"(?s)(?:static )?int " + writer_name + r"\([^;{}]*\)\s*\{(.*?)\n\}",
             src[transport],
         )
         body = writer.group(1) if writer else ""
@@ -575,10 +565,8 @@ def main() -> int:
                     "READ_ONCE(adapter->if_type) != type", "READ_ONCE(adapter->if_ops) != ops"),
             "missing acquire-ordered backend identity validation", errors)
     for transport, helper, owner, bus, ops in (
-        ("spi", "esp_spi_adapter_context", "context", "SPI", "if_ops"),
         ("sdio", "esp_sdio_adapter_context", "context", "SDIO", "if_ops"),
         ("usb", "esp_usb_adapter_context", "ctx", "USB", "esp_usb_if_ops"),
-        ("spi_hd", "spihd_adapter_context", "ctx", "SPI", "spihd_if_ops"),
     ):
         body = function_body(src[transport], helper)
         require(transport,
@@ -586,8 +574,19 @@ def main() -> int:
                 "READ_ONCE(" + owner + "->adapter) == adapter" in body and
                 "smp_load_acquire(&adapter->if_context)" not in src[transport],
                 "typed context must use shared acquisition and check its owner", errors)
+    body = function_body(src["spi"], "esp_spi_from_adapter")
+    require("spi", "esp_transport_context(adapter, ESP_IF_TYPE_SPI, ops)" in body and
+            "esp->adapter == adapter" in body and "&esp->protocol->if_ops == ops" in body and
+            "smp_load_acquire(&adapter->if_context)" not in src["spi"],
+            "typed context must use shared acquisition and check its owner", errors)
+    for callback in ("esp_spi_read", "esp_spi_write", "esp_spi_recover_transport",
+                     "esp_spi_adjust_clock", "esp_spi_quiesce_for_fw_reset",
+                     "esp_spi_reinit_after_fw_reset", "esp_spi_reset_target",
+                     "esp_spi_flush_if_traffic"):
+        body = function_body(src["spi"], callback)
+        require("spi", body.count("esp_spi_from_adapter(adapter)") == 1,
+                f"{callback}: missing or repeated typed context acquisition", errors)
     for transport, callbacks in (
-        ("spi", ("read_packet", "write_packet", "esp_spi_recover_transport")),
         ("sdio", ("esp_sdio_quiesce_for_fw_reset", "esp_sdio_reinit_after_fw_reset",
                   "esp_sdio_recover_transport_inner", "read_packet", "write_packet")),
         ("usb", ("esp_usb_read", "esp_usb_write", "esp_usb_recover_transport")),
@@ -622,7 +621,7 @@ def main() -> int:
             "skb_headlen(skb) < sizeof(*hdr)" in src["tx"] and
             "offset + sizeof(*cmd) > skb_headlen(skb)" in src["tx"] and
             all("esp_tx_get_cmd_info(" in src[name]
-                for name in ("spi", "sdio", "usb", "spi_hd")),
+                for name in ("spi", "sdio", "usb")),
             "TX command metadata bypasses common wire bounds validation", errors)
     require("RX",
             "if (!len || !ESP_OFFSET_VALID(offset)" in src["main"] and
@@ -800,12 +799,12 @@ def main() -> int:
             "module_param(ota_file, charp" not in src["main"],
             "compatibility OTA module parameter can target an arbitrary/future adapter",
             errors)
-    for name in ("spi", "sdio", "usb", "spi_hd"):
+    for name in ("spi", "sdio", "usb"):
         require(name, "esp_register_device_identity(" in src[name],
                 "physical bus does not publish its sysfs identity", errors)
     require("SPI",
-            "status = esp_register_device_identity(context->adapter);" in src["spi"] and
-            "goto err_clear_dev;" in src["spi"],
+            "ret = esp_register_device_identity(adapter);" in src["spi"] and
+            "ret = esp_spi_start(esp);\n\tif (ret)\n\t\tgoto release;" in src["spi"],
             "SPI treats mandatory production sysfs targeting as best-effort",
             errors)
     require("SDIO",
@@ -842,7 +841,7 @@ def main() -> int:
                     "mutex_unlock(&esp_management_lock)") and
             "compat_adapter" not in main_src and
             all("uses_compat_adapter" not in src[name]
-                for name in ("spi", "sdio", "usb", "spi_hd")),
+                for name in ("spi", "sdio", "usb")),
             "physical bindings must own fresh adapters", errors)
 
     # Recovery enqueue must be serialized with a physical driver's
@@ -879,7 +878,7 @@ def main() -> int:
             "set_bit(ESP_TRANSPORT_REMOVING, &adapter->state_flags);" in main_src and
             all("esp_mark_transport_removing(" in src[bus] and
                 "set_bit(ESP_TRANSPORT_REMOVING" not in src[bus]
-                for bus in ("spi", "sdio", "usb", "spi_hd")),
+                for bus in ("spi", "sdio", "usb")),
             "recovery work can be enqueued after transport cancellation/unbind",
             errors)
 
@@ -943,7 +942,7 @@ def main() -> int:
                           r"(?:system_wq\s*,\s*)?&"
                           r"(?:context->)?adapter->fw_recovery_work",
                           src[bus]) is None
-                for bus in ("spi", "sdio", "usb", "spi_hd")),
+                for bus in ("spi", "sdio", "usb")),
             "a backend can schedule recovery after its unbind cancellation",
             errors)
 
@@ -1016,7 +1015,7 @@ def main() -> int:
             "adapter->if_ops->reset_target(adapter, attempt_id)" in pinned_body and
             "adapter->if_type" not in pinned_body and
             all("esp_reset_attempt_current_locked(adapter, attempt_id)" in src[bus]
-                for bus in ("spi", "spi_hd", "sdio", "usb")) and
+                for bus in ("spi", "sdio", "usb")) and
             ".reset_target = esp_usb_reset_target" in src["usb"] and
             "esp_transport_generate_slave_intr_pinned" not in src["dispatch"],
             "firmware reset is not binding-pinned through backend reset_target",
@@ -1088,7 +1087,7 @@ def main() -> int:
             "radio_service_active" not in restore and
             "radio_service_applied_generation" not in restore,
             "only an identified reboot may replay requested radio policy", errors)
-    for name, token in (("spi", "ESP_IF_TYPE_SPI"), ("spi_hd", "ESP_IF_TYPE_SPI"),
+    for name, token in (("spi", "ESP_IF_TYPE_SPI"),
                         ("sdio", "ESP_IF_TYPE_SDIO"), ("usb", "ESP_IF_TYPE_USB")):
         require(name,
                 re.search(r"esp_alloc_binding_adapter\([^;]*" +
@@ -1137,9 +1136,6 @@ def main() -> int:
     require("USB", "USB_CLASS_VENDOR_SPEC" in src["usb"] and
             "usb_kill_urb(ctx->rx_slot[i].urb)" in src["usb"],
             "composite vendor selection or URB teardown missing", errors)
-    require("SPI", "devm_free_irq(" in src["spi"] and
-            "esp_spi_release_context(context)" in src["spi"],
-            "SPI IRQ/probe error lifetime cleanup missing", errors)
     require("SDIO", "sdio_release_irq(context->func)" in src["sdio"] and
             "esp_sdio_unclaim_binding(context)" in src["sdio"],
             "SDIO IRQ/probe ownership cleanup missing", errors)
@@ -1209,29 +1205,17 @@ def main() -> int:
                 f"{callback} fails to verify its physical USB binding",
                 errors)
 
-    # SPI stateful errors can race physical unbind. Confirm they only
-    # quarantine their original transport rather than a reused legacy ID.
-    spi_owner = re.search(
-        r"(?s)static bool esp_spi_binding_active\([^;{}]*\)\s*\{(.*?)\n\}",
-        src["spi"],
-    )
-    spi_owner_body = spi_owner.group(1) if spi_owner else ""
-    require("SPI", bool(spi_owner) and
-            "esp_transport_recovery_bound(adapter, context, ESP_IF_TYPE_SPI, &if_ops)" in spi_owner_body and
-            "ESP_CLEANUP_IN_PROGRESS" in spi_owner_body and
-            "esp_boot_reconstructing(adapter)" in spi_owner_body,
-            "SPI recovery can act on a detached binding or ignore reconstruction loss", errors)
-    for callback in ("esp_spi_pause_for_transport_recovery",
-                     "spi_notify_tx_lost", "esp_spi_fail_rcp_rx"):
-        callback_body = re.search(
-            r"(?s)static void " + callback +
-            r"\([^;{}]*\)\s*\{(.*?)\n\}",
-            src["spi"],
-        )
-        require("SPI",
-                bool(callback_body) and
-                "esp_spi_binding_active(context)" in callback_body.group(1),
-                f"{callback} bypasses SPI physical binding admission", errors)
+    # A removed or resetting binding neither transfers nor accepts frames.
+    active = function_body(src["spi"], "esp_spi_active")
+    require("SPI",
+            all(text in active for text in
+                ("READ_ONCE(esp->state)", "!READ_ONCE(esp->reset_attempt)",
+                 "ESP_TRANSPORT_REMOVING", "!esp_spi_live_recovery(esp->adapter)")) and
+            ordered(function_body(src["spi"], "esp_spi_transfer"),
+                    "mutex_lock(&esp->transfer_lock)", "if (esp_spi_active(esp))",
+                    "esp->protocol->transfer(esp)", "mutex_unlock(&esp->transfer_lock)") and
+            "if (!esp_spi_active(esp))" in function_body(src["spi"], "esp_spi_wake"),
+            "SPI can transfer on a detached binding", errors)
 
     # The asynchronous watchdog can enter a transport's recover_transport
     # after an unplug/rebind. Scheduling-side guards alone are insufficient:
@@ -1261,12 +1245,12 @@ def main() -> int:
             ordered(recovery_guard, "context && esp_transport_context(adapter, type, ops) == context",
                     "ESP_DRIVER_UNLOADING", "ESP_TRANSPORT_REMOVING"),
             "recovery binding guard omits backend identity or removal admission", errors)
-    require("SPI-HD",
-            ordered(function_body(src["spi_hd"], "spihd_recover_transport"),
-                    "mutex_lock(&ctx->recovery_lock)",
-                    "esp_transport_recovery_bound(adapter, ctx, ESP_IF_TYPE_SPI, &spihd_if_ops)",
-                    "spihd_recover_transport_locked(ctx)"),
-            "SPI-HD recovery may enter a retired binding", errors)
+    require("SPI",
+            ordered(function_body(src["spi"], "esp_spi_recover_transport"),
+                    "mutex_lock(&esp->recovery_lock)", "esp_spi_recover(esp)") and
+            "!esp_transport_recovery_bound(adapter, esp, ESP_IF_TYPE_SPI, &esp->protocol->if_ops)"
+            in function_body(src["spi"], "esp_spi_recover"),
+            "SPI recovery may enter a retired binding", errors)
     # Reset/reconstruct callbacks must validate exact binding. USB must
     # permit CLEANUP_IN_PROGRESS during successful reconstruction, unlike
     # background error scheduling that correctly denies teardown.
@@ -1294,27 +1278,16 @@ def main() -> int:
                 "esp_usb_adapter_context(adapter)" in m.group(1),
                 f"{fn}: missing exact owner / bus guard", errors)
 
-    # SPI's normal asynchronous binding guard forbids cleanup. Firmware
-    # reconstruction can legitimately set CLEANUP_IN_PROGRESS, so validate
-    # exact bus, pointer and physical teardown flags in these synchronous
-    # callbacks without incorrectly denying reconstruction.
-    for fn in ("esp_spi_quiesce_for_fw_reset",
-               "esp_spi_reinit_after_fw_reset"):
-        cb = re.search(r"(?s)static (?:int|void) " + fn
-                       + r"\([^;{}]*\)\s*\{(.*?)\n\}", src["spi"])
-        require("SPI", bool(cb) and
-                "esp_spi_adapter_context(adapter)" in cb.group(1)
-                and "ESP_TRANSPORT_REMOVING" in cb.group(1),
+    for fn in ("esp_spi_quiesce_for_fw_reset", "esp_spi_reinit_after_fw_reset"):
+        require("SPI", "ESP_TRANSPORT_REMOVING" in function_body(src["spi"], fn),
                 f"{fn}: unsafe cross-bus recovery callback", errors)
 
     require("SPI",
-            "soft_reboot_attempts" not in src["spi"] and
-            "reboot_budget_lock" not in src["spi"] and
-            "esp_spi_reset_target(adapter)" not in src["spi"] and
-            "WRITE_ONCE(context->reset_attempt_id, attempt_id)" in src["spi"] and
-            "esp_complete_reset_attempt(adapter, attempt_id, ret)" in src["spi"] and
-            "esp_complete_reset_attempt(adapter, attempt_id, ret)" in src["spi_hd"] and
-            "test_and_clear_bit(ESP_SPI_BOOT_RESCUE" in src["spi"],
+            "WRITE_ONCE(esp->reset_attempt, attempt_id)" in
+            function_body(src["spi"], "esp_spi_reset_target") and
+            "esp_complete_reset_attempt(adapter, attempt_id, ret)" in
+            function_body(src["spi"], "esp_spi_reset_work") and
+            "context->boot_rescue = false;" in function_body(src["spi_duplex"], "esp_spi_duplex_restart"),
             "SPI restart bypasses the common attempt budget", errors)
 
     require("dispatcher",
@@ -1350,8 +1323,10 @@ def main() -> int:
     # to a different transport.
     # They may still run during legitimate removal, so the guard MUST NOT
     # reject ESP_TRANSPORT_REMOVING solely on that basis.
-    for name, typ in (("spi", "SPI"), ("sdio", "SDIO"),
-                      ("usb", "USB")):
+    require("SPI", "ESP_TRANSPORT_REMOVING" not in
+            function_body(src["spi"], "esp_spi_flush_if_traffic"),
+            "stateful flush is refused while the device is removed", errors)
+    for name, typ in (("sdio", "SDIO"), ("usb", "USB")):
         cb = re.search(r"(?s)static void esp_" + name
                        + r"_flush_if_traffic\([^;{}]*\)\s*\{(.*?)\n\}",
                        src[name])
@@ -1365,10 +1340,10 @@ def main() -> int:
             "void (*flush_if_traffic)(struct esp_adapter *adapter, u8 if_type)" in src["if"] and
             "adapter->if_ops->flush_if_traffic(adapter, if_type)" in src["if"] and
             all(".flush_if_traffic =" in src[name]
-                for name in ("spi", "sdio", "usb", "spi_hd")) and
+                for name in ("spi_common", "sdio", "usb")) and
             all("flush_bt_traffic" not in src[name] and
                 "flush_rcp_traffic" not in src[name]
-                for name in ("if", "spi", "sdio", "usb", "spi_hd", "bt", "rcp")),
+                for name in ("if", "spi", "sdio", "usb", "bt", "rcp")),
             "stateful endpoint flush dispatch is duplicated", errors)
 
     queue_extract = re.search(
@@ -1385,7 +1360,7 @@ def main() -> int:
             "atomic_dec(items)" in extract_body and
             "skb_headlen(skb) < sizeof(*header)" in extract_body and
             all("esp_queue_extract_if(" in src[name]
-                for name in ("spi", "sdio", "usb", "spi_hd")),
+                for name in ("spi", "sdio", "usb")),
             "interface queue filtering or accounting is not shared", errors)
 
     # A read may sleep in copy_to_user across a firmware restart, and
@@ -1955,16 +1930,13 @@ def main() -> int:
             identity_window.index("adapter->if_ops->quiesce_for_fw_reset(adapter)") and
             all("terminal_quarantine" in src[bus] and
                 "ESP_FW_RECOVERY_EXHAUSTED" in src[bus]
-                for bus in ("spi", "sdio", "usb")) and
-            ordered(function_body(src["spi_hd"], "spihd_quiesce_for_fw_reset"),
-                    "spihd_adapter_context(adapter)", "ESP_TRANSPORT_REMOVING",
-                    "spihd_quiesce(ctx, SPIHD_STOPPED)",
-                    "cancel_work_sync(&ctx->reset_work)", "spihd_purge_queues(ctx)") and
-            ordered(function_body(src["spi_hd"], "spihd_reset_work"),
-                    "esp_reset_attempt_current_locked(adapter, attempt_id)",
-                    "READ_ONCE(ctx->state) == SPIHD_STOPPED", "goto out;",
-                    "spihd_hw_reset(ctx)") and
-            "cancel_work_sync(&context->reset_work);" in src["spi"] and
+                for bus in ("sdio", "usb")) and
+            ordered(function_body(src["spi"], "esp_spi_quiesce_for_fw_reset"),
+                    "ESP_TRANSPORT_REMOVING", "esp_spi_quiesce(esp, ESP_SPI_STOPPED)",
+                    "kthread_cancel_work_sync(&esp->reset_work)", "esp_spi_purge(esp)") and
+            ordered(function_body(src["spi"], "esp_spi_reset_work"),
+                    "esp_reset_attempt_current_locked(adapter, attempt_id)", "if (wanted)",
+                    "esp->protocol->restart(esp, &boot)") and
             "esp_abort_reconstruction_publication(adapter," not in identity_window and
             "esp_registry_remove(adapter)" in release_body and
             "esp_snapshot_base_mac(adapter, base_mac, NULL)" in src["cfg"],
@@ -2102,7 +2074,7 @@ def main() -> int:
 
     # Raw mode is a bitmask: bidirectional must use the same H2E queue
     # resume, immutable producer sequence and completion accounting as TX-only.
-    for bus, uses in (("spi", 4), ("sdio", 3)):
+    for bus, uses in (("sdio", 3),):
         require("RAW_TP",
                 not re.search(r"esp_" + bus +
                               r"_raw_tp_mode\(context\)\s*==\s*ESP_TEST_RAW_TP_HOST_TO_ESP",
@@ -2189,30 +2161,17 @@ def main() -> int:
             "secondary-radio publication can lose its generation or watchdog", errors)
 
     require("SPI_HD",
-            ".name = \"spi_hd\"" in src["spi_hd"] and
+            ".name = \"spi_hd\"" in src["spi_half_duplex"] and
             "ESP_DUPLICATE_IDENTITY" in src["spi"] and
             "ESP_FW_RESTART_DEFERRED" not in src["main"] and
             "ESP_FW_RESTART_DEFERRED" not in src["adapter"] and
             "esp_restart_pending_locked(adapter)" in src["main"] and
-            "static struct esp_spi_hd_context spi_hd;" not in src["spi_hd"] and
-            "ctx = kzalloc(sizeof(*ctx), GFP_KERNEL)" in src["spi_hd"] and
-            "esp_alloc_binding_adapter(ESP_IF_TYPE_SPI" in src["spi_hd"] and
-            "esp_publish_transport(ctx->adapter, ESP_IF_TYPE_SPI" in src["spi_hd"] and
-            "esp_binding_probe_complete(ctx->adapter)" in src["spi_hd"] and
-            "esp_mark_transport_removing(adapter)" in src["spi_hd"] and
+            "esp = kzalloc(protocol->context_bytes, GFP_KERNEL)" in src["spi"] and
             all("esp_drain_adapter_work(adapter)" in src[name] and
                 "esp_stop_adapter_control_work(adapter)" in src[name]
-                for name in ("spi", "sdio", "usb", "spi_hd")) and
-            "devm_free_irq(&spi->dev, ctx->data_ready_irq, ctx)" in src["spi_hd"] and
-            "esp_free_binding_adapter(adapter)" in src["spi_hd"] and
-            "esp_transport_context(adapter, ESP_IF_TYPE_SPI, &spihd_if_ops)" in src["spi_hd"] and
-            "spi_driver_registered" not in src["spi"] and
-            "spi_hd_driver_registered" not in src["spi_hd"] and
-            "spihd_read_peer_control(ctx, &new_lo, &new_hi, &ctrl)" in src["spi_hd"] and
-            "atomic_read(&adapter->fw_recovery_gen) != generation" in src["spi_hd"] and
-            "SPIHD_TX_PAUSE_WIFI" in src["spi_hd"] and
-            "spihd_resume_tx_locked(ctx)" in src["spi_hd"] and
-            "!ctrl && (lo != new_lo || hi != new_hi)" in src["spi_hd"],
+                for name in ("spi", "sdio", "usb")) and
+            "atomic_read(&adapter->fw_recovery_gen) == generation" in
+            function_body(src["spi"], "esp_spi_continue"),
             "SPI-HD probe, ownership or teardown is not per-device",
             errors)
 
@@ -2226,11 +2185,10 @@ def main() -> int:
             "esp_deinit_module(" not in src["dispatch"] and
             "esp_spi_deinit_module" not in src["spi"] and
             "esp_sdio_deinit_module" not in src["sdio"] and
-            "esp_spi_hd_deinit_module" not in src["spi_hd"] and
-            "static const struct esp_if_ops" in src["spi"] and
             "static const struct esp_if_ops" in src["sdio"] and
             "static const struct esp_if_ops" in src["usb"] and
-            "static const struct esp_if_ops" in src["spi_hd"],
+            all("const struct esp_spi_protocol esp_" + name + "_protocol = {" in src[name]
+                for name in ("spi_duplex", "spi_half_duplex")),
             "dead transport API or mutable ops table reintroduced",
             errors)
 

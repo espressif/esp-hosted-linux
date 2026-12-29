@@ -172,8 +172,29 @@ D0–D3, CLK, CS and Data Ready; it does not use the full-duplex handshake line.
 See [QSPI setup and tested profile](../../docs/rpi5-spi-hd-qio.md) for wiring,
 firmware configuration, runtime setup and qualification scope.
 
+## Card SPI
+
+`esp32-spi-card.dts` is for a chip with the firmware for SDIO on the wires of
+SPI, with `compatible = "espressif,esp32-spi-card"`. The driver is
+`esp32_sdio.ko`. DAT1 of the chip goes to BCM GPIO12 and EN to GPIO6 unless the
+overlay gets other numbers. `rpi_init.sh` does not know this setup:
+
+```sh
+cd host
+make target=sdio
+make spi-dtbo
+sudo modprobe -a bluetooth cfg80211
+sudo insmod ./esp32_sdio.ko
+sudo dtoverlay -d . spidev_disabler
+sudo dtoverlay -d overlays esp32-spi-card interruptgpio=12 resetgpio=6 max_frequency=20000000
+```
+
+Use `noreset` if EN is not connected, and `rx_sample_delay_ns` for a clock above
+about 25 MHz on a Raspberry Pi 5. To stop, remove the overlay first and then the
+module. See [Card SPI](../../docs/architecture/spi-card.md) for the wiring.
+
 ## Runtime SPI configuration
 
-All three hardware SPI overlays use the unified `esp32_spi.ko` module. Existing compatible strings select the engine. Override CPOL/CPHA using `runtime_cpol` and `runtime_cpha`; set `rx_sample_delay_ns` only when needed by the host controller and board. Existing SPI mode defaults are unchanged. Use `rpi_init.sh spi runtime_spi_mode=2` or `rpi_init.sh spi_hd runtime_spi_mode=3` as appropriate.
+The overlays for SPI and SPI-HD use the unified `esp32_spi.ko` module. The compatible string selects the protocol. Override CPOL/CPHA using `runtime_cpol` and `runtime_cpha`; set `rx_sample_delay_ns` only when needed by the host controller and board. Existing SPI mode defaults are unchanged. Use `rpi_init.sh spi runtime_spi_mode=2` or `rpi_init.sh spi_hd runtime_spi_mode=3` as appropriate.
 
 For GPIO SPI, build `esp32-spi-gpio.dtbo`, install it in the boot overlays directory and select it instead of conflicting SPI/SDIO overlays. This example uses BCM10/9/11/8 and defaults to firmware mode 2 and 1 MHz maximum. The board must own the pinmux and set the matching sideband GPIOs in boot DT. After reboot run `./rpi_init.sh spi spi_controller=gpio`. No live controller takeover or ROM provisioning is supported by this profile.

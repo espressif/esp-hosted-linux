@@ -39,6 +39,7 @@
 #include "esp_transport_buf.h"
 
 #define MAX_WRITE_RETRIES       2000
+#define ESP_SDIO_START_MS       3000
 #define TX_MAX_PENDING_COUNT    1000
 #define TX_RESUME_THRESHOLD     (TX_MAX_PENDING_COUNT/5)
 #define ESP_SDIO_ALIGN_4(len)   (((len) + 3) & ~3)
@@ -2655,7 +2656,9 @@ static struct esp_sdio_context *init_sdio_func(struct sdio_func *func,
 
 	sdio_claim_host(func);
 
-	ret = esp_sdio_enable_block(func, 0, true);
+	/* The card itself asks for much less, but the chip may still be starting,
+	 * for example after the driver was removed. */
+	ret = esp_sdio_enable_block(func, ESP_SDIO_START_MS, true);
 	if (ret) {
 		esp_err("SDIO function setup failed: %d\n", ret);
 		goto fail_func;

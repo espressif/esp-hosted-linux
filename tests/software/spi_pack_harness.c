@@ -1,5 +1,5 @@
 /* How long a packed SPI transaction is. The production code of both ends,
- * inserted from the firmware's spi_slave_api.c and the host's esp_spi.c, runs
+ * inserted from the firmware's spi_slave_api.c and the host's esp_spi_duplex.c, runs
  * against each other with random traffic: whatever the firmware put in a slot
  * must lie within the bytes the host clocks, and arrive once and in order. */
 #include <assert.h>
@@ -113,10 +113,10 @@ static esp_err_t spi_slave_queue_trans(int host, spi_slave_transaction_t *t, int
 #define BUILD_BUG_ON(c) _Static_assert(!(c), #c)
 #define esp_err(...) abort()
 struct sk_buff { u8 *data; u32 len; };
-struct esp_spi_context { void *adapter; u8 *rx_idle; u32 xfer_len, rx_len; };
+struct esp_spi_duplex { struct { void *adapter; } esp; u8 *rx_idle; u32 xfer_len, rx_len; };
 static bool dma = true; /* the controller gets a buffer for a send-only transfer */
 static u8 wire[SPI_MAX_BUF_SIZE], rx_data[SPI_MAX_BUF_SIZE];
-static struct esp_spi_context ctx = { .rx_idle = wire };
+static struct esp_spi_duplex ctx = { .rx_idle = wire };
 static struct sk_buff the_skb = { .data = rx_data };
 static u32 got, sent;
 
@@ -143,7 +143,7 @@ static int prio_of(int if_type)
 {
     return if_type == ESP_INTERNAL_IF ? 0 : if_type == ESP_HCI_IF ? 1 : 2;
 }
-static int process_rx_buf(struct esp_spi_context *c, struct sk_buff *skb, bool rx_pending)
+static int process_rx_buf(struct esp_spi_duplex *c, struct sk_buff *skb, bool rx_pending)
 {
     const struct esp_payload_header *h = (const void *)skb->data;
     u32 seq;

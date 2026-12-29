@@ -2,6 +2,8 @@
 
 ESP-Hosted-Linux uses an ESP SDIO-slave peripheral and a Linux SDIO function driver to exchange hosted packets. The SDIO transport is available on ESP32, ESP32-C5, ESP32-C6, and ESP32-C61 in this repository.
 
+A host without an MMC/SDIO controller can use the same firmware over SPI, see [Card SPI](spi-card.md).
+
 ## SDIO function
 
 Linux binds to the ESP SDIO function and uses standard SDIO block/byte APIs. Host code uses a 512-byte block size and a 15,872-byte receive/aggregation buffer.

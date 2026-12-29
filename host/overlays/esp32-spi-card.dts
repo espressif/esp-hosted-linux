@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Raspberry Pi Device Tree example for ESP-Hosted over card SPI: SDIO over the
+ * wires of SPI, for a chip with the firmware for SDIO.
+ *
+ * Runtime loading uses a separate spidev_disabler overlay first, as for
+ * esp32-spi.dts. The driver is esp32_sdio.ko.
+ */
+
+/dts-v1/;
+/plugin/;
+
+/ {
+	compatible = "brcm,bcm2835";
+
+	fragment@0 {
+		target = <&spi0>;
+
+		__overlay__ {
+			status = "okay";
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			esp_card: esp_card@0 {
+				compatible = "espressif,esp32-spi-card";
+				reg = <0>;
+				spi-max-frequency = <20000000>;
+				rx-sample-delay-ns = <0>;
+
+				/* DAT1 of the card, active low. Without it the driver polls. */
+				interrupt-parent = <&gpio>;
+				interrupts = <12 8>;
+
+				pinctrl-names = "default";
+				pinctrl-0 = <&esp_card_pins>;
+				status = "okay";
+			};
+		};
+	};
+
+	fragment@1 {
+		target = <&gpio>;
+
+		__overlay__ {
+			esp_card_pins: esp_card_pins {
+				/* An input with a pull-up */
+				brcm,pins = <12>;
+				brcm,function = <0>;
+				brcm,pull = <2>;
+			};
+		};
+	};
+
+	/* Host -> ESP EN/reset, active low. "noreset" is for boards without this wire. */
+	fragment@2 {
+		target-path = "/";
+
+		__overlay__ {
+			esp_card_pwrseq: esp-card-pwrseq {
+				compatible = "mmc-pwrseq-simple";
+				reset-gpios = <&gpio 6 1>;
+				post-power-on-delay-ms = <1500>;
+			};
+		};
+	};
+
+	fragment@3 {
+		target = <&esp_card>;
+
+		__overlay__ {
+			mmc-pwrseq = <&esp_card_pwrseq>;
+			/* This reset restarts the whole chip, see esp32-sdio-pwrseq.dts. */
+			espressif,full-chip-reset;
+		};
+	};
+
+	__overrides__ {
+		interruptgpio = <&esp_card>,"interrupts:0",
+				<&esp_card_pins>,"brcm,pins:0";
+		resetgpio = <&esp_card_pwrseq>,"reset-gpios:4";
+		resetdelay = <&esp_card_pwrseq>,"post-power-on-delay-ms:0";
+		noreset = <0>,"-2-3";
+		max_frequency = <&esp_card>,"spi-max-frequency:0";
+		rx_sample_delay_ns = <&esp_card>,"rx-sample-delay-ns:0";
+	};
+};
