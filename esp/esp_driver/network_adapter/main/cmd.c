@@ -4091,11 +4091,29 @@ int process_get_mac(uint8_t if_type, uint8_t *payload, uint16_t payload_len)
     return ret;
 }
 
+/* The library refuses one address on both interfaces, so an exchange needs a
+ * third one for a moment. On failure the SoftAP gets its old address back. */
+static esp_err_t swap_sta_ap_mac(const uint8_t *sta_mac, const uint8_t *ap_mac)
+{
+    esp_err_t ret = esp_wifi_set_mac(WIFI_IF_AP, dummy_mac2);
+
+    if (ret == ESP_OK)
+        ret = esp_wifi_set_mac(WIFI_IF_STA, ap_mac);
+    if (ret != ESP_OK) {
+        (void)esp_wifi_set_mac(WIFI_IF_AP, ap_mac);
+        return ret;
+    }
+    memcpy(dev_mac, ap_mac, MAC_ADDR_LEN);
+    return esp_wifi_set_mac(WIFI_IF_AP, sta_mac);
+}
+
 int process_set_mac(uint8_t if_type, uint8_t *payload, uint16_t payload_len)
 {
     esp_err_t ret = ESP_OK;
     wifi_interface_t wifi_if_type = 0;
     uint8_t cmd_status = CMD_RESPONSE_SUCCESS;
+    uint8_t sta_mac[MAC_ADDR_LEN] = {0};
+    uint8_t ap_mac[MAC_ADDR_LEN] = {0};
     struct cmd_config_mac_address *mac = (struct cmd_config_mac_address *) payload;
 
     if (if_type == ESP_STA_IF) {
@@ -4104,7 +4122,14 @@ int process_set_mac(uint8_t if_type, uint8_t *payload, uint16_t payload_len)
         wifi_if_type = WIFI_IF_AP;
     }
     ESP_LOGI(TAG, "Setting mac address \n");
-    ret = esp_wifi_set_mac(wifi_if_type, mac->mac_addr);
+    (void)esp_wifi_get_mac(WIFI_IF_STA, sta_mac);
+    (void)esp_wifi_get_mac(WIFI_IF_AP, ap_mac);
+    /* A netdev that changes its type keeps its address, which the role it
+     * leaves still holds. */
+    if (memcmp(mac->mac_addr, if_type == ESP_STA_IF ? ap_mac : sta_mac, MAC_ADDR_LEN) == 0)
+        ret = swap_sta_ap_mac(sta_mac, ap_mac);
+    else
+        ret = esp_wifi_set_mac(wifi_if_type, mac->mac_addr);
 
     if (ret) {
         ESP_LOGE(TAG, "Failed to set mac address\n");

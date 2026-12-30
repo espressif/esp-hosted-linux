@@ -1280,10 +1280,10 @@ static int esp_convert_fw_role(struct esp_wifi_device *priv,
 	}
 
 	/* The firmware only holds a role for this netdev while it is
-	 * initialised (up). When it is down there is nothing to move:
+	 * initialised (up). When it is down there is only the address to move:
 	 * ndo_open will initialise the new role. */
 	if (!test_bit(ESP_INTERFACE_INITIALIZED, &priv->priv_flags))
-		return 0;
+		return cmd_set_mac_role(priv, esp_if_type, dev->dev_addr);
 
 	/* New role first so one role is always held and Wi-Fi is
 	 * never stopped mid-conversion. */
@@ -1300,14 +1300,19 @@ static int esp_convert_fw_role(struct esp_wifi_device *priv,
 		(void)cmd_deinit_interface_role(priv, esp_if_type);
 		return ret;
 	}
-	ret = cmd_set_mode(priv, esp_get_mode_from_iface_type(esp_if_type));
+	/* User space may already use this netdev's address, so the new role takes
+	 * it over. Before set_mode: the SoftAP must not start with another one. */
+	ret = cmd_set_mac_role(priv, esp_if_type, dev->dev_addr);
+	if (!ret)
+		ret = cmd_set_mode(priv, esp_get_mode_from_iface_type(esp_if_type));
 	if (ret) {
 		/* cfg80211 keeps the old type on error: restore the
 		 * old role in the firmware to match. */
-		esp_err("%s: conversion set_mode failed: %d, rolling back\n",
-			dev->name, ret);
+		esp_err("%s: conversion to role %d failed: %d, rolling back\n",
+			dev->name, esp_if_type, ret);
 		if (cmd_init_interface_role(priv, old_if_type) ||
-		    cmd_deinit_interface_role(priv, esp_if_type)) {
+		    cmd_deinit_interface_role(priv, esp_if_type) ||
+		    cmd_set_mac_role(priv, old_if_type, dev->dev_addr)) {
 			esp_err("%s: conversion rollback failed, scheduling recovery\n",
 				dev->name);
 			esp_schedule_fw_reset_recovery(adapter);
@@ -1388,9 +1393,6 @@ static int esp_cfg80211_change_iface(struct wiphy *wiphy,
 	esp_free_cached_ap_ies(priv);
 	priv->if_type = esp_if_type;
 	priv->wdev.iftype = type;
-	/* update Mac address of interface */
-	cmd_get_mac(priv);
-	ETH_HW_ADDR_SET(dev, priv->mac_address/*mac_addr->sa_data*/);
 
 	esp_info("wdev iftype=%d, ret=%d\n", priv->wdev.iftype, ret);
 

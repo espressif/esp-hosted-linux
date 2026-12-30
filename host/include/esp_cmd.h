@@ -40,6 +40,7 @@ int cmd_init_interface(struct esp_wifi_device *priv);
 int cmd_deinit_interface(struct esp_wifi_device *priv);
 int cmd_init_interface_role(struct esp_wifi_device *priv, u8 if_type);
 int cmd_deinit_interface_role(struct esp_wifi_device *priv, u8 if_type);
+int cmd_set_mac_role(struct esp_wifi_device *priv, u8 if_type, const u8 *mac_addr);
 int cmd_monitor_config(struct esp_adapter *adapter, bool enable, u8 channel);
 int process_cmd_resp(struct esp_adapter *adapter, struct sk_buff *skb);
 void esp_cmd_transport_failed(struct esp_adapter *adapter, uint8_t cmd_code,

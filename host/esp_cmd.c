@@ -4170,11 +4170,11 @@ int cmd_get_mac(struct esp_wifi_device *priv)
 	return 0;
 }
 
-int cmd_set_mac(struct esp_wifi_device *priv, uint8_t *mac_addr)
+int cmd_set_mac_role(struct esp_wifi_device *priv, u8 if_type, const u8 *mac_addr)
 {
 	u16 cmd_len;
 	struct command_node *cmd_node = NULL;
-	struct cmd_config_mac_address *cmd;;
+	struct cmd_config_mac_address *cmd;
 
 	if (!priv || !priv->adapter) {
 		esp_err("Invalid argument\n");
@@ -4183,7 +4183,7 @@ int cmd_set_mac(struct esp_wifi_device *priv, uint8_t *mac_addr)
 
 	cmd_len = sizeof(struct cmd_config_mac_address);
 
-	cmd_node = prepare_command_request_for_if(priv->adapter, priv->if_type, CMD_SET_MAC, cmd_len);
+	cmd_node = prepare_command_request_for_if(priv->adapter, if_type, CMD_SET_MAC, cmd_len);
 	if (IS_ERR_OR_NULL(cmd_node))
 		return cmd_prepare_err(cmd_node);
 
@@ -4195,6 +4195,13 @@ int cmd_set_mac(struct esp_wifi_device *priv, uint8_t *mac_addr)
 
 	RET_ON_FAIL(wait_and_decode_cmd_resp(priv, cmd_node));
 	return 0;
+}
+
+int cmd_set_mac(struct esp_wifi_device *priv, uint8_t *mac_addr)
+{
+	if (!priv)
+		return -EINVAL;
+	return cmd_set_mac_role(priv, priv->if_type, mac_addr);
 }
 
 int cmd_set_mode(struct esp_wifi_device *priv, uint8_t mode)

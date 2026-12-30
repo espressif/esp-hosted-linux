@@ -3134,7 +3134,8 @@ static int esp_set_mac_address(struct net_device *ndev, void *data)
 {
 	struct esp_wifi_device *priv = netdev_priv(ndev);
 	struct sockaddr *sa = (struct sockaddr *)data;
-	int ret;
+	struct esp_wifi_device *other;
+	int ret, i;
 
 	if (!priv || !priv->adapter)
 		return -EINVAL;
@@ -3143,6 +3144,15 @@ static int esp_set_mac_address(struct net_device *ndev, void *data)
 	if (netif_running(ndev)) {
 		esp_adapter_info(priv->adapter, "MAC change refused: %s is up\n", ndev->name);
 		return -EBUSY;
+	}
+
+	/* The firmware exchanges the addresses of its two roles if one asks for the
+	 * other's. That is for a netdev which changes its type, not for two netdevs. */
+	for (i = 0; i < ESP_MAX_INTERFACE; i++) {
+		other = esp_priv_slot_locked(priv->adapter, i);
+		if (other && other != priv && other->ndev &&
+		    ether_addr_equal(other->ndev->dev_addr, sa->sa_data))
+			return -EADDRINUSE;
 	}
 
 	esp_adapter_info(priv->adapter, "Setting MAC address to " MACSTR "\n",
