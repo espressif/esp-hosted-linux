@@ -4323,6 +4323,18 @@ static int wifi_set_keys(void *args)
     return esp_wifi_ipc_internal(&cfg, true);
 }
 
+/* The library looks up a station of the SoftAP without testing for a SoftAP
+ * first and crashes without one. Another program on the host can stop it
+ * between two commands of hostapd. Not for the Wi-Fi task: it takes the
+ * library's API lock. */
+static bool softap_exists(void)
+{
+    wifi_mode_t mode = WIFI_MODE_NULL;
+
+    return s_wifi_started && esp_wifi_get_mode(&mode) == ESP_OK &&
+        (mode == WIFI_MODE_AP || mode == WIFI_MODE_APSTA);
+}
+
 int process_add_key(uint8_t if_type, uint8_t *payload, uint16_t payload_len)
 {
     esp_err_t ret = ESP_OK;
@@ -4339,6 +4351,10 @@ int process_add_key(uint8_t if_type, uint8_t *payload, uint16_t payload_len)
         ESP_LOGE(TAG, "Add-key invalid material length key=%lu seq=%lu",
                  (unsigned long)le32toh(cmd->key.len), (unsigned long)le32toh(cmd->key.seq_len));
         return send_command_resp(if_type, CMD_ADD_KEY, CMD_RESPONSE_INVALID, NULL, 0);
+    }
+    if (if_type == ESP_AP_IF && !softap_exists()) {
+        ESP_LOGE(TAG, "Add-key refused: no SoftAP");
+        return send_command_resp(if_type, CMD_ADD_KEY, CMD_RESPONSE_FAIL, NULL, 0);
     }
 
     cmd = malloc(sizeof(*cmd));
@@ -5207,6 +5223,11 @@ int process_ap_station(uint8_t if_type, uint8_t *payload, uint16_t payload_len)
         ESP_LOGE(TAG, "%s: invalid arguments or wrong interface=%d len=%u\n",
                  __func__, if_type, payload_len);
         cmd_status = CMD_RESPONSE_INVALID;
+        goto send_resp;
+    }
+    if (!softap_exists()) {
+        ESP_LOGE(TAG, "Station change refused: no SoftAP");
+        cmd_status = CMD_RESPONSE_FAIL;
         goto send_resp;
     }
 
