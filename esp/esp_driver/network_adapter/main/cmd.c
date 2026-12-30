@@ -4715,9 +4715,6 @@ int process_set_ap_config(uint8_t if_type, uint8_t *payload, uint16_t payload_le
 {
     esp_err_t ret = ESP_OK;
     uint8_t cmd_status = CMD_RESPONSE_SUCCESS;
-    /* What the rollback path reports. BUSY when the station holds the channel,
-     * so the host gets -EBUSY from the firmware's own decision. */
-    uint8_t fail_status = CMD_RESPONSE_FAIL;
     struct cmd_ap_config *ap_config;
     wifi_mode_t old_mode = WIFI_MODE_NULL;
     wifi_config_t old_ap_config = {0};
@@ -4818,6 +4815,17 @@ int process_set_ap_config(uint8_t if_type, uint8_t *payload, uint16_t payload_le
         goto send_resp;
     }
 
+    /* A SoftAP start. The radio has one channel, and a station link decides it.
+     * Without a link the library moves to the channel of the configuration. */
+    uint8_t link_channel = softap_home_channel();
+    if ((station_connected || association_ongoing) && link_channel != 0 &&
+        wifi_config.ap.channel != 0 && link_channel != wifi_config.ap.channel) {
+        ESP_LOGE(TAG, "SoftAP start on channel %u refused: the station uses %u",
+                 wifi_config.ap.channel, link_channel);
+        cmd_status = CMD_RESPONSE_BUSY;
+        goto send_resp;
+    }
+
     if (!s_wifi_started) {
         if (old_mode != WIFI_MODE_APSTA) {
             ret = esp_wifi_set_mode(WIFI_MODE_APSTA);
@@ -4844,26 +4852,6 @@ int process_set_ap_config(uint8_t if_type, uint8_t *payload, uint16_t payload_le
         if (ret) {
             ESP_LOGE(TAG, "Failed to set AP config ret=%d", ret);
             goto rollback;
-        }
-
-        uint8_t cur_channel = softap_home_channel();
-        if (cur_channel != 0 && wifi_config.ap.channel != 0 && cur_channel != wifi_config.ap.channel) {
-            if (softap_started) {
-                ESP_LOGD(TAG, "SoftAP channel switch: %u -> %u (csa_count=%u)",
-                         cur_channel, wifi_config.ap.channel, csa_count);
-                ret = esp_wifi_softap_csa_start(wifi_config.ap.channel, csa_count);
-                if (ret) {
-                    ESP_LOGE(TAG, "esp_wifi_softap_csa_start failed ret=%d", ret);
-                    fail_status = softap_csa_status(ret);
-                    goto rollback;
-                }
-            } else {
-                ret = esp_wifi_set_channel(wifi_config.ap.channel, WIFI_SECOND_CHAN_NONE);
-                if (ret) {
-                    ESP_LOGE(TAG, "esp_wifi_set_channel failed ret=%d", ret);
-                    goto rollback;
-                }
-            }
         }
     }
 
@@ -4901,7 +4889,7 @@ int process_set_ap_config(uint8_t if_type, uint8_t *payload, uint16_t payload_le
 rollback:
     /* A failed change must not mark a running SoftAP inactive. */
     s_softap_active = was_softap_active;
-    cmd_status = fail_status;
+    cmd_status = CMD_RESPONSE_FAIL;
     {
         esp_err_t rb_err = ESP_OK;
         rb_err |= esp_wifi_set_mode(old_mode);
